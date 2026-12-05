@@ -277,8 +277,22 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
 
 void Engine::Impl::start_runtime() {
     const auto t0 = Clock::now();
-    if (cudaSetDevice(options.device) != cudaSuccess) {
-        throw StartupError("cannot select CUDA device " + std::to_string(options.device));
+    if (options.tp_size != 1 && options.tp_size != 2) {
+        throw StartupError("unsupported tp_size: " + std::to_string(options.tp_size) +
+                           " (expected 1 or 2)");
+    }
+    const int primary_dev = options.tp_size == 2 ? options.devices[0] : options.device;
+    if (options.tp_size == 2 && options.devices[0] == options.devices[1]) {
+        throw StartupError("--tp 2 requires two distinct CUDA devices");
+    }
+    if (cudaSetDevice(primary_dev) != cudaSuccess) {
+        throw StartupError("cannot select CUDA device " + std::to_string(primary_dev));
+    }
+    if (options.tp_size == 2) {
+        if (cudaSetDevice(options.devices[1]) != cudaSuccess) {
+            throw StartupError("cannot select CUDA device " + std::to_string(options.devices[1]));
+        }
+        cudaSetDevice(primary_dev);
     }
     std::size_t free_before = 0, total = 0;
     cudaMemGetInfo(&free_before, &total);
@@ -316,6 +330,9 @@ void Engine::Impl::start_runtime() {
     ro.dense_bf16   = options.dense_bf16;
     ro.mtp          = mtp;
     ro.read_threads = options.read_threads;
+    ro.tp_size      = options.tp_size;
+    ro.devices      = options.tp_size == 2 ? options.devices
+                                           : std::array<int, 2>{options.device, options.device};
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
@@ -345,7 +362,8 @@ void Engine::Impl::start_runtime() {
     load.bytes_read           = ws.bytes_read;
     load.host_to_device_bytes = ws.h2d_bytes;
 
-    memory.device               = options.device;
+    memory.device               = primary_dev;
+    memory.tp_size              = options.tp_size;
     memory.max_context          = options.max_context;
     memory.kv_cache             = options.kv_cache;
     memory.device_total_bytes   = total;

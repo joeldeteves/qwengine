@@ -163,6 +163,17 @@ const std::array kEntries{
               launch_epilogue<LinearEpilogue::SwiGlu>},
     Bf16Entry{2048, 6144, S, launch_gemv<2, 2, 2, S>, nullptr},
     Bf16Entry{2048, 10240, S, launch_gemv<2, 2, 2, S>, nullptr},
+    // TP2 sharded projections:
+    Bf16Entry{6144, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
+    Bf16Entry{4608, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
+    Bf16Entry{2048, 2048, F, launch_gemv<2, 2, 2, F>, nullptr},
+    Bf16Entry{512, 2048, LinearEpilogue::SwiGlu, launch_gemv<2, 2, 2, LinearEpilogue::SwiGlu>,
+              launch_epilogue<LinearEpilogue::SwiGlu>},
+    Bf16Entry{2048, 256, LinearEpilogue::SharedScale,
+              launch_gemv<2, 4, 1, LinearEpilogue::SharedScale>,
+              launch_epilogue<LinearEpilogue::SharedScale>},
+    Bf16Entry{124160, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{32, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
 };
 
 const Bf16Entry* find_entry(std::int32_t n, std::int32_t k, LinearEpilogue epilogue) {

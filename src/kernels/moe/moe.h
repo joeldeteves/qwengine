@@ -55,14 +55,27 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base);  // 256-byte aligned
 void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::int32_t M,
                       std::int32_t* idx, float* wts, cudaStream_t stream);
 
-// Routed expert gate/up + SwiGLU: x bf16 [M][2048] -> act bf16 [M][8][512].
+// Routed expert gate/up + SwiGLU: x bf16 [M][2048] -> act bf16 [M][8][512 / tp].
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
-                   const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream);
+                   const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream,
+                   std::int32_t tp = 1);
 
 // Routed expert down + weighted sum + y_shared + 4-stream GR write into X FP32 [M][4][2048].
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
-                             const float* inj, float* X, bool pdl, cudaStream_t stream);
+                             const float* inj, float* X, bool pdl, cudaStream_t stream,
+                             std::int32_t tp = 1);
+
+// TP2 partial-output variant: computes routed down + y_shared into BF16 or FP32 [M][2048]
+// (without writing X), ready for fused P2P all-reduce + GR residual write.
+void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+                                  const float* wts, const Nvfp4Experts& experts,
+                                  const float* y_shared, __nv_bfloat16* y_out, bool pdl,
+                                  cudaStream_t stream, std::int32_t tp = 2);
+void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+                                 const float* wts, const Nvfp4Experts& experts,
+                                 const float* y_shared, float* y_out, bool pdl,
+                                 cudaStream_t stream, std::int32_t tp = 2);
 
 // ------------------------------------------------------------------------------------- prefill
 // Prefill (eager, any T >= 1): expert-grouped BF16 tensor-core GEMMs over on-the-fly decoded NVFP4.
@@ -82,8 +95,11 @@ struct MoePrefillWorkspace {
 std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens);
 MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_tokens);
 
+// When `y_partial_out != nullptr` (TP2 mode), writes the local rank's combined FP32 [T][2048]
+// partial sum to `y_partial_out` instead of updating `X` (caller runs P2P all-reduce + GR write).
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
-                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream);
+                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
+                 std::int32_t tp = 1, float* y_partial_out = nullptr);
 
 }  // namespace qwengine::kernels

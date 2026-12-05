@@ -34,11 +34,11 @@ Layout layout(const StateOptions& o) {
   Layout l;
   l.num_qsa = o.has_mtp ? kQsaCaches : kMtpCache;
   std::size_t off = 0;
-  l.gdn_pool_bytes = kernels::gdn_state_pool_bytes(1);
+  l.gdn_pool_bytes = kernels::gdn_state_pool_bytes(1, o.tp);
   l.gdn_pool = off;    off = align_up(off + l.gdn_pool_bytes);
-  l.gdn_records = off; off = align_up(off + kernels::gdn_records_bytes());
+  l.gdn_records = off; off = align_up(off + kernels::gdn_records_bytes(o.tp));
   l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
-  l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap);
+  l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap, o.tp);
   l.indexer_bytes = kernels::indexer_state_bytes(cap);
   for (int i = 0; i < l.num_qsa; ++i) {
     l.kv[std::size_t(i)] = off;      off = align_up(off + l.kv_bytes);
@@ -63,7 +63,7 @@ std::size_t ModelState::device_bytes(const StateOptions& options) { return layou
 std::vector<PositionRegion> ModelState::position_regions(const StateOptions& options) {
   const Layout l = layout(options);
   const int32_t cap = round_capacity(options.max_context);
-  const auto planes = kernels::qsa_kv_planes(options.kv_format, cap);
+  const auto planes = kernels::qsa_kv_planes(options.kv_format, cap, options.tp);
   std::vector<PositionRegion> regions;
   for (int i = 0; i < l.num_qsa; ++i) {
     for (const auto& p : planes)
@@ -88,13 +88,15 @@ ModelState::ModelState(const StateOptions& options, void* memory)
   }
   auto* base = base_;
   gdn_pool_bytes_ = l.gdn_pool_bytes;
-  gdn_pool_ = kernels::gdn_state_pool_bind(base + l.gdn_pool, l.gdn_pool_bytes, 1);
-  gdn_records_ = kernels::gdn_records_bind(base + l.gdn_records, kernels::gdn_records_bytes());
+  gdn_pool_ = kernels::gdn_state_pool_bind(base + l.gdn_pool, l.gdn_pool_bytes, 1, options.tp);
+  gdn_records_ =
+      kernels::gdn_records_bind(base + l.gdn_records, kernels::gdn_records_bytes(options.tp), options.tp);
   gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base + l.gdn_control);
   num_qsa_caches_ = l.num_qsa;
   for (int i = 0; i < l.num_qsa; ++i) {
     QsaLayerState& q = qsa_[std::size_t(i)];
-    q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_);
+    q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_,
+                                      options.tp);
     auto* ix = base + l.indexer[std::size_t(i)];
     q.ring = reinterpret_cast<__nv_bfloat16*>(ix);
     q.block_keys = reinterpret_cast<__nv_bfloat16*>(ix + align_up(16 * 128 * 2));
@@ -140,8 +142,8 @@ __nv_bfloat16* ModelState::gdn_conv(int32_t gdn_layer) const {
 std::vector<ModelState::Region> ModelState::snapshot_regions() const {
   std::vector<Region> r;
   r.reserve(std::size_t(3 + num_qsa_caches_ + (options_.has_dflash ? 1 : 0)));
-  r.push_back({gdn_pool_.recurrent, kernels::gdn_state_slot_recurrent_bytes()});
-  r.push_back({gdn_pool_.conv, kernels::gdn_state_slot_conv_bytes()});
+  r.push_back({gdn_pool_.recurrent, kernels::gdn_state_slot_recurrent_bytes(options_.tp)});
+  r.push_back({gdn_pool_.conv, kernels::gdn_state_slot_conv_bytes(options_.tp)});
   r.push_back({ple_state_, std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2});
   for (int i = 0; i < num_qsa_caches_; ++i) {
     r.push_back({qsa_[std::size_t(i)].ring, 16 * 128 * 2});

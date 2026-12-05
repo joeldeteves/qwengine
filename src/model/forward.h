@@ -4,6 +4,7 @@
 // (PLE at layer 1, attention GR, GDN or QSA mixer, MLP GR, GPU-resident NVFP4 MoE),
 // final mixer + lm_head, and the MTP draft layer. Every launch goes to the caller's stream;
 // nothing allocates or synchronizes, so decode/verify bodies are CUDA-graph capturable.
+#include "kernels/comm/p2p_comm.h"
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
@@ -63,6 +64,11 @@ struct ForwardContext {
     cudaStream_t aux_stream              = nullptr;
     const RuntimeAblation* ablation      = nullptr;
     const DFlashWeights* dflash          = nullptr;
+    // TP2 communicator & rank metadata (tp_size == 1 leaves comm == nullptr).
+    kernels::P2pComm* comm               = nullptr;
+    int32_t tp_size                      = 1;
+    int32_t tp_rank                      = 0;
+    const Fp8Weight* peer_lm_head        = nullptr;  // rank 1's lm_head (on rank 0 for DFlash supplement)
 };
 
 class Forward {
@@ -81,6 +87,8 @@ public:
     }
 
     void embed(const StepIo& io, cudaStream_t s);
+    void layer_attn(int32_t l, const StepIo& io, cudaStream_t s);
+    void layer_moe(int32_t l, const StepIo& io, cudaStream_t s);
     void layer(int32_t l, const StepIo& io, cudaStream_t s);
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
                      cudaStream_t s);

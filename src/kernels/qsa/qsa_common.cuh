@@ -30,8 +30,17 @@ inline constexpr int kMaxKeys     = kTopBlocks * kBlock + kBlock - 1;  // 2051
 inline constexpr float kEps       = 1e-6f;
 
 // Geometry tag for the ported cinference KV codecs (Geometry::KVHeads).
+template <int TP = 1>
 struct KvGeometry {
-    static constexpr int KVHeads = kKvHeads;
+    static_assert(TP == 1 || TP == 2, "QSA supports TP in {1, 2}");
+    static constexpr int kTp       = TP;
+    static constexpr int Heads     = kHeads / TP;
+    static constexpr int KVHeads   = kKvHeads / TP;
+    static constexpr int Group     = Heads / KVHeads;  // 8 for both TP=1 and TP=2
+    static constexpr int QkvLd     = kQkvLd / TP;      // 9216 (TP1) / 4608 (TP2)
+    static constexpr int KeyCol    = kKeyCol / TP;     // 8192 (TP1) / 4096 (TP2)
+    static constexpr int ValueCol  = kValueCol / TP;   // 8704 (TP1) / 4352 (TP2)
+    static constexpr int OutLd     = Heads * kHeadDim; // 4096 (TP1) / 2048 (TP2)
 };
 
 }  // namespace qsa

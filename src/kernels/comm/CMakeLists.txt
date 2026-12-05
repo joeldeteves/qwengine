@@ -1,0 +1,6 @@
+add_library(qwengine_kernels_comm STATIC
+  p2p_comm.cu
+)
+qwengine_cuda_target(qwengine_kernels_comm)
+qwengine_internal_includes(qwengine_kernels_comm)
+target_link_libraries(qwengine_kernels_comm PUBLIC qwengine_core)

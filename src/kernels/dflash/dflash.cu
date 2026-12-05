@@ -778,16 +778,22 @@ __launch_bounds__(128) __global__
                                             const __nv_bfloat16* __restrict__ lm_scales,
                                             const std::int32_t* __restrict__ supp_ids,
                                             const std::int32_t* __restrict__ supp_count_dev,
-                                            float* __restrict__ supp_logits) {
+                                            float* __restrict__ supp_logits,
+                                            const std::uint8_t* __restrict__ lm_codes_hi,
+                                            const __nv_bfloat16* __restrict__ lm_scales_hi,
+                                            std::int32_t split_row) {
     const int n_supp = min(*supp_count_dev, kDflashMaxSupplement);
     const int warp   = static_cast<int>(threadIdx.x) >> 5;  // 0..3
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const int r      = static_cast<int>(blockIdx.x) * 4 + warp;
     if (r >= n_supp) return;
 
-    const std::int32_t tok   = supp_ids[r];
-    const std::uint8_t* wrow = lm_codes + static_cast<std::int64_t>(tok) * kDflashHidden;
-    const float scale        = __bfloat162float(lm_scales[tok]);
+    const std::int32_t tok       = supp_ids[r];
+    const bool use_hi            = (lm_codes_hi != nullptr && tok >= split_row);
+    const std::int32_t local_tok = use_hi ? (tok - split_row) : tok;
+    const std::uint8_t* wrow =
+        (use_hi ? lm_codes_hi : lm_codes) + static_cast<std::int64_t>(local_tok) * kDflashHidden;
+    const float scale = __bfloat162float((use_hi ? lm_scales_hi : lm_scales)[local_tok]);
 
     float acc[MaxRows];
 #pragma unroll
@@ -851,15 +857,20 @@ __launch_bounds__(128) __global__
                                              const __nv_bfloat16* __restrict__ lm_weight,
                                              const std::int32_t* __restrict__ supp_ids,
                                              const std::int32_t* __restrict__ supp_count_dev,
-                                             float* __restrict__ supp_logits) {
+                                             float* __restrict__ supp_logits,
+                                             const __nv_bfloat16* __restrict__ lm_weight_hi,
+                                             std::int32_t split_row) {
     const int n_supp = min(*supp_count_dev, kDflashMaxSupplement);
     const int warp   = static_cast<int>(threadIdx.x) >> 5;
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const int r      = static_cast<int>(blockIdx.x) * 4 + warp;
     if (r >= n_supp) return;
 
-    const std::int32_t tok     = supp_ids[r];
-    const __nv_bfloat16* wrow  = lm_weight + static_cast<std::int64_t>(tok) * kDflashHidden;
+    const std::int32_t tok       = supp_ids[r];
+    const bool use_hi            = (lm_weight_hi != nullptr && tok >= split_row);
+    const std::int32_t local_tok = use_hi ? (tok - split_row) : tok;
+    const __nv_bfloat16* wrow =
+        (use_hi ? lm_weight_hi : lm_weight) + static_cast<std::int64_t>(local_tok) * kDflashHidden;
     for (int s = 0; s < rows; ++s) {
         const __nv_bfloat16* xrow = x + static_cast<std::int64_t>(s) * kDflashHidden;
         float acc                 = 0.0f;
@@ -1071,15 +1082,19 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
 void dflash_score_supplement_fp8(const __nv_bfloat16* x, std::int32_t rows,
                                  const std::uint8_t* lm_codes, const __nv_bfloat16* lm_scales,
                                  const std::int32_t* supp_ids, const std::int32_t* supp_count_dev,
-                                 float* supp_logits, cudaStream_t stream) {
+                                 float* supp_logits, cudaStream_t stream,
+                                 const std::uint8_t* lm_codes_hi,
+                                 const __nv_bfloat16* lm_scales_hi, std::int32_t split_row) {
     if (rows <= 0) return;
     constexpr unsigned kBlocks = unsigned(kDflashMaxSupplement / 4);  // 128 CTAs x 4 warps = 512
     if (rows <= 7) {
         dflash_score_supplement_fp8_kernel<7><<<dim3(kBlocks), 128, 0, stream>>>(
-            x, rows, lm_codes, lm_scales, supp_ids, supp_count_dev, supp_logits);
+            x, rows, lm_codes, lm_scales, supp_ids, supp_count_dev, supp_logits,
+            lm_codes_hi, lm_scales_hi, split_row);
     } else {
         dflash_score_supplement_fp8_kernel<8><<<dim3(kBlocks), 128, 0, stream>>>(
-            x, rows, lm_codes, lm_scales, supp_ids, supp_count_dev, supp_logits);
+            x, rows, lm_codes, lm_scales, supp_ids, supp_count_dev, supp_logits,
+            lm_codes_hi, lm_scales_hi, split_row);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1087,11 +1102,12 @@ void dflash_score_supplement_fp8(const __nv_bfloat16* x, std::int32_t rows,
 void dflash_score_supplement_bf16(const __nv_bfloat16* x, std::int32_t rows,
                                   const __nv_bfloat16* lm_weight, const std::int32_t* supp_ids,
                                   const std::int32_t* supp_count_dev, float* supp_logits,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, const __nv_bfloat16* lm_weight_hi,
+                                  std::int32_t split_row) {
     if (rows <= 0) return;
     constexpr unsigned kBlocks = unsigned(kDflashMaxSupplement / 4);
     dflash_score_supplement_bf16_kernel<<<dim3(kBlocks), 128, 0, stream>>>(
-        x, rows, lm_weight, supp_ids, supp_count_dev, supp_logits);
+        x, rows, lm_weight, supp_ids, supp_count_dev, supp_logits, lm_weight_hi, split_row);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,9 +1,10 @@
 // Modified for qwengine from cinference:src/ops/linear_attention/gated_delta_net/recurrent.cuh @ 383e5db. See NOTICE.
 //
-// qwengine changes: single sequence, fixed 16/48 head geometry, strided q/k/v views into the conv
-// output, device-resident slot/commit control, and one staged kernel shared by the T=1 decode,
-// the verify record and the fold so that their arithmetic is identical by construction. Every
-// multiply-add in the recurrence is an explicit fmaf, so no path depends on compiler contraction.
+// qwengine changes: single sequence, 16/32 head geometry sharded by TP in {1, 2}, strided q/k/v
+// views into the conv output, device-resident slot/commit control, and one staged kernel shared by
+// the T=1 decode, the verify record and the fold so that their arithmetic is identical by
+// construction. Every multiply-add in the recurrence is an explicit fmaf, so no path depends on
+// compiler contraction.
 
 #pragma once
 
@@ -17,10 +18,10 @@
 
 namespace qwengine::kernels::gdn {
 
-inline constexpr int kDvPerWarp = 4;
-inline constexpr int kNumWarps  = 4;
-inline constexpr int kBlockDv   = kNumWarps * kDvPerWarp;
-inline constexpr int kQkPerLane = kStateDim / kWarpSize;
+inline constexpr int kDvPerWarp  = 4;
+inline constexpr int kNumWarps   = 4;
+inline constexpr int kBlockDv    = kNumWarps * kDvPerWarp;
+inline constexpr int kQkPerLane  = kStateDim / kWarpSize;
 inline constexpr int kStateTiles = kStateDim / kBlockDv;
 inline constexpr int kGroup      = kValueHeadCount / kQkHeadCount;
 inline constexpr int kMaxWidth   = gdn_dims::kMaxRecordWidth;
@@ -33,7 +34,6 @@ static_assert(kQkPerLane == 4);
 static_assert(kStateTiles == 8);
 static_assert(kGroup == 2);
 
-using gdn_dims::kConvChannels;
 using gdn_dims::kLayers;
 
 struct RawQkLane {
@@ -142,14 +142,18 @@ __device__ __forceinline__ void store_state_tile(const float (&state)[kDvPerWarp
     }
 }
 
+template <int TP>
 __device__ __forceinline__ std::int64_t state_layer_offset(std::int32_t slot, std::int32_t layer) {
-    return (static_cast<std::int64_t>(slot) * kLayers + layer) *
-           static_cast<std::int64_t>(gdn_dims::kRecurrentLayerElems);
+    using D = gdn_dims::Sharded<TP>;
+    return (static_cast<std::int64_t>(slot) * D::kLayers + layer) *
+           static_cast<std::int64_t>(D::kRecurrentLayerElems);
 }
 
+template <int TP>
 __device__ __forceinline__ std::int64_t conv_layer_offset(std::int32_t slot, std::int32_t layer) {
-    return (static_cast<std::int64_t>(slot) * kLayers + layer) *
-           static_cast<std::int64_t>(gdn_dims::kConvLayerElems);
+    using D = gdn_dims::Sharded<TP>;
+    return (static_cast<std::int64_t>(slot) * D::kLayers + layer) *
+           static_cast<std::int64_t>(D::kConvLayerElems);
 }
 
 // Record column of (layer, token) in every record plane.
@@ -159,14 +163,12 @@ __device__ __forceinline__ std::int64_t record_column(std::int32_t layer, std::i
 
 // ---------------------------------------------------------------------------------------------
 // Staged form (decode T=1, verify record T<=16, fold). One CTA owns one value head and a 16-row
-// state tile (4 warps x 4 rows, each lane 4 key columns). The CTA copies its whole raw block into
-// shared memory with independent asynchronous copies, forms each Q/K column's normalization scale
-// once, and runs the per-token transition from shared memory.
+// state tile (4 warps x 4 rows, each lane 4 key columns).
 
 enum class StagedMode { Decode, Record, Fold };
 
 struct StagedParams {
-    // Decode/Record sources: q/k/v views with a shared row stride, g/beta [T][48].
+    // Decode/Record sources: q/k/v views with a shared row stride, g/beta [T][32/TP].
     const __nv_bfloat16* q;
     const __nv_bfloat16* k;
     const __nv_bfloat16* v;
@@ -187,34 +189,37 @@ struct StagedParams {
     std::int32_t width;
 };
 
-// Fold: conv history of the committed prefix, tail3(source history ‖ record[0:commit]).
+// Fold: conv history of the committed prefix, tail3(source history || record[0:commit]).
+template <int TP>
 __device__ __forceinline__ void fold_conv_history(const StagedParams& p, std::int32_t layer,
                                                   std::int32_t tile_block, int tid,
                                                   const GdnStepControl& control,
                                                   std::int32_t commit) {
-    if (tile_block >= kConvChannels / 128) { return; }
+    using D = gdn_dims::Sharded<TP>;
+    constexpr std::int32_t kConvC = D::kConvChannels;
+    if (tile_block >= kConvC / 128) { return; }
     const std::int32_t channel = tile_block * 128 + tid;
     const __nv_bfloat16* source =
-        p.conv_state + conv_layer_offset(control.source_slot, layer) + channel;
+        p.conv_state + conv_layer_offset<TP>(control.source_slot, layer) + channel;
     __nv_bfloat16* destination =
-        p.conv_state + conv_layer_offset(control.destination_slot, layer) + channel;
-    const __nv_bfloat16* record = p.conv_record + record_column(layer, 0) * kConvChannels + channel;
+        p.conv_state + conv_layer_offset<TP>(control.destination_slot, layer) + channel;
+    const __nv_bfloat16* record = p.conv_record + record_column(layer, 0) * kConvC + channel;
     const auto tap              = [&](std::int32_t token) {
-        return record[static_cast<std::int64_t>(token) * kConvChannels];
+        return record[static_cast<std::int64_t>(token) * kConvC];
     };
     __nv_bfloat16 h0;
     __nv_bfloat16 h1;
     __nv_bfloat16 h2;
     if (commit == 0) {
         h0 = source[0];
-        h1 = source[kConvChannels];
-        h2 = source[2 * kConvChannels];
+        h1 = source[kConvC];
+        h2 = source[2 * kConvC];
     } else if (commit == 1) {
-        h0 = source[kConvChannels];
-        h1 = source[2 * kConvChannels];
+        h0 = source[kConvC];
+        h1 = source[2 * kConvC];
         h2 = tap(0);
     } else if (commit == 2) {
-        h0 = source[2 * kConvChannels];
+        h0 = source[2 * kConvC];
         h1 = tap(0);
         h2 = tap(1);
     } else {
@@ -222,18 +227,21 @@ __device__ __forceinline__ void fold_conv_history(const StagedParams& p, std::in
         h1 = tap(commit - 2);
         h2 = tap(commit - 1);
     }
-    destination[0]                 = h0;
-    destination[kConvChannels]     = h1;
-    destination[2 * kConvChannels] = h2;
+    destination[0]          = h0;
+    destination[kConvC]     = h1;
+    destination[2 * kConvC] = h2;
 }
 
-// Zero-smem, zero-barrier T=1 decode path: prefetches the 60 MB recurrent state tile BEFORE
-// pdl_wait() (overlapping gdn_conv + gdn_gating), then runs bit-exact FP32 recurrence in registers.
+// Zero-smem, zero-barrier T=1 decode path: prefetches the recurrent state tile BEFORE pdl_wait()
+// (overlapping gdn_conv + gdn_gating), then runs bit-exact FP32 recurrence in registers.
+template <int TP>
 __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int tile) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr int kVHeads          = D::kValueHeads;
     const int lane                 = static_cast<int>(threadIdx.x);
     const int warp                 = static_cast<int>(threadIdx.y);
-    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kValueHeadCount);
-    const std::int32_t state_tile  = tile / kValueHeadCount;
+    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kVHeads);
+    const std::int32_t state_tile  = tile / kVHeads;
     const std::uint32_t qk_head    = value_head / kGroup;
     const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
     const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
@@ -244,7 +252,7 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
     pdl_trigger();
     const std::int32_t src_slot = pdl_load_settled(&p.control->source_slot);
     float* const state_ptr =
-        p.recurrent + state_layer_offset(src_slot, p.layer) + head_offset;
+        p.recurrent + state_layer_offset<TP>(src_slot, p.layer) + head_offset;
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile_cg(state, state_ptr, dv_base, dqk_base);
     pdl_wait();
@@ -290,18 +298,21 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
     store_state_tile(state, state_ptr, dv_base, dqk_base);
 }
 
-// Verify record path: prefetches the 60 MB recurrent state tile BEFORE pdl_wait() (overlapping
+// Verify record path: prefetches the recurrent state tile BEFORE pdl_wait() (overlapping
 // gdn_conv_record + gdn_gating), stages all tokens via cp_async into smem (avoiding L1 thrash on
 // coherent strided views), and uses #pragma unroll 1 to keep register pressure low for PDL overlap.
+template <int TP>
 __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int tile) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr int kVHeads         = D::kValueHeads;
     constexpr int kThreads        = kWarpSize * kNumWarps;
     constexpr int kPacksPerColumn = kStateDim / 8;
 
     const int lane                 = static_cast<int>(threadIdx.x);
     const int warp                 = static_cast<int>(threadIdx.y);
     const int thread               = warp * kWarpSize + lane;
-    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kValueHeadCount);
-    const std::int32_t state_tile  = tile / kValueHeadCount;
+    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kVHeads);
+    const std::int32_t state_tile  = tile / kVHeads;
     const std::uint32_t qk_head    = value_head / kGroup;
     const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
     const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
@@ -320,7 +331,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
     pdl_trigger();
     const std::int32_t src_slot = pdl_load_settled(&p.control->source_slot);
     const float* const state_read =
-        p.recurrent + state_layer_offset(src_slot, p.layer) + head_offset;
+        p.recurrent + state_layer_offset<TP>(src_slot, p.layer) + head_offset;
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile_cg(state, state_read, dv_base, dqk_base);
     pdl_wait();
@@ -348,7 +359,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
                      value_base + token * p.qkv_ld + tile_dv + pack * 8);
     }
     for (int token = thread; token < valid; token += kThreads) {
-        const std::int64_t offset = static_cast<std::int64_t>(token) * kValueHeadCount + value_head;
+        const std::int64_t offset = static_cast<std::int64_t>(token) * kVHeads + value_head;
         cp_async<4>(&gate_raw[token].x, g_ptr + offset);
         cp_async<4>(&gate_raw[token].y, beta_ptr + offset);
     }
@@ -373,7 +384,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
             const int token = task / kPacksPerColumn;
             const int pack  = task - token * kPacksPerColumn;
             __nv_bfloat16* destination =
-                p.key_record + record_column(p.layer, token) * gdn_dims::kKeyDim +
+                p.key_record + record_column(p.layer, token) * D::kKeyDim +
                 static_cast<std::int64_t>(qk_head) * kStateDim;
             store_vec(destination + pack * 8, load_vec<uint4>(&key_raw[token][pack * 8]));
         }
@@ -382,13 +393,13 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
         const int token = task / (kBlockDv / 8);
         const int pack  = task - token * (kBlockDv / 8);
         __nv_bfloat16* destination =
-            p.value_record + record_column(p.layer, token) * gdn_dims::kValueDim +
+            p.value_record + record_column(p.layer, token) * D::kValueDim +
             static_cast<std::int64_t>(value_head) * kStateDim;
         store_vec(destination + tile_dv + pack * 8, load_vec<uint4>(&value_raw[token][pack * 8]));
     }
     if (state_tile == 0) {
         for (int token = thread; token < valid; token += kThreads) {
-            p.gate_record[record_column(p.layer, token) * kValueHeadCount + value_head] =
+            p.gate_record[record_column(p.layer, token) * kVHeads + value_head] =
                 gate_raw[token];
         }
     }
@@ -428,7 +439,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
         row_partials(state, query, partial);
         const float attn_val = gdn_row_sums(partial, lane);
         if ((lane & 7) == 0) {
-            p.out[static_cast<std::int64_t>(token) * gdn_dims::kValueDim +
+            p.out[static_cast<std::int64_t>(token) * D::kValueDim +
                   static_cast<std::int64_t>(value_head) * kStateDim + dv_base + owned_row] =
                 __float2bfloat16(attn_val * kOutputScale);
         }
@@ -437,14 +448,17 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
 
 // Zero-smem, zero-barrier background fold tile: minimal SM footprint so bg_stream interferes less
 // with concurrent MTP drafting.
+template <int TP>
 __device__ __forceinline__ void staged_fold_fast(const StagedParams& p,
                                                  const GdnStepControl& control, std::int32_t valid,
                                                  int tile) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr int kVHeads          = D::kValueHeads;
     const int lane                 = static_cast<int>(threadIdx.x);
     const int warp                 = static_cast<int>(threadIdx.y);
     const int thread               = warp * kWarpSize + lane;
-    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kValueHeadCount);
-    const std::int32_t z           = tile / kValueHeadCount;
+    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kVHeads);
+    const std::int32_t z           = tile / kVHeads;
     const std::uint32_t qk_head    = value_head / kGroup;
     const std::int32_t layer       = z / kStateTiles;
     const std::int32_t state_tile  = z % kStateTiles;
@@ -457,31 +471,29 @@ __device__ __forceinline__ void staged_fold_fast(const StagedParams& p,
     if (valid <= 0 && control.source_slot == control.destination_slot) return;
 
     const float* const state_read =
-        p.recurrent + state_layer_offset(control.source_slot, layer) + head_offset;
+        p.recurrent + state_layer_offset<TP>(control.source_slot, layer) + head_offset;
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile_cg(state, state_read, dv_base, dqk_base);
 
     const __nv_bfloat16* const key_base =
-        p.key_record + record_column(layer, 0) * gdn_dims::kKeyDim +
+        p.key_record + record_column(layer, 0) * D::kKeyDim +
         static_cast<std::int64_t>(qk_head) * kStateDim;
     const __nv_bfloat16* const value_base =
-        p.value_record + record_column(layer, 0) * gdn_dims::kValueDim +
+        p.value_record + record_column(layer, 0) * D::kValueDim +
         static_cast<std::int64_t>(value_head) * kStateDim;
     const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
 
 #pragma unroll 1
     for (std::int32_t token = 0; token < valid; ++token) {
         const RawQkLane key_lane =
-            load_raw_qk_lane(key_base + static_cast<std::int64_t>(token) * gdn_dims::kKeyDim,
-                             dqk_base);
+            load_raw_qk_lane(key_base + static_cast<std::int64_t>(token) * D::kKeyDim, dqk_base);
         const float key_factor = head_l2_scale(lane_sumsq(key_lane.value), lane);
         const uint2 gate =
-            p.gate_record[record_column(layer, token) * kValueHeadCount + value_head];
+            p.gate_record[record_column(layer, token) * kVHeads + value_head];
         const float alpha = expf(__uint_as_float(gate.x));
         const float beta  = __uint_as_float(gate.y);
         const float v_r   = __bfloat162float(
-            value_base[static_cast<std::int64_t>(token) * gdn_dims::kValueDim + dv_base +
-                       owned_row]);
+            value_base[static_cast<std::int64_t>(token) * D::kValueDim + dv_base + owned_row]);
 
         float key[kQkPerLane];
 #pragma unroll
@@ -501,31 +513,32 @@ __device__ __forceinline__ void staged_fold_fast(const StagedParams& p,
     }
 
     store_state_tile(state,
-                     p.recurrent + state_layer_offset(control.destination_slot, layer) +
+                     p.recurrent + state_layer_offset<TP>(control.destination_slot, layer) +
                          head_offset,
                      dv_base, dqk_base);
-    fold_conv_history(p, layer, static_cast<std::int32_t>(value_head) * kStateTiles + state_tile,
-                      thread, control, valid);
+    fold_conv_history<TP>(p, layer, static_cast<std::int32_t>(value_head) * kStateTiles + state_tile,
+                          thread, control, valid);
 }
 
-// Decode and record launch one CTA per tile (grid kValueHeadCount x 1 x kStateTiles); a fold grid
-// (kValueHeadCount x 1 x kLayers * kStateTiles, or any smaller one, e.g. for a background launch
+// Decode and record launch one CTA per tile (grid kValueHeads x 1 x kStateTiles); a fold grid
+// (kValueHeads x 1 x kLayers * kStateTiles, or any smaller one, e.g. for a background launch
 // that leaves SMs to concurrent work) sweeps the tiles in turn. Every tile's arithmetic is
 // independent of the grid.
-template <StagedMode Mode>
+template <StagedMode Mode, int TP>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
     gdn_staged_kernel(const __grid_constant__ StagedParams p) {
+    using D = gdn_dims::Sharded<TP>;
     if constexpr (Mode == StagedMode::Decode) {
         const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
-        staged_decode_fast(p, tile);
+        staged_decode_fast<TP>(p, tile);
         return;
     }
     if constexpr (Mode == StagedMode::Record) {
         const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
-        staged_record_fast(p, tile);
+        staged_record_fast<TP>(p, tile);
         return;
     }
-    constexpr int kTiles = kValueHeadCount * kLayers * kStateTiles;
+    constexpr int kTiles = D::kValueHeads * D::kLayers * kStateTiles;
     pdl_trigger();
     pdl_wait();
     const GdnStepControl control = *p.control;
@@ -533,7 +546,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
     const int ctas               = static_cast<int>(gridDim.x * gridDim.z);
     for (int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x); tile < kTiles;
          tile += ctas) {
-        staged_fold_fast(p, control, valid, tile);
+        staged_fold_fast<TP>(p, control, valid, tile);
     }
 }
 

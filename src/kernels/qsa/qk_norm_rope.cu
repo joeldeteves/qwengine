@@ -1,6 +1,6 @@
 // Modified for qwengine from cinference:src/ops/qk_rmsnorm_rope/qk_rmsnorm_rope.cu @ 383e5db. See NOTICE.
-// qwengine: 24 query / 2 key heads read in place from the fused qkv projection (query interleaved
-// with the output gate per head), FP32 effective multipliers, HF float32 RoPE table.
+// qwengine: 16/TP query and 2/TP key heads read in place from the fused qkv projection (query
+// interleaved with the output gate per head), FP32 effective multipliers, HF float32 RoPE table.
 #include "kernels/qsa/qsa.h"
 
 #include "core/device.h"
@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <stdexcept>
 
 namespace qwengine::kernels {
 namespace {
@@ -18,16 +19,14 @@ namespace {
 constexpr int kHeadPairs   = qsa::kHeadDim / 2;
 constexpr int kRotaryPairs = 16;  // lanes 0..15 hold dims 0..31, lanes 16..31 dims 32..63
 constexpr int kRowsPerCta  = 4;
-constexpr int kRowsPerToken = qsa::kHeads + qsa::kKvHeads;
 
-// One warp owns one head row of one token, query heads first. Lane l holds bf16 pairs l + 32k,
-// so the rotated dims [0, 64) are exactly the step-0 pairs: lane p < 16 holds first-half pair p
-// and lane 16 + p its partner; each lane rotates its own pair from the rounded BF16 values.
-// Programmatic dependent (pdl.cuh): the norm weights load before pdl_wait(), qkv after it.
+template <int TP>
 __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
     const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
     __nv_bfloat162* __restrict__ q_out, __nv_bfloat162* __restrict__ k_out, std::int32_t tokens) {
+    using G                     = qsa::KvGeometry<TP>;
+    constexpr int kRowsPerToken = G::Heads + G::KVHeads;
     pdl_trigger();
     const int lane = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
     const int row =
@@ -35,10 +34,10 @@ __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
     const int token = row / kRowsPerToken;
     const int head  = row - token * kRowsPerToken;
     if (token >= tokens) return;
-    const bool query = head < qsa::kHeads;
+    const bool query = head < G::Heads;
     const std::int64_t in_offset =
-        static_cast<std::int64_t>(token) * qsa::kQkvLd +
-        (query ? head * 2 * qsa::kHeadDim : qsa::kKeyCol + (head - qsa::kHeads) * qsa::kHeadDim);
+        static_cast<std::int64_t>(token) * G::QkvLd +
+        (query ? head * 2 * qsa::kHeadDim : G::KeyCol + (head - G::Heads) * qsa::kHeadDim);
     const auto* weight = reinterpret_cast<const float2*>(query ? q_weight : k_weight);
 
     float2 values[4];
@@ -47,7 +46,7 @@ __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
     for (int step = 0; step < 4; ++step) weights[step] = weight[lane + step * kWarpSize];
     pdl_wait();
     const auto* x = reinterpret_cast<const __nv_bfloat162*>(pdl_coherent(qkv) + in_offset);
-    float sum = 0.0f;
+    float sum     = 0.0f;
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
         const int pair = lane + step * kWarpSize;
@@ -82,24 +81,37 @@ __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
                         : __floats2bfloat162_rn(rotated_x.y, rotated_y.y);
 
     __nv_bfloat162* destination =
-        query ? q_out + (static_cast<std::int64_t>(token) * qsa::kHeads + head) * kHeadPairs
-              : k_out + (static_cast<std::int64_t>(token) * qsa::kKvHeads + head - qsa::kHeads) *
+        query ? q_out + (static_cast<std::int64_t>(token) * G::Heads + head) * kHeadPairs
+              : k_out + (static_cast<std::int64_t>(token) * G::KVHeads + head - G::Heads) *
                             kHeadPairs;
 #pragma unroll
     for (int step = 0; step < 4; ++step) destination[lane + step * kWarpSize] = out[step];
+}
+
+template <int TP>
+void launch_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
+                         const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
+                         __nv_bfloat16* k_out, cudaStream_t stream) {
+    using G         = qsa::KvGeometry<TP>;
+    const int rows  = tokens * (G::Heads + G::KVHeads);
+    CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kernel<TP>, dim3((rows + kRowsPerCta - 1) / kRowsPerCta),
+                          dim3(kRowsPerCta * 32), 0, stream, qkv, q_norm, k_norm, positions,
+                          reinterpret_cast<__nv_bfloat162*>(q_out),
+                          reinterpret_cast<__nv_bfloat162*>(k_out), tokens));
 }
 
 }  // namespace
 
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                      __nv_bfloat16* k_out, cudaStream_t stream) {
+                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t tp) {
+    if (tp != 1 && tp != 2) throw std::invalid_argument("qsa_qk_norm_rope: tp must be 1 or 2");
     if (tokens <= 0) return;
-    const int rows = tokens * kRowsPerToken;
-    CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kernel, dim3((rows + kRowsPerCta - 1) / kRowsPerCta),
-                          dim3(kRowsPerCta * 32), 0, stream, qkv, q_norm, k_norm, positions,
-                          reinterpret_cast<__nv_bfloat162*>(q_out),
-                          reinterpret_cast<__nv_bfloat162*>(k_out), tokens));
+    if (tp == 1) {
+        launch_qk_norm_rope<1>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream);
+    } else {
+        launch_qk_norm_rope<2>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream);
+    }
 }
 
 }  // namespace qwengine::kernels

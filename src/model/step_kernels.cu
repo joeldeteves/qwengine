@@ -68,15 +68,16 @@ __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, fl
     d[i] = s[i];
 }
 
+template <int TP>
 __global__ void select_mtp_qsa_kernel(__nv_bfloat16* q, __nv_bfloat16* qkv, __nv_bfloat16* q_idx,
                                       float* inj, const float* x_mtp, const StepOutDev* out,
                                       float* x_ar) {
   kernels::pdl_wait();
   kernels::pdl_trigger();
   constexpr int kXVecs    = dims::kStreamHidden / 4;                              // 2048 float4
-  constexpr int kQVecs    = dims::kQsaAttnOut / 8;                                // 512 uint4
-  constexpr int kQkvVecs  = dims::kQsaQProjRows / 8;                              // 1024 uint4
-  constexpr int kQkvRowV  = dims::kQsaQkvRows / 8;                                // 1152 uint4
+  constexpr int kQVecs    = (dims::kQsaAttnOut / TP) / 8;                         // 512 / TP uint4
+  constexpr int kQkvVecs  = (dims::kQsaQProjRows / TP) / 8;                       // 1024 / TP uint4
+  constexpr int kQkvRowV  = (dims::kQsaQkvRows / TP) / 8;                         // 1152 / TP uint4
   constexpr int kIdxVecs  = (dims::kIndexerHeads * dims::kIndexerHeadDim) / 8;    // 64 uint4
   const int32_t A = kernels::pdl_coherent(out)->accepted;
   const int tid = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
@@ -308,13 +309,17 @@ __launch_bounds__(256) __global__
 
 __global__ void gather_rows_kernel(const uint8_t* src_codes, const __nv_bfloat16* src_scales,
                                    const int32_t* vocab, int32_t k, uint8_t* dst_codes,
-                                   __nv_bfloat16* dst_scales) {
+                                   __nv_bfloat16* dst_scales, const uint8_t* src_codes_hi,
+                                   const __nv_bfloat16* src_scales_hi, int32_t split_row) {
   const int32_t row = blockIdx.x;
   const int32_t src = vocab[row];
-  const auto* s = reinterpret_cast<const uint4*>(src_codes + std::size_t(src) * k);
+  const bool use_hi = (src_codes_hi != nullptr && src >= split_row);
+  const int32_t idx = use_hi ? (src - split_row) : src;
+  const auto* s =
+      reinterpret_cast<const uint4*>((use_hi ? src_codes_hi : src_codes) + std::size_t(idx) * k);
   auto* d = reinterpret_cast<uint4*>(dst_codes + std::size_t(row) * k);
   for (int i = threadIdx.x; i < k / 16; i += blockDim.x) d[i] = s[i];
-  if (threadIdx.x == 0) dst_scales[row] = src_scales[src];
+  if (threadIdx.x == 0) dst_scales[row] = (use_hi ? src_scales_hi : src_scales)[idx];
 }
 
 __global__ void ablate_delta_add_kernel(float* __restrict__ X, const float* __restrict__ delta,
@@ -513,10 +518,17 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, cud
 }
 
 void step_select_mtp_qsa(__nv_bfloat16* q, __nv_bfloat16* qkv, __nv_bfloat16* q_idx, float* inj,
-                         const float* x_mtp, const StepOutDev* out, float* x_ar, cudaStream_t s) {
-  // 2048 + 512 + 1024 + 64 + 1 = 3649 threads -> 15 CTAs of 256.
-  CUDA_CHECK(kernels::pdl_launch(select_mtp_qsa_kernel, dim3(15), dim3(256), 0, s, q, qkv, q_idx,
-                                 inj, x_mtp, out, x_ar));
+                         const float* x_mtp, const StepOutDev* out, float* x_ar, cudaStream_t s,
+                         int32_t tp) {
+  if (tp == 2) {
+    // 2048 + 256 + 512 + 64 + 1 = 2881 threads -> 12 CTAs of 256.
+    CUDA_CHECK(kernels::pdl_launch(select_mtp_qsa_kernel<2>, dim3(12), dim3(256), 0, s, q, qkv,
+                                   q_idx, inj, x_mtp, out, x_ar));
+  } else {
+    // 2048 + 512 + 1024 + 64 + 1 = 3649 threads -> 15 CTAs of 256.
+    CUDA_CHECK(kernels::pdl_launch(select_mtp_qsa_kernel<1>, dim3(15), dim3(256), 0, s, q, qkv,
+                                   q_idx, inj, x_mtp, out, x_ar));
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -560,9 +572,11 @@ void step_greedy_draft_advance(const float* logits, int32_t vocab, const int32_t
 
 void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, const int32_t* vocab,
                      int32_t rows, int32_t k, uint8_t* dst_codes, __nv_bfloat16* dst_scales,
-                     cudaStream_t s) {
+                     cudaStream_t s, const uint8_t* src_codes_hi,
+                     const __nv_bfloat16* src_scales_hi, int32_t split_row) {
   if (k % 16 != 0) throw std::invalid_argument("gather_fp8_rows: k must be a multiple of 16");
-  gather_rows_kernel<<<rows, 128, 0, s>>>(src_codes, src_scales, vocab, k, dst_codes, dst_scales);
+  gather_rows_kernel<<<rows, 128, 0, s>>>(src_codes, src_scales, vocab, k, dst_codes, dst_scales,
+                                          src_codes_hi, src_scales_hi, split_row);
   CUDA_CHECK(cudaGetLastError());
 }
 

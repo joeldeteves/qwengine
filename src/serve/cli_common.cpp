@@ -110,7 +110,21 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
     } else if (arg == "--snapshots") {
         options.snapshots = parse_u32(value("--snapshots"), "snapshots");
     } else if (arg == "--device") {
-        options.device = parse_nonnegative_int(value("--device"), "device");
+        options.device     = parse_nonnegative_int(value("--device"), "device");
+        options.devices[0] = options.device;
+    } else if (arg == "--tp") {
+        options.tp_size = parse_nonnegative_int(value("--tp"), "tp");
+    } else if (arg == "--devices") {
+        const std::string_view spec(value("--devices"));
+        const std::size_t comma = spec.find(',');
+        if (comma == std::string_view::npos || spec.find(',', comma + 1) != std::string_view::npos) {
+            throw std::invalid_argument("--devices expects D0,D1 (two comma-separated GPU ids)");
+        }
+        const std::string a(spec.substr(0, comma));
+        const std::string b(spec.substr(comma + 1));
+        options.devices[0] = parse_nonnegative_int(a.c_str(), "devices[0]");
+        options.devices[1] = parse_nonnegative_int(b.c_str(), "devices[1]");
+        options.device     = options.devices[0];
     } else if (arg == "--chat-template") {
         options.chat_template_path = value("--chat-template");
     } else {
@@ -155,6 +169,12 @@ void validate_engine_options(const EngineOptions& options) {
         throw std::invalid_argument("--read-threads must be in [1,64]");
     }
     if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
+    if (options.tp_size != 1 && options.tp_size != 2) {
+        throw std::invalid_argument("--tp must be 1 or 2");
+    }
+    if (options.tp_size == 2 && options.devices[0] == options.devices[1]) {
+        throw std::invalid_argument("--tp 2 requires two distinct CUDA devices (--devices D0,D1)");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -169,7 +189,9 @@ std::string engine_flags_usage() {
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
-           "  --device N                CUDA device (default 0)\n"
+           "  --device N                CUDA device for TP1 (default 0)\n"
+           "  --tp 1|2                  tensor parallelism degree (default 1)\n"
+           "  --devices D0,D1           CUDA device pair for --tp 2 (default 0,1)\n"
            "  --chat-template FILE      override <model-dir>/tokenizer-compat/chat_template.jinja\n";
 }
 

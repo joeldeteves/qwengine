@@ -1,6 +1,6 @@
 # qwengine
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), or [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA Blackwell** (`sm_120a`, e.g. RTX 5090) or **NVIDIA Ampere** (`sm_80` / `sm_86`, e.g. A100, RTX A6000, A40, RTX 3090) GPU and system RAM.
+A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), or [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on single or dual (TP=2) **NVIDIA Blackwell** (`sm_120a`, e.g. RTX 5090) or **NVIDIA Ampere** (`sm_80` / `sm_86`, e.g. A100, RTX A6000, A40, RTX 3090) GPUs and system RAM.
 
 Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + optional **DFlash2** block-diffusion drafter (or built-in MTP draft layer) in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
 
@@ -13,6 +13,7 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 - **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
 - **Long context on single GPUs**: Fits **256K context** (`k8v8`) in **23.85 GiB** VRAM on 32 GB GPUs, and full **1M context (`--ctx 1048576`)** on 48 GB Ampere GPUs (`~33.3 GiB` total VRAM with `--kv k8v8`, or `~43.2 GiB` with unquantized `--kv bf16`).
+- **Single-process Tensor Parallelism (`--tp 2 --devices 0,1`)**: Shards MoE experts, GDN heads, QSA heads + KV cache, and `lm_head` across two P2P-capable GPUs inside one process (zero NCCL / MPI dependency) using fused P2P all-reduce + `gr_write` kernels (`~7–11 us`/AR over PCIe Gen4) and dual-GPU CUDA Graphs (`T = 1..8`). Cuts per-GPU VRAM nearly in half (`~11.6 GiB/GPU` at 8K ctx with DFlash2; `~14.9 GiB/GPU` at 512K ctx) while accelerating decode by **1.18–1.28×**.
 - **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
 - **OpenAI-compatible HTTP server (`qwengine-serve`)**: Text-only streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
@@ -55,6 +56,21 @@ Measured on a single NVIDIA RTX A6000 (`sm_86`, CUDA 13.2) with `RadixArk/Qwen4-
   - **~21.2 GiB** at short context (`8K–32K`, `k8v8`)
   - **~33.3 GiB** (`34,098 MiB` total process VRAM) at **1M context** (`--ctx 1048576 --kv k8v8`, `10.79 GiB` KV/state)
   - **~43.2 GiB** at **1M context** with unquantized BF16 KV (`--ctx 1048576 --kv bf16`, `20.71 GiB` KV/state)
+
+### Dual NVIDIA RTX A6000 (TP=2 over PCIe Gen4, `sm_86`, 2× 48 GB)
+
+Measured on dual PCIe Gen4 RTX A6000 (`--tp 2 --devices 0,1`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`, no NVLink) with `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`:
+
+| Workload | TP=1 (1× A6000) | TP=2 (2× A6000) | Speedup / Per-GPU VRAM |
+|---|---:|---:|---|
+| `pp1024+tg256` (`--spec none`) | 145.4 tok/s (`4,807 pp`) | **186.2 tok/s** (`4,535 pp`) | **1.28× decode** · `11.00 GiB/GPU` (vs `20.67 GiB`) |
+| `pp4096+tg256` (`--spec none`) | 141.5 tok/s (`5,223 pp`) | **180.7 tok/s** (`4,992 pp`) | **1.28× decode** · `11.00 GiB/GPU` |
+| `pp16384+tg256` (`--spec none`) | 140.3 tok/s (`5,031 pp`) | **179.2 tok/s** (`4,879 pp`) | **1.28× decode** · `11.00 GiB/GPU` |
+| `coding-turn1` (`--spec dflash`) | 370.5 tok/s (`880 pp`) | **438.4 tok/s** (`1,046 pp`) | **1.18× decode** · `11.57 GiB/GPU` (vs `21.19 GiB`) |
+| `coding-turn2` (`--spec dflash`) | 274.7 tok/s (`2,851 pp`) | **327.0 tok/s** (`3,130 pp`) | **1.19× decode** · `11.57 GiB/GPU` |
+
+- CUDA-graph step latency at **512K context** (`--ctx 524288 --kv k8v8`): **6,119 us** (`T=1`, `163.4 tok/s`), **7,747 us** (`T=4 verify+MTP`), **8,994 us** (`T=5 verify+MTP`).
+- Per-GPU VRAM at **512K context** (`--ctx 524288 --kv k8v8`): **~13.9–15.0 GiB/GPU** (with MTP or DFlash2), leaving >32 GiB/GPU free on 48 GB GPUs for co-located workloads.
 
 ## Requirements
 
@@ -186,6 +202,20 @@ On 48 GB+ GPUs (such as RTX A6000, A40, or A100 80 GB), you can raise `--ctx` up
   --kv k8v8
 ```
 
+To split weights and KV cache across two P2P-capable GPUs (e.g. dual RTX A6000 or dual RTX 3090), add `--tp 2 --devices 0,1`:
+
+```bash
+./build-sm86/apps/qwengine-serve \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --dflash-dir /path/to/qwen4-dflash2 \
+  --tp 2 \
+  --devices 0,1 \
+  --host 127.0.0.1 \
+  --port 8004 \
+  --ctx 524288 \
+  --kv k8v8
+```
+
 Exposes:
 - `GET /health`
 - `GET /v1/models`
@@ -208,7 +238,7 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
 - **Exact branchless FP8 & NVFP4 codecs (`src/kernels/common/fp4_fp8_codec.cuh`)**: On `sm_80`/`sm_86`, `E4M3FN -> half2/bf16x2` and `E2M1 <-> half2/bf16x2/float` use branchless integer bit-manipulation and FP16-product arithmetic instead of slow CUDA software fallbacks, while `sm_89+` / `sm_100+` continue compiling to native PTX instructions.
 - **SM_90+ feature guards**: Programmatic Dependent Launch (`pdl.cuh`, `moe_decode.cu`) compiles to no-ops below `sm_90`, and the SM_90+ Thread Block Cluster `gr_norm_down` kernel (`gr.cu`) automatically falls back to `gr_norm` + FP8 `SiluQuarter`.
 - **FP8 GEMM dispatch (`fp8_launch.cuh`)**: Standard weight-only FP8/NVFP4 decode and cuBLAS BF16/FP16 prefill paths run natively on Ampere; the `A8W8` FP8-activation path (`launch_fp8_a8`, requiring `sm_89+`) is compile-time guarded.
-- **Validation**: All 4 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`) pass on `sm_86`.
+- **Validation**: All 5 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`) pass on `sm_86` (single- and dual-GPU).
 
 ## Architecture Notes (`Qwen4-35B-A3B`)
 

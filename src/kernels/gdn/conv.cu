@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace qwengine::kernels {
 namespace {
@@ -28,6 +29,7 @@ void require_common(const __nv_bfloat16* qkvz, const float* conv_w, const __nv_b
 
 void require_pool(const GdnStatePool& pool, std::int32_t layer, const GdnStepControl* control,
                   const char* op) {
+    require(pool.tp == 1 || pool.tp == 2, op, "tp must be 1 or 2");
     require(aligned(pool.conv, 4) && pool.slots > 0, op, "invalid state pool");
     require(layer >= 0 && layer < gdn_dims::kLayers, op, "layer out of range");
     require(aligned(control, 16), op, "invalid control pointer");
@@ -36,33 +38,28 @@ void require_pool(const GdnStatePool& pool, std::int32_t layer, const GdnStepCon
 constexpr int kThreads       = 256;
 constexpr int kDecodeThreads = 64;
 
-} // namespace
-
-void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
-                     std::int32_t layer, const GdnStepControl* control, __nv_bfloat16* conv_out,
-                     cudaStream_t stream) {
-    constexpr const char* kOp = "gdn_conv_decode";
-    require_common(qkvz, conv_w, conv_out, kOp);
-    require_pool(pool, layer, control, kOp);
-    CUDA_CHECK(pdl_launch(gdn::conv_decode_kernel, dim3(gdn_dims::kConvChannels / kDecodeThreads),
+template <int TP>
+void launch_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
+                        std::int32_t layer, const GdnStepControl* control, __nv_bfloat16* conv_out,
+                        cudaStream_t stream) {
+    using D = gdn_dims::Sharded<TP>;
+    CUDA_CHECK(pdl_launch(gdn::conv_decode_kernel<TP>, dim3(D::kConvChannels / kDecodeThreads),
                           dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer, control,
                           conv_out));
 }
 
-void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
-                     std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
-                     std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream) {
-    constexpr const char* kOp = "gdn_conv_record";
-    require_common(qkvz, conv_w, conv_out, kOp);
-    require_pool(pool, layer, control, kOp);
-    require(aligned(records.conv, 4), kOp, "invalid conv record");
-    require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
-    const dim3 grid(gdn_dims::kConvChannels / kDecodeThreads);
+template <int TP>
+void launch_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
+                        std::int32_t layer, const GdnStepControl* control,
+                        const GdnRecords& records, std::int32_t tokens, __nv_bfloat16* conv_out,
+                        cudaStream_t stream) {
+    using D = gdn_dims::Sharded<TP>;
+    const dim3 grid(D::kConvChannels / kDecodeThreads);
     const dim3 block(kDecodeThreads);
     auto launch = [&](auto tag) {
         constexpr int ExactT = decltype(tag)::value;
-        CUDA_CHECK(pdl_launch(gdn::conv_record_kernel<ExactT>, grid, block, 0, stream, qkvz, conv_w,
-                              pool.conv, layer, control, records.conv, conv_out, tokens));
+        CUDA_CHECK(pdl_launch(gdn::conv_record_kernel<TP, ExactT>, grid, block, 0, stream, qkvz,
+                              conv_w, pool.conv, layer, control, records.conv, conv_out, tokens));
     };
     switch (tokens) {
     case 1: launch(std::integral_constant<int, 1>{}); break;
@@ -77,22 +74,67 @@ void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
     }
 }
 
+template <int TP>
+void launch_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
+                         const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
+                         __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream) {
+    using D                            = gdn_dims::Sharded<TP>;
+    constexpr std::int64_t pair_blocks = (D::kConvChannels / 2 + kThreads - 1) / kThreads;
+    const std::int64_t blocks          = pair_blocks * tokens;
+    require(blocks <= 0x7fffffff, "gdn_conv_prefill", "grid too large");
+    gdn::conv_prefill_kernel<TP><<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+        qkvz, conv_w, state_in, conv_out, tokens);
+    CUDA_CHECK(cudaGetLastError());
+    gdn::conv_prefill_state_kernel<TP><<<D::kConvChannels / kThreads, kThreads, 0, stream>>>(
+        qkvz, state_in, state_out, tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
+                     std::int32_t layer, const GdnStepControl* control, __nv_bfloat16* conv_out,
+                     cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_conv_decode";
+    require_common(qkvz, conv_w, conv_out, kOp);
+    require_pool(pool, layer, control, kOp);
+    if (pool.tp == 1) {
+        launch_conv_decode<1>(qkvz, conv_w, pool, layer, control, conv_out, stream);
+    } else {
+        launch_conv_decode<2>(qkvz, conv_w, pool, layer, control, conv_out, stream);
+    }
+}
+
+void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
+                     std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
+                     std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_conv_record";
+    require_common(qkvz, conv_w, conv_out, kOp);
+    require_pool(pool, layer, control, kOp);
+    require(records.tp == pool.tp, kOp, "records tp mismatch");
+    require(aligned(records.conv, 4), kOp, "invalid conv record");
+    require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
+    if (pool.tp == 1) {
+        launch_conv_record<1>(qkvz, conv_w, pool, layer, control, records, tokens, conv_out, stream);
+    } else {
+        launch_conv_record<2>(qkvz, conv_w, pool, layer, control, records, tokens, conv_out, stream);
+    }
+}
+
 void gdn_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
                       const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
-                      __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream) {
+                      __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream,
+                      std::int32_t tp) {
     constexpr const char* kOp = "gdn_conv_prefill";
+    require(tp == 1 || tp == 2, kOp, "tp must be 1 or 2");
     require_common(qkvz, conv_w, conv_out, kOp);
     require(aligned(state_in, 4) && aligned(state_out, 4), kOp, "invalid state pointer");
     require(tokens >= 1, kOp, "tokens must be positive");
-    constexpr std::int64_t pair_blocks = (gdn_dims::kConvChannels / 2 + kThreads - 1) / kThreads;
-    const std::int64_t blocks          = pair_blocks * tokens;
-    require(blocks <= 0x7fffffff, kOp, "grid too large");
-    gdn::conv_prefill_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
-        qkvz, conv_w, state_in, conv_out, tokens);
-    CUDA_CHECK(cudaGetLastError());
-    gdn::conv_prefill_state_kernel<<<gdn_dims::kConvChannels / kThreads, kThreads, 0, stream>>>(
-        qkvz, state_in, state_out, tokens);
-    CUDA_CHECK(cudaGetLastError());
+    if (tp == 1) {
+        launch_conv_prefill<1>(qkvz, conv_w, state_in, state_out, conv_out, tokens, stream);
+    } else {
+        launch_conv_prefill<2>(qkvz, conv_w, state_in, state_out, conv_out, tokens, stream);
+    }
 }
 
 } // namespace qwengine::kernels

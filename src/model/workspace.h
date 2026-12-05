@@ -21,6 +21,7 @@ struct WorkspaceOptions {
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
   bool has_dflash = false;     // allocate DFlash2 tap + block scratch
+  int32_t tp = 1;              // tensor-parallel factor (1 or 2)
 };
 
 struct Workspace {
@@ -79,7 +80,8 @@ struct Workspace {
   __nv_bfloat16* emb_n = nullptr;   // [T][2560]
 
   // Head.
-  float* logits = nullptr;  // [logit_rows][248320]
+  float* logits = nullptr;        // [logit_rows][248320] (full vocab on rank 0; unused on rank 1)
+  float* logits_shard = nullptr;  // [logit_rows][124160] when tp == 2
 
   // DFlash2 (only populated when options.has_dflash is true).
   int32_t dflash_max_ctx_rows = 0;        // min(max_tokens, kDflashRingCapacity)

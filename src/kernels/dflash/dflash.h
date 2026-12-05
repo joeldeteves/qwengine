@@ -124,13 +124,18 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
 void dflash_score_supplement_fp8(const __nv_bfloat16* x, std::int32_t rows,
                                  const std::uint8_t* lm_codes, const __nv_bfloat16* lm_scales,
                                  const std::int32_t* supp_ids, const std::int32_t* supp_count_dev,
-                                 float* supp_logits, cudaStream_t stream);
+                                 float* supp_logits, cudaStream_t stream,
+                                 const std::uint8_t* lm_codes_hi = nullptr,
+                                 const __nv_bfloat16* lm_scales_hi = nullptr,
+                                 std::int32_t split_row = 0);
 
 // BF16 validation-mode counterpart to dflash_score_supplement_fp8.
 void dflash_score_supplement_bf16(const __nv_bfloat16* x, std::int32_t rows,
                                   const __nv_bfloat16* lm_weight, const std::int32_t* supp_ids,
                                   const std::int32_t* supp_count_dev, float* supp_logits,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const __nv_bfloat16* lm_weight_hi = nullptr,
+                                  std::int32_t split_row = 0);
 
 // Exact 2-stage top-16 extraction over FP32 `logits` [rows][vocab] (descending, lower id wins ties).
 // If `id_map != nullptr`, remaps output ids via `id_map[v]`.

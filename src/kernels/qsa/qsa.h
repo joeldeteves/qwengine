@@ -36,7 +36,7 @@ namespace qwengine::kernels {
 //   x_n = bf16(x * rsqrt(mean(x^2) + 1e-6) * mult);  out = bf16(rope(x_n, positions[t])).
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                      __nv_bfloat16* k_out, cudaStream_t stream);
+                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t tp = 1);
 
 // ---------------------------------------------------------------------------------------------
 // 2. Paged KV cache (one per QSA layer). Single sequence with an identity page table: token
@@ -58,6 +58,7 @@ enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2 };
 struct QsaKvCache {
     QsaKvFormat format = QsaKvFormat::K8V4;
     int32_t capacity_tokens = 0;  // multiple of 64
+    int32_t tp = 1;               // tensor-parallel factor (1 or 2)
     void* k = nullptr;
     void* v = nullptr;
     void* k_scale = nullptr;
@@ -66,20 +67,22 @@ struct QsaKvCache {
 
 inline constexpr int32_t kQsaKvPageTokens = 64;
 
-// Bytes per token per layer (both KV heads): K8V4 804, K8V8 1032, BF16 2048.
-size_t qsa_kv_bytes_per_token(QsaKvFormat format);
+// Bytes per token per layer (local KV heads = 2 / tp): TP1 K8V4 804, K8V8 1032, BF16 2048.
+size_t qsa_kv_bytes_per_token(QsaKvFormat format, int32_t tp = 1);
 // Bytes of one layer's cache for `capacity_tokens` (rounded up to whole 64-token pages).
-size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens);
-// Carves the planes out of one allocation of qsa_kv_layer_bytes(format, capacity) bytes
+size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens, int32_t tp = 1);
+// Carves the planes out of one allocation of qsa_kv_layer_bytes(format, capacity, tp) bytes
 // (base 256-byte aligned). capacity_tokens is rounded up to a page multiple.
-QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_tokens);
+QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_tokens,
+                             int32_t tp = 1);
 // Byte extents of those planes in address order: k, k_scale, v, v_scale (BF16: k, v; then two
 // empty planes). Each is position-major: tokens < n use its first pages(n) * 64 * bytes / tokens.
 struct QsaKvPlane {
     std::size_t offset = 0;
     std::size_t bytes = 0;
 };
-std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tokens);
+std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tokens,
+                                        int32_t tp = 1);
 
 // Writes token t's K/V at positions[t]. k: bf16 [T][2][256] (ld 512); v: bf16 rows with
 // v + t * v_ld + head * 256 (v_ld = 13312 to read in place from qkv).
@@ -158,7 +161,7 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
 // For small T the key range is split across `qsa_attention_splits(T)` CTAs with an FP32 merge.
 // qsa_attention_workspace_bytes(max_tokens) covers every call with 1..max_tokens tokens.
 int32_t qsa_attention_splits(int32_t tokens);
-size_t qsa_attention_workspace_bytes(int32_t max_tokens);
+size_t qsa_attention_workspace_bytes(int32_t max_tokens, int32_t tp = 1);
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,

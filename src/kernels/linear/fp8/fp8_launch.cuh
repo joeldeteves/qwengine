@@ -16,6 +16,7 @@
 #include "kernels/linear/linear_output.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 
 namespace qwengine::kernels::detail {
@@ -101,9 +102,14 @@ void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
     constexpr int row_tiles = Geometry::kOutputRows / Schedule::kBlockRows;
     static_assert(Schedule::kRowFast || row_tiles <= 65535);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attribute = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attribute);
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        static std::atomic<bool> attr_set[16]{};
+        if (dev < 0 || dev >= 16 || !attr_set[dev].load(std::memory_order_acquire)) {
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            Schedule::kSharedBytes));
+            if (dev >= 0 && dev < 16) attr_set[dev].store(true, std::memory_order_release);
+        }
     }
     // The fast tile index is grid.x (no practical limit).
     const unsigned token_tiles = static_cast<unsigned>(div_up(call.tokens, Schedule::kBlockTokens));
@@ -170,9 +176,14 @@ void launch_fp8_a8_mma(const Fp8Call& call) {
     const int row_tiles   = Geometry::kOutputRows / Schedule::kBlockRows;
     const int token_tiles = div_up(call.tokens, Schedule::kBlockTokens);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attribute = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attribute);
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        static std::atomic<bool> attr_set[16]{};
+        if (dev < 0 || dev >= 16 || !attr_set[dev].load(std::memory_order_acquire)) {
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            Schedule::kSharedBytes));
+            if (dev >= 0 && dev < 16) attr_set[dev].store(true, std::memory_order_release);
+        }
     }
     kernel<<<row_tiles * token_tiles, Schedule::kThreads, Schedule::kSharedBytes, call.stream>>>(
         call.a8.codes, call.a8.scales, call.codes, call.scales, call.tokens,

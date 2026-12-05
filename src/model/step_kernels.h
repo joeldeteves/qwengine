@@ -85,7 +85,8 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, cud
 // Select accepted row A of MTP QSA state (X_mtp -> x_ar, plus q/qkv/q_idx/inj row A -> row 0)
 // so MTP indexer_score_topk, qsa_attention, and w.o run at T = 1 instead of T = 4.
 void step_select_mtp_qsa(__nv_bfloat16* q, __nv_bfloat16* qkv, __nv_bfloat16* q_idx, float* inj,
-                         const float* x_mtp, const StepOutDev* out, float* x_ar, cudaStream_t s);
+                         const float* x_mtp, const StepOutDev* out, float* x_ar, cudaStream_t s,
+                         int32_t tp = 1);
 
 // Record MTP draft slot `slot` (0..kMtpDrafts-1): out->mtp_drafts[slot] = scratch->ar_token[slot] =
 // scratch->mtp_token[0]. When dst != nullptr and src != nullptr, also copies src row 0 -> dst.
@@ -114,9 +115,11 @@ void step_greedy_draft_advance(const float* logits, int32_t vocab, const int32_t
                                int32_t slot, cudaStream_t s);
 
 // Draft head construction: dst row i = src row vocab[i] (FP8 codes of k bytes + BF16 scale).
+// When `src_codes_hi != nullptr` (TP2 sharded lm_head), rows >= `split_row` read from the peer shard.
 void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, const int32_t* vocab,
                      int32_t rows, int32_t k, uint8_t* dst_codes, __nv_bfloat16* dst_scales,
-                     cudaStream_t s);
+                     cudaStream_t s, const uint8_t* src_codes_hi = nullptr,
+                     const __nv_bfloat16* src_scales_hi = nullptr, int32_t split_row = 0);
 
 // Runtime directional ablation (rank-1 or rank-2 when dir2/weight2 non-null) on a 4-stream GR delta:
 //   X[t][s] += delta[t][s] - (*w1) * dot(d1, delta) * d1 - (*w2) * dot(d2, delta) * d2

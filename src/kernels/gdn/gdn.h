@@ -60,27 +60,51 @@ inline constexpr std::size_t kRecurrentLayerElems =
     static_cast<std::size_t>(kValueHeads) * kHeadDim * kHeadDim;                   // 524288
 inline constexpr std::size_t kConvLayerElems =
     static_cast<std::size_t>(kConvHistory) * kConvChannels;                        // 24576
+
+template <int TP>
+struct Sharded {
+    static_assert(TP == 1 || TP == 2, "GDN supports TP in {1, 2}");
+    static constexpr std::int32_t kLayers         = gdn_dims::kLayers;
+    static constexpr std::int32_t kQkHeads        = gdn_dims::kQkHeads / TP;
+    static constexpr std::int32_t kValueHeads     = gdn_dims::kValueHeads / TP;
+    static constexpr std::int32_t kHeadDim        = gdn_dims::kHeadDim;
+    static constexpr std::int32_t kKeyDim         = kQkHeads * kHeadDim;
+    static constexpr std::int32_t kValueDim       = kValueHeads * kHeadDim;
+    static constexpr std::int32_t kConvChannels   = 2 * kKeyDim + kValueDim;
+    static constexpr std::int32_t kConvHistory    = gdn_dims::kConvHistory;
+    static constexpr std::int32_t kQkvzLd         = kConvChannels + kValueDim;
+    static constexpr std::int32_t kZOffset        = kConvChannels;
+    static constexpr std::int32_t kAbLd           = 2 * kValueHeads;
+    static constexpr std::int32_t kMaxRecordWidth = gdn_dims::kMaxRecordWidth;
+    static constexpr std::int32_t kChunk          = gdn_dims::kChunk;
+    static constexpr std::size_t kRecurrentLayerElems =
+        static_cast<std::size_t>(kValueHeads) * kHeadDim * kHeadDim;
+    static constexpr std::size_t kConvLayerElems =
+        static_cast<std::size_t>(kConvHistory) * kConvChannels;
+};
 } // namespace gdn_dims
 
 // ---------------------------------------------------------------------------------------------
-// State pool: `slots` complete GDN state images (all 36 layers). Slot-major so one slot is two
+// State pool: `slots` complete GDN state images (all 30 layers). Slot-major so one slot is two
 // contiguous ranges (session snapshots copy a slot with two memcpys):
-//   recurrent FP32 [slots][36][48][128 v][128 k]   (3 MiB per layer, 108 MiB per slot)
-//   conv      BF16 [slots][36][3][10240]           (60 KiB per layer)
+//   recurrent FP32 [slots][30][32/tp][128 v][128 k]
+//   conv      BF16 [slots][30][3][8192/tp]
 struct GdnStatePool {
     float* recurrent         = nullptr;
     __nv_bfloat16* conv      = nullptr;
     std::int32_t slots       = 0;
+    std::int32_t tp          = 1;
 };
 
 // Total backing bytes for a pool of `slots` (>= 1) slots; regions are 256-byte aligned.
-std::size_t gdn_state_pool_bytes(std::int32_t slots);
-// Bytes of one slot's recurrent / conv image (all 36 layers).
-std::size_t gdn_state_slot_recurrent_bytes();
-std::size_t gdn_state_slot_conv_bytes();
-// Binds caller-owned device memory (>= gdn_state_pool_bytes(slots), 256-byte aligned).
-GdnStatePool gdn_state_pool_bind(void* backing, std::size_t backing_bytes, std::int32_t slots);
-// Per-(slot, layer) pointers; layer is the dense GDN index 0..35.
+std::size_t gdn_state_pool_bytes(std::int32_t slots, std::int32_t tp = 1);
+// Bytes of one slot's recurrent / conv image (all 30 layers).
+std::size_t gdn_state_slot_recurrent_bytes(std::int32_t tp = 1);
+std::size_t gdn_state_slot_conv_bytes(std::int32_t tp = 1);
+// Binds caller-owned device memory (>= gdn_state_pool_bytes(slots, tp), 256-byte aligned).
+GdnStatePool gdn_state_pool_bind(void* backing, std::size_t backing_bytes, std::int32_t slots,
+                                 std::int32_t tp = 1);
+// Per-(slot, layer) pointers; layer is the dense GDN index 0..29.
 float* gdn_recurrent_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer);
 __nv_bfloat16* gdn_conv_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer);
 
@@ -93,24 +117,25 @@ struct alignas(16) GdnStepControl {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Verify records for all 36 layers, width capacity 16 (column index = layer * 16 + t):
-//   conv  BF16 [36][16][10240]   raw conv inputs x[t] (qkvz cols 0..10239)
-//   key   BF16 [36][16][16][128] raw (unnormalized) keys
-//   value BF16 [36][16][48][128]
-//   gate  FP32 [36][16][48][2]   {g, beta}
+// Verify records for all 30 layers, width capacity 16 (column index = layer * 16 + t):
+//   conv  BF16 [30][16][8192/tp]   raw conv inputs x[t] (qkvz cols 0..8192/tp-1)
+//   key   BF16 [30][16][16/tp][128] raw (unnormalized) keys
+//   value BF16 [30][16][32/tp][128]
+//   gate  FP32 [30][16][32/tp][2]  {g, beta}
 struct GdnRecords {
     __nv_bfloat16* conv  = nullptr;
     __nv_bfloat16* key   = nullptr;
     __nv_bfloat16* value = nullptr;
     float* gate          = nullptr;
+    std::int32_t tp      = 1;
 };
 
-std::size_t gdn_records_bytes();
-GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes);
+std::size_t gdn_records_bytes(std::int32_t tp = 1);
+GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes, std::int32_t tp = 1);
 
 // ---------------------------------------------------------------------------------------------
-// Convolution. `qkvz` points at row 0 of the projection output (row stride 16384); only columns
-// 0..10239 are read. conv_out is BF16 [T][10240]. conv_w is F32 [10240][4].
+// Convolution. `qkvz` points at row 0 of the projection output (row stride 12288/tp); only columns
+// 0..8192/tp-1 are read. conv_out is BF16 [T][8192/tp]. conv_w is F32 [8192/tp][4].
 
 // T = 1, in place on the conv history of (control->source_slot, layer).
 void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
@@ -127,12 +152,13 @@ void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
 // history to `state_out` (may alias state_in).
 void gdn_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
                       const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
-                      __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream);
+                      __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream,
+                      std::int32_t tp = 1);
 
 // ---------------------------------------------------------------------------------------------
-// Gating: ab FP32 [T][96] -> g, beta FP32 [T][48]. A_log, dt_bias F32 [48].
+// Gating: ab FP32 [T][64/tp] -> g, beta FP32 [T][32/tp]. A_log, dt_bias F32 [32/tp].
 void gdn_gating(const float* ab, const float* A_log, const float* dt_bias, float* g, float* beta,
-                std::int32_t tokens, cudaStream_t stream);
+                std::int32_t tokens, cudaStream_t stream, std::int32_t tp = 1);
 
 // ---------------------------------------------------------------------------------------------
 // Recurrence. conv_out BF16 [T][10240] supplies q/k/v; g/beta FP32 [T][48]; core BF16 [T][6144].
@@ -167,16 +193,17 @@ void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream);
 // tokens with FP32 intermediates and FP32 FMA throughout, recurrent kernel for the tail.
 // state_in/state_out are one layer's FP32 [48][128][128] (may alias). Workspace (FP32
 // normalized q/k, U, W, intra-chunk Q.K, decays) is ~74.5 KiB per token, 0 for T < 64.
-std::size_t gdn_prefill_workspace_bytes(std::int32_t tokens);
+std::size_t gdn_prefill_workspace_bytes(std::int32_t tokens, std::int32_t tp = 1);
 void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                  const float* state_in, float* state_out, __nv_bfloat16* core,
                  std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
-                 cudaStream_t stream);
+                 cudaStream_t stream, std::int32_t tp = 1);
 
 // ---------------------------------------------------------------------------------------------
-// Gated output norm. core BF16 [T][6144]; z = qkvz + 10240 with row stride z_ld (16384);
-// w F32 [128] (plain weight); out BF16 [T][6144] (may not alias core).
+// Gated output norm. core BF16 [T][4096/tp]; z = qkvz + 8192/tp with row stride z_ld (12288/tp);
+// w F32 [128] (plain weight); out BF16 [T][4096/tp] (may not alias core).
 void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_t z_ld,
-                  const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream);
+                  const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream,
+                  std::int32_t tp = 1);
 
 } // namespace qwengine::kernels

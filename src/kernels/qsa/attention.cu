@@ -19,15 +19,13 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 
 namespace qwengine::kernels {
 namespace {
-
-using Geometry = qsa::KvGeometry;
 
 constexpr int kWarps        = 4;
 constexpr int kThreads      = kWarps * 32;
@@ -143,11 +141,12 @@ __device__ __forceinline__ KeyList make_key_list(std::int32_t p, std::int32_t co
 // scale in kscale[] (applied to the FP32 scores). K8V4 V: E2M1 code * E4M3 group scale in FP16
 // (exact). K8V8 V: E4M3 codes in FP16 (exact) with the per-key scale in vscale[] (folded into
 // the probabilities). Ends with the data visible to the CTA.
-template <QsaKvFormat Format>
+template <QsaKvFormat Format, int TP>
 __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, const int* pos,
                                            typename Elem<Format>::type* sk,
                                            typename Elem<Format>::type* sv, float* kscale,
                                            float* vscale, int thread) {
+    using Geometry = qsa::KvGeometry<TP>;
     if constexpr (Format == QsaKvFormat::BF16) {
         const auto* k = static_cast<const __nv_bfloat16*>(cache.k);
         const auto* v = static_cast<const __nv_bfloat16*>(cache.v);
@@ -159,7 +158,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
             const int part = idx % kParts;
             const int p    = pos[key];
             const std::int64_t off =
-                p >= 0 ? paged_kv_position_offset<kD, qsa::kKvHeads>(kv_head, p, part * 8) : 0;
+                p >= 0 ? paged_kv_position_offset<kD, Geometry::KVHeads>(kv_head, p, part * 8) : 0;
             cp_async_zfill<16, Cache::cg>(sk + key * kStride + part * 8, k + off, p >= 0 ? 16 : 0);
             cp_async_zfill<16, Cache::cg>(sv + key * kStride + part * 8, v + off, p >= 0 ? 16 : 0);
         }
@@ -316,14 +315,15 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
 
 // Final output of one query-head row held as values[r] = dim lane + 32 r (already normalized,
 // in the cache basis): inverse Hadamard for K8V4/K8V8, gate, BF16 store.
-template <QsaKvFormat Format>
+template <QsaKvFormat Format, int TP>
 __device__ __forceinline__ void store_output_row(float (&values)[8], int token, int head,
                                                  const __nv_bfloat16* __restrict__ qkv,
                                                  __nv_bfloat16* __restrict__ out, int lane) {
+    using G = qsa::KvGeometry<TP>;
     if constexpr (kRotated<Format>) normalized_hadamard_d256_inplace(values, lane);
     const __nv_bfloat16* gate =
-        qkv + static_cast<std::int64_t>(token) * qsa::kQkvLd + head * 2 * kD + kD;
-    __nv_bfloat16* dst = out + static_cast<std::int64_t>(token) * qsa::kOutLd + head * kD;
+        qkv + static_cast<std::int64_t>(token) * G::QkvLd + head * 2 * kD + kD;
+    __nv_bfloat16* dst = out + static_cast<std::int64_t>(token) * G::OutLd + head * kD;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const int d = lane + 32 * r;
@@ -331,12 +331,13 @@ __device__ __forceinline__ void store_output_row(float (&values)[8], int token, 
     }
 }
 
-template <QsaKvFormat Format, bool Split>
+template <QsaKvFormat Format, bool Split, int TP>
 __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
     const std::int32_t* __restrict__ counts, std::int32_t splits, float* __restrict__ part_o,
     float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out) {
+    using G = qsa::KvGeometry<TP>;
     using E = Elem<Format>;
     using T = typename E::type;
     extern __shared__ __align__(16) std::uint8_t smem[];
@@ -375,7 +376,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     const int per_split     = (chunks + splits - 1) / splits;
     const int chunk_begin   = split * per_split;
     const int chunk_end     = min(chunks, chunk_begin + per_split);
-    const std::int64_t unit = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits + split;
+    const std::int64_t unit = (static_cast<std::int64_t>(token) * G::KVHeads + kv_head) * splits + split;
 
     if constexpr (Split) {
         if (chunk_begin >= chunk_end) {  // no keys: publish empty ml; merge skips part_o
@@ -387,7 +388,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         }
     }
 
-    // Query tile: rows 0..11 = query heads 12*kv_head + row, 12..15 = 0. K8V4: the query is
+    // Query tile: rows 0..7 = query heads 8*kv_head + row. K8V4/K8V8: the query is
     // Hadamard-rotated and kept as FP16 hi + lo (staged in sK) so the scores lose nothing to the
     // FP16 rounding of the rotated query.
     T* sq_lo = sk;
@@ -395,7 +396,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         float values[8];
         if (row < qsa::kGroup) {
             const __nv_bfloat16* src =
-                q + (static_cast<std::int64_t>(token) * qsa::kHeads + kv_head * qsa::kGroup + row) * kD;
+                q + (static_cast<std::int64_t>(token) * G::Heads + kv_head * qsa::kGroup + row) * kD;
 #pragma unroll
             for (int r = 0; r < 8; ++r) values[r] = __bfloat162float(src[lane + 32 * r]);
             if constexpr (kRotated<Format>) normalized_hadamard_d256_inplace(values, lane);
@@ -448,7 +449,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         __syncthreads();  // previous chunk's PV reads of sv/sp are done
         if (thread < kChunkKeys) spos[thread] = thread < valid ? list.position(sel, key_base + thread) : -1;
         __syncthreads();
-        load_chunk<Format>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
+        load_chunk<Format, TP>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
 
         // S = Q K^T for this warp's 8 keys (one n-tile; one x4 ldmatrix covers two k-steps).
         {
@@ -635,19 +636,18 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             float values[8];
 #pragma unroll
             for (int r = 0; r < 8; ++r) values[r] = so[row * kOStride + lane + 32 * r];
-            store_output_row<Format>(values, token, kv_head * qsa::kGroup + row, qkv, out, lane);
+            store_output_row<Format, TP>(values, token, kv_head * qsa::kGroup + row, qkv, out, lane);
         }
     }
 }
 
-// Split-K merge: one CTA per (token, query head); thread d owns output dim d. Every split's
-// partial (empty splits wrote zeros) is loaded up front, independent of the split weights that
-// warp 0 forms meanwhile, so the kernel pays about two global-load latencies.
+// Split-K merge: one CTA per (token, query head); thread d owns output dim d.
 constexpr int kMergeThreads = kD;
-template <QsaKvFormat Format>
+template <QsaKvFormat Format, int TP>
 __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     const float* __restrict__ part_o, const float* __restrict__ part_ml, std::int32_t splits,
     const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ out) {
+    using G = qsa::KvGeometry<TP>;
     static_assert(kMaxSplits <= 64, "warp 0 reads two split states per lane");
     __shared__ float weight[kMaxSplits];
     __shared__ float row_values[kD];
@@ -661,18 +661,15 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     qkv     = pdl_coherent(qkv);
     const int thread  = static_cast<int>(threadIdx.x);
     const int lane    = thread & 31;
-    const int token   = static_cast<int>(blockIdx.x) / qsa::kHeads;
-    const int head    = static_cast<int>(blockIdx.x) % qsa::kHeads;
+    const int token   = static_cast<int>(blockIdx.x) / G::Heads;
+    const int head    = static_cast<int>(blockIdx.x) % G::Heads;
     const int kv_head = head / qsa::kGroup;
     const int row     = head % qsa::kGroup;
-    const std::int64_t base = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits;
+    const std::int64_t base = (static_cast<std::int64_t>(token) * G::KVHeads + kv_head) * splits;
     const float* src = part_o + (base * qsa::kGroup + row) * kD + thread;
-    // All 256 threads evaluate sigmoid(gate[d]) in parallel while warp 0 reduces part_ml,
-    // replacing 8 serial sigmoids in warp 0 at the end of the kernel (bit-identical).
     const __nv_bfloat16* gate =
-        qkv + static_cast<std::int64_t>(token) * qsa::kQkvLd + head * 2 * kD + kD;
+        qkv + static_cast<std::int64_t>(token) * G::QkvLd + head * 2 * kD + kD;
     sig_gate[thread] = sigmoid(__bfloat162float(gate[thread]));
-    // Read part_ml first so we skip empty splits (avoids loading unwritten/zero part_o tiles).
     if (thread < 32) {
         float2 ml[2];
         int last_active = -1;
@@ -732,7 +729,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
 #pragma unroll
         for (int r = 0; r < 8; ++r) values[r] = row_values[lane + 32 * r];
         if constexpr (kRotated<Format>) normalized_hadamard_d256_inplace(values, lane);
-        __nv_bfloat16* dst = out + static_cast<std::int64_t>(token) * qsa::kOutLd + head * kD;
+        __nv_bfloat16* dst = out + static_cast<std::int64_t>(token) * G::OutLd + head * kD;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int d = lane + 32 * r;
@@ -741,51 +738,97 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     }
 }
 
-std::once_flag g_attention_attributes_once;
+std::atomic<bool> g_attention_attributes_set[16]{};
 
-template <QsaKvFormat Format>
+void ensure_attention_attributes() {
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < 16 && g_attention_attributes_set[dev].load(std::memory_order_acquire)) {
+        return;
+    }
+    const void* kernels[] = {
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, true, 1>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, false, 1>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, true, 1>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, false, 1>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, true, 1>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, false, 1>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, true, 2>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, false, 2>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, true, 2>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, false, 2>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, true, 2>),
+        reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, false, 2>),
+    };
+    for (const void* kernel : kernels) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        SharedLayout::bytes));
+    }
+    if (dev >= 0 && dev < 16) {
+        g_attention_attributes_set[dev].store(true, std::memory_order_release);
+    }
+}
+
+template <QsaKvFormat Format, int TP>
 void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
             const int32_t* positions, const int32_t* selected, const int32_t* counts,
             int32_t tokens, int32_t splits, float* part_o, float* part_ml, __nv_bfloat16* out,
             cudaStream_t stream) {
+    using G = qsa::KvGeometry<TP>;
     const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
-    const dim3 grid(static_cast<unsigned>(splits), qsa::kKvHeads, static_cast<unsigned>(tokens));
+    const dim3 grid(static_cast<unsigned>(splits), G::KVHeads, static_cast<unsigned>(tokens));
     if (splits > 1) {
-        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, true>, grid, dim3(kThreads),
+        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, true, TP>, grid, dim3(kThreads),
                               SharedLayout::bytes, stream, planes, q, qkv, positions, selected, counts,
                               splits, part_o, part_ml, out));
-        CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format>, dim3(tokens * qsa::kHeads),
+        CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format, TP>, dim3(tokens * G::Heads),
                               dim3(kMergeThreads), 0, stream, static_cast<const float*>(part_o),
                               static_cast<const float*>(part_ml), splits, qkv, out));
     } else {
-        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false>, grid, dim3(kThreads),
+        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false, TP>, grid, dim3(kThreads),
                               SharedLayout::bytes, stream, planes, q, qkv, positions, selected, counts,
                               1, static_cast<float*>(nullptr), static_cast<float*>(nullptr), out));
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int TP>
+void dispatch_format(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
+                     const int32_t* positions, const int32_t* selected, const int32_t* counts,
+                     int32_t tokens, int32_t splits, float* part_o, float* part_ml,
+                     __nv_bfloat16* out, cudaStream_t stream) {
+    if (cache.format == QsaKvFormat::K8V4) {
+        launch<QsaKvFormat::K8V4, TP>(cache, q, qkv, positions, selected, counts, tokens, splits,
+                                      part_o, part_ml, out, stream);
+    } else if (cache.format == QsaKvFormat::K8V8) {
+        launch<QsaKvFormat::K8V8, TP>(cache, q, qkv, positions, selected, counts, tokens, splits,
+                                      part_o, part_ml, out, stream);
+    } else {
+        launch<QsaKvFormat::BF16, TP>(cache, q, qkv, positions, selected, counts, tokens, splits,
+                                      part_o, part_ml, out, stream);
+    }
+}
+
 }  // namespace
 
 int32_t qsa_attention_splits(int32_t tokens) {
     if (tokens > kSplitTokenLimit) return 1;
-    // ~2 CTAs per SM on 170 SMs for the two KV heads: tokens * splits ~ 170 (capped at 33).
     const int32_t want = (170 + tokens - 1) / tokens;
     return std::clamp(want, 1, kMaxSplits);
 }
 
-static std::size_t split_workspace_bytes(int32_t tokens, int32_t splits) {
+static std::size_t split_workspace_bytes(int32_t tokens, int32_t splits, int32_t tp) {
     if (splits <= 1) return 0;
-    const std::size_t units = static_cast<std::size_t>(tokens) * qsa::kKvHeads * splits * qsa::kGroup;
+    const std::size_t kv_heads = static_cast<std::size_t>(qsa::kKvHeads / tp);
+    const std::size_t units    = static_cast<std::size_t>(tokens) * kv_heads * splits * qsa::kGroup;
     return units * (kD + 2) * sizeof(float);
 }
 
-size_t qsa_attention_workspace_bytes(int32_t max_tokens) {
-    // Enough for every call with 1..max_tokens tokens (splits shrink as T grows, so the
-    // requirement is not monotonic in T).
+size_t qsa_attention_workspace_bytes(int32_t max_tokens, int32_t tp) {
+    if (tp != 1 && tp != 2) throw std::invalid_argument("qsa_attention: tp must be 1 or 2");
     std::size_t bytes = 0;
     for (int32_t t = 1; t <= std::min(max_tokens, kSplitTokenLimit); ++t) {
-        bytes = std::max(bytes, split_workspace_bytes(t, qsa_attention_splits(t)));
+        bytes = std::max(bytes, split_workspace_bytes(t, qsa_attention_splits(t), tp));
     }
     return bytes;
 }
@@ -794,41 +837,29 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream) {
+    if (cache.tp != 1 && cache.tp != 2) {
+        throw std::invalid_argument("qsa_attention: tp must be 1 or 2");
+    }
     if (tokens <= 0) return;
-    std::call_once(g_attention_attributes_once, [] {
-        const void* kernels[] = {
-            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, true>),
-            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, false>),
-            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, true>),
-            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, false>),
-            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, true>),
-            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, false>),
-        };
-        for (const void* kernel : kernels) {
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            SharedLayout::bytes));
-        }
-    });
+    ensure_attention_attributes();
     const int32_t splits = qsa_attention_splits(tokens);
     float* part_o  = nullptr;
     float* part_ml = nullptr;
     if (splits > 1) {
-        if (workspace_bytes < split_workspace_bytes(tokens, splits)) {
+        if (workspace_bytes < split_workspace_bytes(tokens, splits, cache.tp)) {
             throw std::invalid_argument("qsa_attention: workspace too small");
         }
-        const std::size_t units = static_cast<std::size_t>(tokens) * qsa::kKvHeads * splits * qsa::kGroup;
+        const std::size_t kv_heads = static_cast<std::size_t>(qsa::kKvHeads / cache.tp);
+        const std::size_t units    = static_cast<std::size_t>(tokens) * kv_heads * splits * qsa::kGroup;
         part_o  = static_cast<float*>(workspace);
         part_ml = part_o + units * kD;
     }
-    if (cache.format == QsaKvFormat::K8V4) {
-        launch<QsaKvFormat::K8V4>(cache, q, qkv, positions, selected, counts, tokens, splits,
-                                  part_o, part_ml, out, stream);
-    } else if (cache.format == QsaKvFormat::K8V8) {
-        launch<QsaKvFormat::K8V8>(cache, q, qkv, positions, selected, counts, tokens, splits,
-                                  part_o, part_ml, out, stream);
+    if (cache.tp == 1) {
+        dispatch_format<1>(cache, q, qkv, positions, selected, counts, tokens, splits, part_o,
+                           part_ml, out, stream);
     } else {
-        launch<QsaKvFormat::BF16>(cache, q, qkv, positions, selected, counts, tokens, splits,
-                                  part_o, part_ml, out, stream);
+        dispatch_format<2>(cache, q, qkv, positions, selected, counts, tokens, splits, part_o,
+                           part_ml, out, stream);
     }
 }
 

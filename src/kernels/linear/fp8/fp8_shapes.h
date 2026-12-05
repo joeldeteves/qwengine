@@ -59,5 +59,12 @@ extern const Fp8ShapeEntry kFp8N2560K2048;         // DFlash2 fused qkv_proj
 extern const Fp8ShapeEntry kFp8N12288K2048SwiGlu;  // DFlash2 fused gate_up_proj + SwiGLU
 extern const Fp8ShapeEntry kFp8N2048K6144;         // DFlash2 MLP down_proj
 extern const Fp8ShapeEntry kFp8N2048K10240;        // DFlash2 target feature fusion fc
+// TP2 sharded projections:
+extern const Fp8ShapeEntry kFp8N6144K2048;         // TP2 gdn.qkvz
+extern const Fp8ShapeEntry kFp8N4608K2048;         // TP2 qsa.qkv
+extern const Fp8ShapeEntry kFp8N2048K2048F32;      // TP2 gdn.out / qsa.o partial
+extern const Fp8ShapeEntry kFp8N512K2048SwiGlu;    // TP2 moe.shared_gate_up
+extern const Fp8ShapeEntry kFp8N2048K256;          // TP2 moe.shared_down
+extern const Fp8ShapeEntry kFp8N124160K2048;       // TP2 lm_head
 
 } // namespace qwengine::kernels::detail

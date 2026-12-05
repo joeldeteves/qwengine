@@ -358,9 +358,23 @@ int main(int argc, char** argv) {
             else if (a == "--dflash-draft-head") opt.dflash_use_draft_head = true;
             else if (a == "--dflash-full-head") opt.dflash_use_draft_head = false;
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
+            else if (a == "--ctx" && i + 1 < argc) opt.max_context = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
             else if (a == "--no-mtp") opt.mtp = false;
-            else throw std::invalid_argument("unknown arg: " + std::string(a));
+            else if (a == "--tp" && i + 1 < argc) opt.tp_size = std::stoi(argv[++i]);
+            else if (a == "--devices" && i + 1 < argc) {
+                std::string_view spec(argv[++i]);
+                auto c = spec.find(',');
+                if (c == std::string_view::npos) throw std::invalid_argument("--devices expects D0,D1");
+                opt.devices[0] = std::stoi(std::string(spec.substr(0, c)));
+                opt.devices[1] = std::stoi(std::string(spec.substr(c + 1)));
+            } else if (a == "--kv" && i + 1 < argc) {
+                std::string_view kv(argv[++i]);
+                if (kv == "k8v8") opt.kv = k::QsaKvFormat::K8V8;
+                else if (kv == "k8v4") opt.kv = k::QsaKvFormat::K8V4;
+                else if (kv == "bf16") opt.kv = k::QsaKvFormat::BF16;
+                else throw std::invalid_argument("unknown --kv: " + std::string(kv));
+            } else throw std::invalid_argument("unknown arg: " + std::string(a));
         }
 
         ModelRuntime rt(opt);
@@ -417,14 +431,16 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 2. Stage-by-stage breakdown
-        rt.reset_sequence();
-        rt.prefill(prompt);
-        profile_step_breakdown(rt, rt.has_dflash() ? 8 : 1, iters);
-        if (!rt.has_dflash()) {
+        // 2. Stage-by-stage breakdown (single-GPU only; TP2 runs peer-synchronized streams)
+        if (rt.tp_size() == 1) {
             rt.reset_sequence();
             rt.prefill(prompt);
-            profile_step_breakdown(rt, 4, iters);
+            profile_step_breakdown(rt, rt.has_dflash() ? 8 : 1, iters);
+            if (!rt.has_dflash()) {
+                rt.reset_sequence();
+                rt.prefill(prompt);
+                profile_step_breakdown(rt, 4, iters);
+            }
         }
         return 0;
     } catch (const std::exception& e) {

@@ -26,6 +26,7 @@ struct StateOptions {
   kernels::QsaKvFormat kv_format = kernels::QsaKvFormat::K8V8;
   bool has_mtp = true;
   bool has_dflash = false;
+  int32_t tp = 1;
 };
 
 struct QsaLayerState {

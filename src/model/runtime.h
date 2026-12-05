@@ -2,11 +2,12 @@
 
 // ModelRuntime owns everything one loaded Qwen4-35B-A3B model needs: GPU-resident weights (FP8
 // dense + NVFP4 routed experts + optional MTP), mmap/RAM FP8 PLE n-gram table, per-sequence
-// state, workspace, and the Forward composer. It runs eager prefill chunks; decode/verify graphs
-// are built on top of it by StepRunner (model/step_graph.h).
+// state, workspace, and the Forward composer. Supports single-GPU (tp_size = 1) and single-process
+// peer-to-peer 2-GPU tensor parallelism (tp_size = 2).
 #include "core/arena.h"
 #include "core/host_memory.h"
 #include "io/ple_store.h"
+#include "kernels/comm/p2p_comm.h"
 #include "kernels/linear/linear.h"
 #include "kernels/qsa/qsa.h"
 #include "model/config.h"
@@ -42,6 +43,8 @@ struct RuntimeOptions {
     bool dflash_use_draft_head       = true;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
+    int tp_size                      = 1;
+    std::array<int, 2> devices       = {0, 1};
 };
 
 struct PrefillHooks {
@@ -64,15 +67,29 @@ public:
 
     [[nodiscard]] const RuntimeOptions& options() const noexcept { return options_; }
     [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
-    [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
+    [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
+    [[nodiscard]] int device(int rank = 0) const noexcept { return devices_[std::size_t(rank)]; }
+    [[nodiscard]] kernels::P2pComm* comm() const noexcept { return comm_.get(); }
+
+    [[nodiscard]] const ModelWeights& weights(int rank = 0) const noexcept {
+        return weights_[std::size_t(rank)];
+    }
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
-    [[nodiscard]] ModelState& state() noexcept { return *state_; }
-    [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
-    [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
-    [[nodiscard]] const WorkspaceBuffer& workspace_buffer() const noexcept { return *workspace_; }
-    [[nodiscard]] Forward& forward() noexcept { return *forward_; }
-    [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
+    [[nodiscard]] ModelState& state(int rank = 0) noexcept { return *state_[std::size_t(rank)]; }
+    [[nodiscard]] const ModelState& state(int rank = 0) const noexcept {
+        return *state_[std::size_t(rank)];
+    }
+    [[nodiscard]] Workspace& ws(int rank = 0) noexcept {
+        return workspace_[std::size_t(rank)]->get();
+    }
+    [[nodiscard]] const WorkspaceBuffer& workspace_buffer(int rank = 0) const noexcept {
+        return *workspace_[std::size_t(rank)];
+    }
+    [[nodiscard]] Forward& forward(int rank = 0) noexcept { return *forward_[std::size_t(rank)]; }
+    [[nodiscard]] cudaStream_t stream(int rank = 0) const noexcept {
+        return stream_[std::size_t(rank)];
+    }
     [[nodiscard]] io::PleStore& ple_store() noexcept { return *ple_store_; }
     [[nodiscard]] const io::PleStore& ple_store() const noexcept { return *ple_store_; }
     [[nodiscard]] uint8_t* ple_staging_host() const noexcept {
@@ -119,19 +136,22 @@ private:
                        const PrefillHooks* hooks);
 
     RuntimeOptions options_;
+    int tp_size_ = 1;
+    std::array<int, 2> devices_{0, 1};
     ModelConfig config_;
-    cudaStream_t stream_     = nullptr;
-    cudaStream_t bg_stream_  = nullptr;  // lowest priority; verify GDN/PLE folds
-    cudaStream_t aux_stream_ = nullptr;  // short parallel branches inside a layer
-    ModelWeights weights_;
+    std::unique_ptr<kernels::P2pComm> comm_;
+    std::array<cudaStream_t, 2> stream_{nullptr, nullptr};
+    std::array<cudaStream_t, 2> bg_stream_{nullptr, nullptr};   // lowest priority; verify GDN/PLE folds
+    std::array<cudaStream_t, 2> aux_stream_{nullptr, nullptr};  // short parallel branches inside a layer
+    std::array<ModelWeights, 2> weights_{};
     DFlashWeights dflash_weights_;
     std::unique_ptr<io::PleStore> ple_store_;
-    std::unique_ptr<ModelState> state_;
-    std::unique_ptr<WorkspaceBuffer> workspace_;
-    std::unique_ptr<kernels::CublasLtContext> cublas_;
+    std::array<std::unique_ptr<ModelState>, 2> state_{};
+    std::array<std::unique_ptr<WorkspaceBuffer>, 2> workspace_{};
+    std::array<std::unique_ptr<kernels::CublasLtContext>, 2> cublas_{};
     MappedHostBuffer ple_buf_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
-    std::unique_ptr<Forward> forward_;
+    std::array<std::unique_ptr<Forward>, 2> forward_{};
     io::NgramHistory history_{};
     int32_t position_  = 0;
     int32_t last_rows_ = 0;

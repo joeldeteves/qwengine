@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -80,6 +81,8 @@ struct EngineOptions {
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;
     int device                         = 0;
+    int tp_size                        = 1;
+    std::array<int, 2> devices         = {0, 1};
     std::uint32_t max_context          = 131072;
     std::uint32_t max_pending_requests = 8;
     std::uint32_t pending_timeout_ms   = 30000;
@@ -478,6 +481,7 @@ struct GenerationResult {
 
 struct MemorySummary {
     int device                       = 0;
+    int tp_size                      = 1;
     std::uint32_t max_context        = 0;
     KvCacheStorage kv_cache          = KvCacheStorage::K8V8;
     std::size_t device_total_bytes   = 0;

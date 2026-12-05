@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 
@@ -277,10 +278,10 @@ __device__ __forceinline__ void mma_step(float (&acc)[TM / 16][2][4], const std:
     }
 }
 
-template <Mode MODE, int K, int TM>
+template <Mode MODE, int K, int TM, int Inter>
 __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     constexpr int KS = K / BK;
-    constexpr int NE = MODE == Mode::Up ? 2 * kInter : kHidden;
+    constexpr int NE = MODE == Mode::Up ? 2 * Inter : kHidden;
     using C = Cfg<K, TM>;
     extern __shared__ __align__(128) unsigned char smem[];
     unsigned char* a_smem = smem;
@@ -465,7 +466,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
                 const float c1 = acc[mt][nt][2 * half + 1] * f1;
                 if constexpr (MODE == Mode::Up) {
                     const float v = (c0 / (1.f + expf(-c0))) * c1;
-                    g.out[static_cast<std::size_t>(pb + row) * kInter + (n0 + cl) / 2] =
+                    g.out[static_cast<std::size_t>(pb + row) * Inter + (n0 + cl) / 2] =
                         f2bf_bits(v);
                 } else {
                     const int dst = g.w.pair_dst[pb + row];
@@ -478,21 +479,30 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     }
 }
 
-template <Mode MODE, int K, int TM>
+template <Mode MODE, int K, int TM, int Inter>
 void launch_wgemm(const GemmArgs& g, int grid, cudaStream_t stream) {
     constexpr int SMEM = Cfg<K, TM>::SMEM;
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        wgemm_kernel<MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    if (attr != cudaSuccess) throw std::runtime_error("moe_prefill: shared memory attribute failed");
-    wgemm_kernel<MODE, K, TM><<<grid, NT, SMEM, stream>>>(g);
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    static std::atomic<bool> attr_set[16]{};
+    if (dev < 0 || dev >= 16 || !attr_set[dev].load(std::memory_order_acquire)) {
+        const cudaError_t attr = cudaFuncSetAttribute(
+            wgemm_kernel<MODE, K, TM, Inter>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+        if (attr != cudaSuccess) {
+            throw std::runtime_error("moe_prefill: shared memory attribute failed");
+        }
+        if (dev >= 0 && dev < 16) attr_set[dev].store(true, std::memory_order_release);
+    }
+    wgemm_kernel<MODE, K, TM, Inter><<<grid, NT, SMEM, stream>>>(g);
     CUDA_CHECK(cudaGetLastError());
 }
 
-// Combine: sum_{k=0..7} wts[t,k] * down[t,k] + y_shared[t] -> 4-stream GR write into X.
+// Combine: sum_{k=0..7} wts[t,k] * down[t,k] + y_shared[t] -> 4-stream GR write into X (or partial_out).
+template <bool kPartialOut>
 __global__ void __launch_bounds__(kHidden / 4)
 prefill_combine_gr_kernel(const uint2* __restrict__ down, const float* __restrict__ wts,
                           const float* __restrict__ y_shared, const float* __restrict__ inj,
-                          float* __restrict__ X) {
+                          float* __restrict__ X, float* __restrict__ y_partial_out) {
     const int t = static_cast<int>(blockIdx.x);
     const int c = static_cast<int>(threadIdx.x);  // 0..511, owns channels 4c..4c+3
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
@@ -513,18 +523,23 @@ prefill_combine_gr_kernel(const uint2* __restrict__ down, const float* __restric
         acc[2] += ys.z;
         acc[3] += ys.w;
     }
-    const float4 g = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
-    const float gs[4] = {g.x, g.y, g.z, g.w};
+    if constexpr (kPartialOut) {
+        *reinterpret_cast<float4*>(y_partial_out + static_cast<std::size_t>(t) * kHidden + 4 * c) =
+            make_float4(acc[0], acc[1], acc[2], acc[3]);
+    } else {
+        const float4 g = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
+        const float gs[4] = {g.x, g.y, g.z, g.w};
 #pragma unroll
-    for (int s = 0; s < dims::kStreams; ++s) {
-        float4* dst = reinterpret_cast<float4*>(
-            X + (static_cast<std::size_t>(t) * dims::kStreams + s) * kHidden + 4 * c);
-        float4 xv = *dst;
-        xv.x = fmaf(gs[s], acc[0], xv.x);
-        xv.y = fmaf(gs[s], acc[1], xv.y);
-        xv.z = fmaf(gs[s], acc[2], xv.z);
-        xv.w = fmaf(gs[s], acc[3], xv.w);
-        *dst = xv;
+        for (int s = 0; s < dims::kStreams; ++s) {
+            float4* dst = reinterpret_cast<float4*>(
+                X + (static_cast<std::size_t>(t) * dims::kStreams + s) * kHidden + 4 * c);
+            float4 xv = *dst;
+            xv.x = fmaf(gs[s], acc[0], xv.x);
+            xv.y = fmaf(gs[s], acc[1], xv.y);
+            xv.z = fmaf(gs[s], acc[2], xv.z);
+            xv.w = fmaf(gs[s], acc[3], xv.w);
+            *dst = xv;
+        }
     }
 }
 
@@ -575,8 +590,10 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
 
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
-                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream) {
+                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
+                 std::int32_t tp, float* y_partial_out) {
     if (T <= 0) return;
+    if (tp != 1 && tp != 2) throw std::invalid_argument("moe_prefill: tp must be 1 or 2");
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
     prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
                                                          ws.wts, ws.counts);
@@ -594,11 +611,6 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     up_args.a = reinterpret_cast<const std::uint16_t*>(x);
     up_args.w = ws;
     up_args.out = reinterpret_cast<std::uint16_t*>(ws.act);
-    if (tm == 32) {
-        launch_wgemm<Mode::Up, kHidden, 32>(up_args, (2 * kInter / TN) * max_tiles, stream);
-    } else {
-        launch_wgemm<Mode::Up, kHidden, 128>(up_args, (2 * kInter / TN) * max_tiles, stream);
-    }
 
     GemmArgs dn_args;
     dn_args.codes = experts.w2;
@@ -608,14 +620,33 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     dn_args.a = reinterpret_cast<const std::uint16_t*>(ws.act);
     dn_args.w = ws;
     dn_args.out = reinterpret_cast<std::uint16_t*>(ws.down);
-    if (tm == 32) {
-        launch_wgemm<Mode::Down, kInter, 32>(dn_args, (kHidden / TN) * max_tiles, stream);
+
+    if (tp == 1) {
+        if (tm == 32) {
+            launch_wgemm<Mode::Up, kHidden, 32, kInter>(up_args, (2 * kInter / TN) * max_tiles, stream);
+            launch_wgemm<Mode::Down, kInter, 32, kInter>(dn_args, (kHidden / TN) * max_tiles, stream);
+        } else {
+            launch_wgemm<Mode::Up, kHidden, 128, kInter>(up_args, (2 * kInter / TN) * max_tiles, stream);
+            launch_wgemm<Mode::Down, kInter, 128, kInter>(dn_args, (kHidden / TN) * max_tiles, stream);
+        }
     } else {
-        launch_wgemm<Mode::Down, kInter, 128>(dn_args, (kHidden / TN) * max_tiles, stream);
+        constexpr int kInterTp2 = kInter / 2;
+        if (tm == 32) {
+            launch_wgemm<Mode::Up, kHidden, 32, kInterTp2>(up_args, (2 * kInterTp2 / TN) * max_tiles, stream);
+            launch_wgemm<Mode::Down, kInterTp2, 32, kInterTp2>(dn_args, (kHidden / TN) * max_tiles, stream);
+        } else {
+            launch_wgemm<Mode::Up, kHidden, 128, kInterTp2>(up_args, (2 * kInterTp2 / TN) * max_tiles, stream);
+            launch_wgemm<Mode::Down, kInterTp2, 128, kInterTp2>(dn_args, (kHidden / TN) * max_tiles, stream);
+        }
     }
 
-    prefill_combine_gr_kernel<<<T, kHidden / 4, 0, stream>>>(
-        reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, inj, X);
+    if (y_partial_out != nullptr) {
+        prefill_combine_gr_kernel<true><<<T, kHidden / 4, 0, stream>>>(
+            reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, nullptr, nullptr, y_partial_out);
+    } else {
+        prefill_combine_gr_kernel<false><<<T, kHidden / 4, 0, stream>>>(
+            reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, inj, X, nullptr);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
