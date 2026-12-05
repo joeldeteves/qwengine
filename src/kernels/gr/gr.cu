@@ -4,8 +4,10 @@
 #include "core/model_dims.h"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
+#include "kernels/common/fp4_fp8_codec.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
+#include "kernels/linear/linear.h"
 
 #include <cooperative_groups.h>
 #include <cuda_fp8.h>
@@ -124,10 +126,11 @@ __global__ __launch_bounds__(kThreads) void gr_norm_kernel(const float* __restri
 }
 
 // ------------------------------------------------------------------ fused norm + GR down
-namespace cg = cooperative_groups;
-
 constexpr int kDownRows      = dims::kGrLowRank;        // 256
+
+#if !defined(QWENGINE_MIN_ARCH) || QWENGINE_MIN_ARCH >= 90
 constexpr int kRLd           = dims::kGrLowRankPadded;  // 256
+namespace cg = cooperative_groups;
 constexpr int kFuseWarps     = dims::kHidden / 256;     // 8 K sub-slices of 256 inside a stream
 constexpr int kFuseThreads   = kFuseWarps * 32;         // 256
 constexpr int kFuseValues    = 8;                       // per lane: one 8-byte FP8 code pack
@@ -572,6 +575,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
         }
     }
 }
+#endif // QWENGINE_MIN_ARCH >= 90
 
 bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15) == 0; }
 
@@ -595,6 +599,7 @@ void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm,
     CUDA_CHECK(cudaGetLastError());
 }
 
+#if !defined(QWENGINE_MIN_ARCH) || QWENGINE_MIN_ARCH >= 90
 namespace {
 template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk < kFuseChunk)>
 void launch_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
@@ -642,6 +647,7 @@ void dispatch_norm_down(const float* X, std::int32_t tokens, const float* hc_nor
     }
 }
 } // namespace
+#endif // QWENGINE_MIN_ARCH >= 90
 
 void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   const __nv_bfloat16* inject, const std::uint8_t* down_codes,
@@ -657,6 +663,12 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
         (inject != nullptr && (!aligned16(inject) || !aligned16(inj)))) {
         throw std::invalid_argument("gr_norm_down: pointers must be 16-byte aligned");
     }
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    // Pre-Hopper GPUs lack Thread Block Clusters; fall back cleanly to gr_norm + FP8 SiluQuarter.
+    gr_norm(X, tokens, hc_norm, inject, Xn, inj, stream);
+    const Fp8RowWeight down{down_codes, down_scales, kDownRows, kWidth};
+    linear_fp8(Xn, tokens, down, linear_silu_quarter(r), nullptr, 0, stream, Fp8LinearPath::A16);
+#else
     if (inject != nullptr) {
         dispatch_norm_down<true>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn, inj, r,
                                  stream);
@@ -665,6 +677,7 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                                   nullptr, r, stream);
     }
     CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 } // namespace qwengine::kernels

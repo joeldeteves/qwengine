@@ -5,6 +5,7 @@
 // D256 KV-cache NVFP4 codec. Unlike weight artifacts, cache rows have no matrix-level divisor:
 // every represented value is exactly E2M1(code) * E4M3(scale) for its contiguous G16 group.
 
+#include "kernels/common/fp4_fp8_codec.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/qsa/paged_kv_address.cuh"
 
@@ -19,13 +20,14 @@ namespace qwengine::kernels {
 namespace detail {
 
 __device__ __forceinline__ float decode_nvfp4_e4m3(std::uint8_t storage) {
-    __nv_fp8x2_e4m3 value;
-    value.__x = static_cast<std::uint16_t>(storage) | (static_cast<std::uint16_t>(storage) << 8);
-    return static_cast<float2>(value).x;
+    const std::uint16_t dup =
+        static_cast<std::uint16_t>(storage) | (static_cast<std::uint16_t>(storage) << 8);
+    return fp8_e4m3x2_to_float2(dup).x;
 }
 
 __device__ __forceinline__ void
 pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint32_t& codes_hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile("{\n"
                  ".reg .b8 b0;\n"
                  ".reg .b8 b1;\n"
@@ -51,6 +53,18 @@ pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint
                    "f"(values[2].x), "f"(values[2].y), "f"(values[3].x), "f"(values[3].y),
                    "f"(values[4].x), "f"(values[4].y), "f"(values[5].x), "f"(values[5].y),
                    "f"(values[6].x), "f"(values[6].y), "f"(values[7].x), "f"(values[7].y));
+#else
+    const std::uint32_t b0 = e2m1_quant_pair(values[0].x, values[0].y);
+    const std::uint32_t b1 = e2m1_quant_pair(values[1].x, values[1].y);
+    const std::uint32_t b2 = e2m1_quant_pair(values[2].x, values[2].y);
+    const std::uint32_t b3 = e2m1_quant_pair(values[3].x, values[3].y);
+    const std::uint32_t b4 = e2m1_quant_pair(values[4].x, values[4].y);
+    const std::uint32_t b5 = e2m1_quant_pair(values[5].x, values[5].y);
+    const std::uint32_t b6 = e2m1_quant_pair(values[6].x, values[6].y);
+    const std::uint32_t b7 = e2m1_quant_pair(values[7].x, values[7].y);
+    codes_lo               = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    codes_hi               = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
+#endif
 }
 
 } // namespace detail
@@ -126,16 +140,17 @@ __device__ __forceinline__ int4 kv_cache_nvfp4_dequant_f16x8(const std::uint8_t*
     // therefore the exact FP16 expansion boundary, not an additional approximation.
     const std::uint32_t packed = load_vec<std::uint32_t>(codes);
     const std::uint8_t* bytes  = reinterpret_cast<const std::uint8_t*>(&packed);
-    __nv_fp8_e4m3 encoded_scale;
-    encoded_scale.__x    = scale_code;
-    const __half scale   = static_cast<__half>(encoded_scale);
-    const __half2 scale2 = __halves2half2(scale, scale);
+    const __half2 scale2       = fp8_e4m3_splat_half2(scale_code);
     unsigned half_bits[4];
 #pragma unroll
     for (int pair = 0; pair < 4; ++pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
         __nv_fp4x2_e2m1 encoded;
         encoded.__x         = bytes[pair];
         const __half2 value = __hmul2(static_cast<__half2>(encoded), scale2);
+#else
+        const __half2 value = __hmul2(e2m1x2_to_half2(bytes[pair]), scale2);
+#endif
         half_bits[pair]     = *reinterpret_cast<const unsigned*>(&value);
     }
     return make_int4(static_cast<int>(half_bits[0]), static_cast<int>(half_bits[1]),
@@ -151,16 +166,17 @@ __device__ __forceinline__ KVCacheNvfp4DequantizedF16x16
 kv_cache_nvfp4_dequant_f16x16(const std::uint8_t* codes, std::uint8_t scale_code) {
     const int2 packed         = load_vec<int2>(codes);
     const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&packed);
-    __nv_fp8_e4m3 encoded_scale;
-    encoded_scale.__x    = scale_code;
-    const __half scale   = static_cast<__half>(encoded_scale);
-    const __half2 scale2 = __halves2half2(scale, scale);
+    const __half2 scale2      = fp8_e4m3_splat_half2(scale_code);
     unsigned half_bits[8];
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
         __nv_fp4x2_e2m1 encoded;
         encoded.__x         = bytes[pair];
         const __half2 value = __hmul2(static_cast<__half2>(encoded), scale2);
+#else
+        const __half2 value = __hmul2(e2m1x2_to_half2(bytes[pair]), scale2);
+#endif
         half_bits[pair]     = *reinterpret_cast<const unsigned*>(&value);
     }
     return {

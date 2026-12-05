@@ -183,6 +183,10 @@ void launch_fp8_a8_mma(const Fp8Call& call) {
 // Quantizes the activations, then runs Small for T <= SmallLimit and Large otherwise.
 template <class Geometry, LinearEpilogue Kind, class Small, int SmallLimit, class Large>
 void launch_fp8_a8(const Fp8Call& call) {
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 89
+    (void)call;
+    throw std::runtime_error("linear_fp8: A8 FP8 MMA requires SM_89 or newer (use A16/Auto)");
+#else
     launch_fp8_a8_quantize(call.x, call.tokens, Geometry::kInputRows, call.a8, call.stream);
     const auto run = [&]<class Schedule>() {
         if ((call.tokens % Schedule::kBlockTokens) == 0) {
@@ -196,6 +200,7 @@ void launch_fp8_a8(const Fp8Call& call) {
     } else {
         run.template operator()<Large>();
     }
+#endif
 }
 
 } // namespace qwengine::kernels::detail

@@ -7,6 +7,7 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/fp4_fp8_codec.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/pdl.cuh"
@@ -97,12 +98,7 @@ __device__ __forceinline__ ChunkNvfp4 load_chunk(const std::uint8_t* codes,
     return ch;
 }
 
-__device__ __forceinline__ std::uint32_t f16x2_from_e4m3x2(std::uint16_t v) {
-    std::uint32_t r;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
-    return r;
-}
-
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ void bf16x2_from_e2m1x4(std::uint32_t w, std::uint32_t (&b)[4]) {
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -115,16 +111,16 @@ __device__ __forceinline__ void bf16x2_from_e2m1x4(std::uint32_t w, std::uint32_
         : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
         : "r"(w));
 }
+#endif
 
-// Native Blackwell NVFP4 -> BF16x2 decode without per-element global factor (hoisted to epilogue):
-// E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, which is 100% exact in BF16 (8 sig bits).
-// Compiles to 1x F2FP.BF16.E2M1.UNPACK_B + 1x HMUL2.BF16 per pair (2 insts vs 7 insts).
+// NVFP4 -> BF16x2 decode without per-element global factor (hoisted to epilogue):
+// E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, exact in BF16 and FP16.
 __device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, std::uint32_t (&o)[16]) {
-    const std::uint32_t s2 = f16x2_from_e4m3x2(ch.s);
-    const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&s2));
+    const std::uint32_t words[4] = {ch.q.x, ch.q.y, ch.q.z, ch.q.w};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const float2 sf = fp8_e4m3x2_to_float2(ch.s);
     const __nv_bfloat162 slo = __float2bfloat162_rn(sf.x);
     const __nv_bfloat162 shi = __float2bfloat162_rn(sf.y);
-    const std::uint32_t words[4] = {ch.q.x, ch.q.y, ch.q.z, ch.q.w};
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
         std::uint32_t h[4];
@@ -136,6 +132,20 @@ __device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, std::uint32_t
             o[4 * w + b] = *reinterpret_cast<const std::uint32_t*>(&cs);
         }
     }
+#else
+    const __half2 sh2 = fp8_e4m3x2_to_half2(ch.s);
+    const __half2 slo = __low2half2(sh2);
+    const __half2 shi = __high2half2(sh2);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const __half2 sc = w < 2 ? slo : shi;
+        const std::uint32_t word = words[w];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            o[4 * w + b] = e2m1x2_to_bf16x2_scaled_h2((word >> (8 * b)) & 0xffu, sc);
+        }
+    }
+#endif
 }
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
@@ -534,6 +544,11 @@ void require(bool ok, const char* what) {
 template <typename... Params, typename... Args>
 void launch_pdl(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cudaStream_t stream,
                 Args... args) {
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    (void)pdl;
+    kernel<<<grid, threads, 0, stream>>>(static_cast<Params>(args)...);
+    CUDA_CHECK(cudaGetLastError());
+#else
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
     cfg.blockDim = dim3(threads);
@@ -544,6 +559,7 @@ void launch_pdl(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cud
     cfg.attrs = attr;
     cfg.numAttrs = pdl ? 1 : 0;
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<Params>(args)...));
+#endif
 }
 
 }  // namespace

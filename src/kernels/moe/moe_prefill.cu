@@ -7,6 +7,7 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/fp4_fp8_codec.cuh"
 #include "kernels/common/math.h"
 
 #include <cuda_bf16.h>
@@ -76,10 +77,11 @@ __device__ __forceinline__ std::uint32_t pack_bf16x2(float lo, float hi) {
     return std::uint32_t(f2bf_bits(lo)) | (std::uint32_t(f2bf_bits(hi)) << 16);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ float2 e4m3x2_to_float2(std::uint16_t u) {
-    __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u), __NV_E4M3);
-    return __half22float2(*reinterpret_cast<__half2*>(&h));
+    return fp8_e4m3x2_to_float2(u);
 }
+#endif
 
 template <int Chunks>
 __device__ __forceinline__ int swz(int row, int chunk) {
@@ -210,6 +212,7 @@ enum class Mode { Up, Down };
 
 constexpr int TN = 128, BK = 64, AS = 3, NT = 256, KCH = BK / 8;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_val) {
     std::uint32_t r;
     asm("{\n"
@@ -221,6 +224,7 @@ __device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_v
         : "r"(byte_val));
     return r;
 }
+#endif
 
 template <int K, int TM>
 struct Cfg {
@@ -352,36 +356,55 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         for (int b = 0; b < 2; ++b)
             acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.f;
 
-    auto scales_of = [&](int ks, __nv_bfloat162 (&sc)[2][4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    using ScalePair = __nv_bfloat162;
+#else
+    using ScalePair = __half2;
+#endif
+    auto scales_of = [&](int ks, ScalePair (&sc)[2][4]) {
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int row = warp * 16 + nt * 8 + (lane >> 2);
             const std::uint32_t s4 =
                 *reinterpret_cast<const std::uint32_t*>(sc_smem + row * C::SCALE_ROW + ks * 4);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
             const float2 lo = e4m3x2_to_float2(std::uint16_t(s4 & 0xffff));
             const float2 hi = e4m3x2_to_float2(std::uint16_t(s4 >> 16));
             sc[nt][0] = __float2bfloat162_rn(lo.x);
             sc[nt][1] = __float2bfloat162_rn(lo.y);
             sc[nt][2] = __float2bfloat162_rn(hi.x);
             sc[nt][3] = __float2bfloat162_rn(hi.y);
+#else
+            const __half2 lo = fp8_e4m3x2_to_half2(std::uint16_t(s4 & 0xffff));
+            const __half2 hi = fp8_e4m3x2_to_half2(std::uint16_t(s4 >> 16));
+            sc[nt][0] = __low2half2(lo);
+            sc[nt][1] = __high2half2(lo);
+            sc[nt][2] = __low2half2(hi);
+            sc[nt][3] = __high2half2(hi);
+#endif
         }
     };
-    // Native Blackwell NVFP4 -> BF16x2 decode without global factor (hoisted to FP32 epilogue):
-    // E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, 100% exact in BF16 (8 sig bits).
-    auto decode = [&](int ks, int kk, const __nv_bfloat162 (&sc)[2][4], unsigned (&b)[BK / 16][2][2]) {
+    // NVFP4 -> BF16x2 decode without global factor (hoisted to FP32 epilogue):
+    // E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, exact in BF16 and FP16.
+    auto decode = [&](int ks, int kk, const ScalePair (&sc)[2][4], unsigned (&b)[BK / 16][2][2]) {
         const unsigned char* ws = w_smem + ((ks / C::R) % C::WS) * C::W_BYTES;
         const int kc = (ks % C::R) * BK + kk * 16;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int row = warp * 16 + nt * 8 + (lane >> 2);
-            const __nv_bfloat162 s = sc[nt][kk];
+            const ScalePair s = sc[nt][kk];
             const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
             const std::uint32_t h0 = bf16x2_from_e2m1x2((wd.x >> (8 * c)) & 0xffu);
             const std::uint32_t h1 = bf16x2_from_e2m1x2((wd.y >> (8 * c)) & 0xffu);
             const __nv_bfloat162 p0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), s);
             const __nv_bfloat162 p1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), s);
             b[kk][nt][0] = *reinterpret_cast<const unsigned*>(&p0);
             b[kk][nt][1] = *reinterpret_cast<const unsigned*>(&p1);
+#else
+            b[kk][nt][0] = e2m1x2_to_bf16x2_scaled_h2((wd.x >> (8 * c)) & 0xffu, s);
+            b[kk][nt][1] = e2m1x2_to_bf16x2_scaled_h2((wd.y >> (8 * c)) & 0xffu, s);
+#endif
             asm volatile("" : "+r"(b[kk][nt][0]), "+r"(b[kk][nt][1]));
         }
     };
@@ -395,7 +418,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         if (ks % C::R == 0 && chunk + C::WS - 1 < C::KC) load_w(chunk + C::WS - 1);
         issue(ks + AS - 1);
         if (ks == 0) {
-            __nv_bfloat162 sc0[2][4];
+            ScalePair sc0[2][4];
             scales_of(0, sc0);
 #pragma unroll
             for (int kk = 0; kk < BK / 16; ++kk) decode(0, kk, sc0, bcur);
@@ -403,7 +426,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         const std::uint16_t* A =
             reinterpret_cast<const std::uint16_t*>(a_smem + (ks % AS) * C::A_BYTES);
         const bool more = ks + 1 < KS;
-        __nv_bfloat162 scn[2][4];
+        ScalePair scn[2][4];
         if (more) scales_of(ks + 1, scn);
         auto after = [&](int kk) {
             if (more) decode(ks + 1, kk, scn, bnext);

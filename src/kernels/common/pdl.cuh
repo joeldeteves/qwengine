@@ -35,9 +35,17 @@
 
 namespace qwengine::kernels {
 
-__device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;"); }
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
 
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
 
 // `pointer` without its kernel-parameter provenance (see above): loads through it are coherent.
 template <class T>
@@ -58,6 +66,10 @@ __device__ __forceinline__ int pdl_load_settled(const int* p) {
 template <class... Params, class... Args>
 cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t smem,
                        cudaStream_t stream, Args&&... args) {
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    kernel<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+    return cudaGetLastError();
+#else
     cudaLaunchConfig_t cfg{};
     cfg.gridDim          = grid;
     cfg.blockDim         = block;
@@ -69,6 +81,7 @@ cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::si
     cfg.attrs                                          = attr;
     cfg.numAttrs                                       = 1;
     return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+#endif
 }
 
 } // namespace qwengine::kernels

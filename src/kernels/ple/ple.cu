@@ -4,6 +4,7 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/common/fp4_fp8_codec.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/pdl.cuh"
 
@@ -47,11 +48,8 @@ __launch_bounds__(kDequantThreads) __global__
     __align__(16) __nv_bfloat16 out[8];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        __nv_fp8x2_e4m3 lo, hi;
-        lo.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
-        hi.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
-        const float2 a = static_cast<float2>(lo);
-        const float2 b = static_cast<float2>(hi);
+        const float2 a = fp8_e4m3x2_to_float2(static_cast<std::uint16_t>(words[i] & 0xffffu));
+        const float2 b = fp8_e4m3x2_to_float2(static_cast<std::uint16_t>(words[i] >> 16));
         out[4 * i + 0] = __float2bfloat16_rn(a.x * scale);
         out[4 * i + 1] = __float2bfloat16_rn(a.y * scale);
         out[4 * i + 2] = __float2bfloat16_rn(b.x * scale);

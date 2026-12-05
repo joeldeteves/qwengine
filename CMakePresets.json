@@ -22,6 +22,26 @@
       }
     },
     {
+      "name": "ampere-sm86",
+      "displayName": "Ampere SM_86 (RTX 3090 / A6000 / A40) release binaries",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build-sm86",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "QWENGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "ampere-sm80",
+      "displayName": "Ampere SM_80 (A100) release binaries",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build-sm80",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "80",
+        "QWENGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
       "name": "install",
       "displayName": "Installer build using private CUDA toolkit in .cuda-toolkit/ with relative RPATH",
       "inherits": "release",

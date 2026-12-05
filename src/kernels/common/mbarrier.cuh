@@ -42,7 +42,9 @@ __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* bar
 }
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+#endif
 }
 
 } // namespace qwengine::kernels
