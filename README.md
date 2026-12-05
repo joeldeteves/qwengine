@@ -1,21 +1,24 @@
 # qwengine
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), built on Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
+A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), or [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA Blackwell** (`sm_120a`, e.g. RTX 5090) or **NVIDIA Ampere** (`sm_80` / `sm_86`, e.g. A100, RTX A6000, A40, RTX 3090) GPU and system RAM.
 
 Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + optional **DFlash2** block-diffusion drafter (or built-in MTP draft layer) in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
 
 ## Highlights
 
-- **Direct Hugging Face safetensors loading**: ~4.0 s cold load from `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (no repack step), keeping `embed_tokens` in VRAM when `>= 4 GiB` headroom is available.
+- **Direct Hugging Face safetensors loading**: ~4.0 s cold load on RTX 5090 (~8–9 s on RTX A6000) with no repack step, keeping `embed_tokens` in VRAM when `>= 4 GiB` headroom is available.
+- **Blackwell + Ampere support (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`)**: Preserves native Blackwell PTX (`cvt.rn.bf16x2.e2m1x2`, `cvt.rn.f16x2.e4m3x2`, SM_90+ PDL, and Thread Block Clusters) on `sm_120a` while providing exact branchless FP16-product NVFP4/FP8 codecs and automatic SM_90+ fallbacks for Ampere (`sm_80`/`sm_86`) GPUs.
 - **Native DFlash2 block-diffusion speculative decoding (`--dflash-dir`)**: 5-layer parallel 7-token drafter (`block_size = 8`) with 10 MiB sliding-window KV ring (`window = 2048`), dynamic 2-tap grouped convolutions, B=8 shared-KV split-K attention, Tensor Core SwiGLU MLP, lazy rank-256 candidate selector, and an L2-resident 32K draft head + per-sequence 512-token supplement (default on; opt out with `--dflash-full-head`). Replaces MTP when enabled, using **0.44 GiB less VRAM** at 256K context (`23.85 GiB` total).
-- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell `cvt.rn.bf16x2.e2m1x2` + `HMUL2.BF16` and double-buffered `T=1..8` expert deduplication.
+- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell PTX on `sm_120a` or branchless FP16-product unpack on Ampere (`sm_80`/`sm_86`), with double-buffered `T=1..8` expert deduplication.
 - **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
-- **Full 256K context in 32 GB VRAM**: `23.85 GiB` total VRAM at `--ctx 262144 --prefill-chunk 4096 --kv k8v8 --spec auto --dflash-dir ...` (`22.48 GiB` at 128K with MTP).
+- **Long context on single GPUs**: Fits **256K context** (`k8v8`) in **23.85 GiB** VRAM on 32 GB GPUs, and full **1M context (`--ctx 1048576`)** on 48 GB Ampere GPUs (`~33.3 GiB` total VRAM with `--kv k8v8`, or `~43.2 GiB` with unquantized `--kv bf16`).
 - **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
-- **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
+- **OpenAI-compatible HTTP server (`qwengine-serve`)**: Text-only streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
-## Measured Performance (RTX 5090)
+## Measured Performance
+
+### NVIDIA RTX 5090 (Blackwell `sm_120a`, 32 GB)
 
 Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
 
@@ -34,9 +37,41 @@ Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Q
 - Cold startup time: **4.1–4.3 s** (including `0.14 s` DFlash2 load from page cache / NVMe).
 - VRAM usage (DFlash2): **21.19–21.45 GiB** at 8K–33K ctx, **23.85 GiB** at 256K ctx (`k8v8`, `prefill-chunk 4096`, VRAM-resident `embed_tokens`).
 
-## Quick Install (RTX 5090, Linux x86_64)
+### NVIDIA RTX A6000 (Ampere `sm_86`, 48 GB)
 
-No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (`46.1 GB`):
+Measured on a single NVIDIA RTX A6000 (`sm_86`, CUDA 13.2) with `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
+
+| Workload | `--spec none` | `--spec auto` (MTP) | `--spec auto` (DFlash2) | DFlash2 Acceptance |
+|---|---:|---:|---:|---|
+| `coding-turn1` (greedy) | 145.0 tok/s | 261.3 tok/s | **343.5 tok/s** | 3.44 a/r (`4.44 tok/rd`) |
+| `coding-turn2` (greedy) | 144.7 tok/s | 252.9 tok/s | **311.7 tok/s** | 3.12 a/r (`4.12 tok/rd`) |
+| `pp1024+tg256` | 146.2 tok/s (`4,868 pp`) | 205.0 tok/s | **199.2 tok/s** (`4,704 pp`) | 1.41 DF / 5.75 lkp |
+| `pp4096+tg256` | 142.5 tok/s (`5,332 pp`) | 257.8 tok/s | **527.6 tok/s** (`5,177 pp`) | 6.53 lkp |
+| `pp16384+tg256` | 141.2 tok/s (`5,133 pp`) | 243.3 tok/s | **540.7 tok/s** (`4,997 pp`) | 2.00 DF / 6.67 lkp |
+
+- CUDA-graph step latency (`qwengine-profile`): **7,663 us** (`T=1`, `130.5 tok/s`), **9,373 us** (`T=4 verify+DFlash2`), **11,617 us** (`T=8 verify+DFlash2`).
+- Cold startup time: **~8.9–9.4 s** (including `0.35 s` DFlash2 load from RAM-cached safetensors).
+- VRAM usage (DFlash2, `prefill-chunk 4096`, VRAM-resident `embed_tokens`):
+  - **~21.2 GiB** at short context (`8K–32K`, `k8v8`)
+  - **~33.3 GiB** (`34,098 MiB` total process VRAM) at **1M context** (`--ctx 1048576 --kv k8v8`, `10.79 GiB` KV/state)
+  - **~43.2 GiB** at **1M context** with unquantized BF16 KV (`--ctx 1048576 --kv bf16`, `20.71 GiB` KV/state)
+
+## Requirements
+
+- **GPU (one of):**
+  - NVIDIA Blackwell (`sm_120a`, e.g. RTX 5090, >= 32 GB VRAM, driver >= 580)
+  - NVIDIA Ampere (`sm_80` e.g. A100 40/80 GB, or `sm_86` e.g. RTX A6000 48 GB, A40 48 GB, RTX 3090 24 GB)
+  - Ada (`sm_89`) and Hopper (`sm_90a`) targets are also accepted by `CMAKE_CUDA_ARCHITECTURES`
+- **VRAM sizing:**
+  - **24 GB (e.g. RTX 3090):** Fits model + DFlash2 (`~21.2 GiB` with `embed_tokens` automatically offloaded to host RAM when headroom `< 4 GiB`, leaving room for short-to-medium contexts with `--kv k8v8`).
+  - **32 GB (e.g. RTX 5090):** Fits full **256K context** (`k8v8`) with `embed_tokens` in VRAM (`23.85 GiB`).
+  - **48 GB+ (e.g. RTX A6000, A40, A100 80 GB):** Fits full **1M context** (`--ctx 1048576`) in either `--kv k8v8` (`~33.3 GiB`) or `--kv bf16` (`~43.2 GiB`).
+- **System RAM:** `>= 32 GB` (64 GB+ recommended so the `19.07 GiB` `mmap`'d PLE table stays hot in the Linux page cache; SSD paging will heavily bottleneck decode).
+- **Toolchain:** Linux x86_64, `git`, `curl`, CMake >= 3.28, Ninja, C++20 compiler, CUDA Toolkit (12.8+ / 13.x; `nvcc` supporting your target arch).
+
+## Quick Install (RTX 5090 / `sm_120a`, Linux x86_64)
+
+For RTX 5090 (`sm_120a`), the upstream installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (`46.1 GB`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/satellitedown/qwengine/main/get.sh | bash
@@ -53,32 +88,56 @@ In the menu:
    qwengine update   # pull updates, rebuild, and check model revision
    ```
 
-## Requirements
+> **Ampere / non-Blackwell GPUs:** Build manually with the Ampere CMake presets below rather than `get.sh` (which defaults to `sm_120a`).
 
-- NVIDIA Blackwell GPU (`sm_120a`, e.g. RTX 5090, >= 32 GB VRAM, driver >= 580)
-- >= 32 GB system RAM (64 GB recommended so the 20.5 GB PLE table stays hot in the Linux page cache)
-- Linux x86_64, `git`, `curl`, C++20 compiler (GCC <= 16 for CUDA 13.4)
+## Building from Source
 
-## Manual Build (Developers)
+### Ampere GPUs (`sm_86` / `sm_80`)
+
+Use the built-in Ampere presets (`ampere-sm86` for RTX A6000 / A40 / RTX 3090, or `ampere-sm80` for A100):
 
 ```bash
+# RTX A6000 / A40 / RTX 3090 (sm_86)
+cmake --preset ampere-sm86
+cmake --build --preset ampere-sm86 -j
+ctest --preset ampere-sm86
+```
+
+```bash
+# A100 (sm_80)
+cmake --preset ampere-sm80
+cmake --build --preset ampere-sm80 -j
+ctest --preset ampere-sm80
+```
+
+Binaries are written to `./build-sm86/apps/` (or `./build-sm80/apps/`). Pass `-DCMAKE_CUDA_COMPILER=/path/to/nvcc` if `nvcc` is not on your `PATH`.
+
+### Blackwell (`sm_120a`) or Custom Architecture
+
+```bash
+# Default Blackwell (sm_120a) release build
 cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
-cmake --build build -j
-```
+cmake --build --preset release -j
 
-To build and run the unit & GPU kernel tests:
-
-```bash
+# Development build with unit & GPU kernel tests
 cmake --preset dev -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
-cmake --build build -j
+cmake --build --preset dev -j
 ctest --preset dev --output-on-failure
+
+# Custom CUDA architecture (supported: 80, 86, 89, 90, 90a, 100, 100a, 120, 120a)
+cmake --preset release -DCMAKE_CUDA_ARCHITECTURES=89 -B build-sm89
+cmake --build build-sm89 -j
 ```
 
-## Download Checkpoint
+## Download Checkpoints
 
 ```bash
-# Abliterated NVFP4 checkpoint (built on Integral Inference's original NVFP4 quant, KL divergence < 0.03 vs base)
+# Option A: Abliterated NVFP4 checkpoint (KL divergence < 0.03 vs base)
 hf download satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated --local-dir /path/to/qwen4-nvfp4
+
+# Option B: RadixArk NVFP4 checkpoint + DFlash2 drafter
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir /path/to/qwen4-nvfp4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir /path/to/qwen4-dflash2
 ```
 
 You can also run the original non-abliterated Hessian-calibrated NVFP4 quantization by **Integral Inference** directly: [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
@@ -86,6 +145,8 @@ You can also run the original non-abliterated Hessian-calibrated NVFP4 quantizat
 Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for llama.cpp / Ollama / LM Studio are available at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
 
 ## Usage
+
+Replace `./build/apps/` with `./build-sm86/apps/` or `./build-sm80/apps/` when using the Ampere presets.
 
 ### CLI (`qwengine`)
 
@@ -109,13 +170,26 @@ Disable thinking with `--no-thinking` or `--reasoning-effort off`. Supported Qwe
   --dflash-dir /path/to/qwen4-dflash2 \
   --host 127.0.0.1 \
   --port 8004 \
-  --ctx 262144
+  --ctx 262144 \
+  --kv k8v8
+```
+
+On 48 GB+ GPUs (such as RTX A6000, A40, or A100 80 GB), you can raise `--ctx` up to `1048576` (1M tokens):
+
+```bash
+./build-sm86/apps/qwengine-serve \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --dflash-dir /path/to/qwen4-dflash2 \
+  --host 127.0.0.1 \
+  --port 8004 \
+  --ctx 1048576 \
+  --kv k8v8
 ```
 
 Exposes:
 - `GET /health`
 - `GET /v1/models`
-- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort`, `enable_thinking`, `tools`, `timings_per_token`)
+- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort`, `enable_thinking`, `tools`, `timings_per_token`; text-only, media/image content parts are rejected)
 
 ### Benchmark (`qwengine-bench`)
 
@@ -124,8 +198,17 @@ Exposes:
 ./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 --coding-chat -r 3 --spec auto
 
 # Prompt-processing + token-generation sweep
-./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 -p 1024,4096,16384,32768 -n 256 -r 3 --spec auto
+./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 -p 1024,4096,16384 -n 256 -r 3 --spec auto
 ```
+
+## Ampere Port Details (`sm_80` / `sm_86`)
+
+Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, SM_90+ Programmatic Dependent Launch (`griddepcontrol`), and Thread Block Clusters. The Ampere backend preserves full bit-exact compatibility with the upstream NVFP4/FP8 formats without altering the `sm_120a` code paths:
+
+- **Exact branchless FP8 & NVFP4 codecs (`src/kernels/common/fp4_fp8_codec.cuh`)**: On `sm_80`/`sm_86`, `E4M3FN -> half2/bf16x2` and `E2M1 <-> half2/bf16x2/float` use branchless integer bit-manipulation and FP16-product arithmetic instead of slow CUDA software fallbacks, while `sm_89+` / `sm_100+` continue compiling to native PTX instructions.
+- **SM_90+ feature guards**: Programmatic Dependent Launch (`pdl.cuh`, `moe_decode.cu`) compiles to no-ops below `sm_90`, and the SM_90+ Thread Block Cluster `gr_norm_down` kernel (`gr.cu`) automatically falls back to `gr_norm` + FP8 `SiluQuarter`.
+- **FP8 GEMM dispatch (`fp8_launch.cuh`)**: Standard weight-only FP8/NVFP4 decode and cuBLAS BF16/FP16 prefill paths run natively on Ampere; the `A8W8` FP8-activation path (`launch_fp8_a8`, requiring `sm_89+`) is compile-time guarded.
+- **Validation**: All 4 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`) pass on `sm_86`.
 
 ## Architecture Notes (`Qwen4-35B-A3B`)
 
@@ -137,6 +220,7 @@ Exposes:
 
 ## Credits
 
+- **Upstream Engine**: [satellitedown/qwengine](https://github.com/satellitedown/qwengine) for the original Blackwell `Qwen4-35B-A3B` inference engine.
 - **Original NVFP4 Quantization**: [Integral Inference](https://huggingface.co/Integral-Inference) for the Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) quantization that [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) is built on.
 - **Base Model**: [Qwen](https://huggingface.co/Qwen) for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
 

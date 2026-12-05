@@ -57,12 +57,24 @@
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
     { "name": "dev", "configurePreset": "dev" },
+    { "name": "ampere-sm86", "configurePreset": "ampere-sm86" },
+    { "name": "ampere-sm80", "configurePreset": "ampere-sm80" },
     { "name": "install", "configurePreset": "install" }
   ],
   "testPresets": [
     {
       "name": "dev",
       "configurePreset": "dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "ampere-sm86",
+      "configurePreset": "ampere-sm86",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "ampere-sm80",
+      "configurePreset": "ampere-sm80",
       "output": { "outputOnFailure": true }
     }
   ]
