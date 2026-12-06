@@ -85,6 +85,7 @@ Measured streaming 256 output tokens per request (`temperature = 0.7`) with a sh
 | `B = 8` | Batched Decode Graph | **629.6 tok/s** | 78.7 tok/s | 245.9 ms |
 
 - Unified paged KV pool keeps total KV VRAM identical to `--parallel 1` (one active request can still consume the full `--ctx`); per-slot recurrent/ring state adds only **~40 MiB/GPU per slot** (`~+140 MiB/GPU` at `--parallel 4`, `~+290 MiB/GPU` at `--parallel 8`).
+- On high-acceptance greedy/structured prompts, single-slot `B = 1` DFlash2 on dual RTX A6000 TP=2 reaches **420–580 tok/s** (and **438.4 tok/s** on `coding-turn1`); open-ended sampled prose (`temperature = 0.7`) runs ~190 tok/s at `B = 1` and scales to **629.6 tok/s** aggregate at `B = 8`.
 
 ## Requirements
 
@@ -253,7 +254,30 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
 - **Exact branchless FP8 & NVFP4 codecs (`src/kernels/common/fp4_fp8_codec.cuh`)**: On `sm_80`/`sm_86`, `E4M3FN -> half2/bf16x2` and `E2M1 <-> half2/bf16x2/float` use branchless integer bit-manipulation and FP16-product arithmetic instead of slow CUDA software fallbacks, while `sm_89+` / `sm_100+` continue compiling to native PTX instructions.
 - **SM_90+ feature guards**: Programmatic Dependent Launch (`pdl.cuh`, `moe_decode.cu`) compiles to no-ops below `sm_90`, and the SM_90+ Thread Block Cluster `gr_norm_down` kernel (`gr.cu`) automatically falls back to `gr_norm` + FP8 `SiluQuarter`.
 - **FP8 GEMM dispatch (`fp8_launch.cuh`)**: Standard weight-only FP8/NVFP4 decode and cuBLAS BF16/FP16 prefill paths run natively on Ampere; the `A8W8` FP8-activation path (`launch_fp8_a8`, requiring `sm_89+`) is compile-time guarded.
-- **Validation**: All 5 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`) pass on `sm_86` (single- and dual-GPU).
+- **Validation**: All 6 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`) pass on `sm_86` (single- and dual-GPU).
+
+## Tensor Parallelism (`--tp 2`) & Concurrent Batching (`--parallel N`)
+
+### Single-Process TP=2 (`--tp 2 --devices D0,D1`)
+- **Zero external collectives**: Runs both GPUs inside one process using direct CUDA P2P (`P2pComm`) with fused all-reduce + `gr_write` kernels (`~7–11 us` per all-reduce over PCIe Gen4) and lockstep dual-GPU CUDA Graphs (`T = 1..8`). No NCCL or MPI required.
+- **Sharding layout**:
+  - **MoE routed & shared experts**: Column/row split across ranks (`inter = 256/rank`, `8.44 GiB/GPU` NVFP4 experts).
+  - **GDN linear attention**: Head-sharded (`8` QK heads, `16` V heads per rank; `30.7 MiB/GPU` recurrent+conv state per slot).
+  - **QSA sparse attention & KV cache**: Head-sharded (`8` Q heads, `1` KV head per rank; KV VRAM halved per GPU).
+  - **`lm_head`**: Vocab-sharded (`124,160` rows/rank) with FP32 logit gather onto rank 0 before sampling/DFlash2.
+- **Single-slot speed**: Accelerates decode by **1.18–1.28×** over TP=1 (`438.4 tok/s` on `coding-turn1`, peaking at **579.7 tok/s** on high-acceptance greedy outputs with DFlash2 on dual RTX A6000) while cutting per-GPU VRAM nearly in half (`~14.6 GiB/GPU` at 512K ctx + DFlash2).
+
+### Unified Paged KV Pool, Prefix Sharing & Continuous Batching (`--parallel 1..8`)
+- **Unified 64-token physical page pool**: All concurrent slots draw dynamically from one shared QSA KV + indexer `block_keys` pool sized to `--ctx`. A single active request can still use the full `--ctx` (e.g. 512K tokens) with zero static context fragmentation; each additional slot adds only **~40 MiB/GPU** of recurrent/ring state (GDN, PLE conv, QSA raw-key rings, DFlash2 ring, and device page table).
+- **Refcounted Prefix Page Sharing (APC)**: Complete 64-token pages are hashed (`RollingHash64` + exact token verification) and shared read-only across concurrent slots (`++refcount`) with LRU eviction and coupled pinned-host recurrent checkpoints (`--snapshots`). Shared system prompts and multi-turn histories reuse cached KV pages across slots without duplicating KV VRAM.
+- **Dual-Mode CUDA Graphs (`B=1` speculative + `B=2..N` true batched decode)**:
+  - At `B = 1` (or `B < --batch-min`), the scheduler runs slot-indexed **DFlash2 / MTP CUDA Graphs** (`T = 1..8`) at full single-user speed.
+  - At `B >= --batch-min` (default `--batch-min 0` → `2`), the scheduler switches automatically to **true batched decode CUDA Graphs** (`B = 2..8`) across TP=1 and TP=2, updating every slot's DFlash2/MTP KV ring at the tail of each batched step so transitions back to `B = 1` DFlash2 are immediate and bit-exact.
+  - Long prompts are interleaved via **Sarathi-style chunked prefill** so active decoding requests keep streaming while new requests prefill.
+- **Key flags**:
+  - `--parallel N`: Number of concurrent sequence slots (`1..8`, default `1`; `--parallel 1` stays on the contiguous single-slot path).
+  - `--batch-min N`: Minimum active decoding slots required to enter batched decode (`0` = auto `2`, or `2..8` to keep small batches on interleaved DFlash2).
+  - `--snapshots N`: Pinned-host recurrent checkpoint slots backing prefix cache hits (default `6`).
 
 ## Architecture Notes (`Qwen4-35B-A3B`)
 
