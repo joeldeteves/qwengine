@@ -106,12 +106,13 @@ void test_ple_dequant() {
 }
 
 void test_gr_norm_down_equivalence() {
-    // Compare fused gr_norm_down against unfused gr_norm + linear_fp8(256, 8192, SiluQuarter).
-    constexpr int T = 4;
+    // Compare fused gr_norm_down against unfused gr_norm + linear_fp8(256, 8192, SiluQuarter)
+    // across token counts 1..16, with and without inject, and under repeated CUDA Graph replay.
+    constexpr int kMaxT = kGrNormDownMaxTokens;
     std::mt19937 rng(99);
     std::normal_distribution<float> ndist(0.0f, 0.5f);
 
-    std::vector<float> h_X(std::size_t(T) * dims::kStreamHidden);
+    std::vector<float> h_X(std::size_t(kMaxT) * dims::kStreamHidden);
     std::vector<float> h_norm(dims::kStreamHidden);
     std::vector<__nv_bfloat16> h_inj(std::size_t(dims::kStreams) * dims::kStreamHidden);
     std::vector<__nv_bfloat16> h_down_bf16(std::size_t(dims::kGrLowRank) * dims::kStreamHidden);
@@ -134,53 +135,129 @@ void test_gr_norm_down_equivalence() {
                              dims::kStreamHidden, static_cast<uint8_t*>(d_down_codes.p),
                              static_cast<__nv_bfloat16*>(d_down_scales.p), nullptr);
 
-    DeviceBuffer d_Xn1(T * dims::kStreamHidden * sizeof(__nv_bfloat16));
-    DeviceBuffer d_Xn2(T * dims::kStreamHidden * sizeof(__nv_bfloat16));
-    DeviceBuffer d_inj1(T * dims::kStreams * sizeof(float));
-    DeviceBuffer d_inj2(T * dims::kStreams * sizeof(float));
-    DeviceBuffer d_r1(T * dims::kGrLowRankPadded * sizeof(__nv_bfloat16));
-    DeviceBuffer d_r2(T * dims::kGrLowRankPadded * sizeof(__nv_bfloat16));
-    d_r1.fill(0);
-    d_r2.fill(0);
-
-    gr_norm(static_cast<const float*>(d_X.p), T, static_cast<const float*>(d_norm.p),
-            static_cast<const __nv_bfloat16*>(d_inj.p), static_cast<__nv_bfloat16*>(d_Xn1.p),
-            static_cast<float*>(d_inj1.p), nullptr);
+    DeviceBuffer d_Xn1(std::size_t(kMaxT) * dims::kStreamHidden * sizeof(__nv_bfloat16));
+    DeviceBuffer d_Xn2(std::size_t(kMaxT) * dims::kStreamHidden * sizeof(__nv_bfloat16));
+    DeviceBuffer d_inj1(std::size_t(kMaxT) * dims::kStreams * sizeof(float));
+    DeviceBuffer d_inj2(std::size_t(kMaxT) * dims::kStreams * sizeof(float));
+    DeviceBuffer d_r1(std::size_t(kMaxT) * dims::kGrLowRankPadded * sizeof(__nv_bfloat16));
+    DeviceBuffer d_r2(std::size_t(kMaxT) * dims::kGrLowRankPadded * sizeof(__nv_bfloat16));
+    const std::size_t ws_bytes =
+        linear_fp8_workspace_bytes(dims::kGrLowRank, dims::kStreamHidden, kMaxT);
+    DeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
     Fp8RowWeight w{static_cast<const uint8_t*>(d_down_codes.p),
                    static_cast<const __nv_bfloat16*>(d_down_scales.p), dims::kGrLowRank,
                    dims::kStreamHidden};
-    const std::size_t ws_bytes = linear_fp8_workspace_bytes(dims::kGrLowRank, dims::kStreamHidden, T);
-    DeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
-    linear_fp8(static_cast<const __nv_bfloat16*>(d_Xn1.p), T, w,
-               linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r1.p)), d_ws.p, d_ws.bytes, nullptr);
 
-    gr_norm_down(static_cast<const float*>(d_X.p), T, static_cast<const float*>(d_norm.p),
-                 static_cast<const __nv_bfloat16*>(d_inj.p),
-                 static_cast<const uint8_t*>(d_down_codes.p),
-                 static_cast<const __nv_bfloat16*>(d_down_scales.p),
-                 static_cast<__nv_bfloat16*>(d_Xn2.p), static_cast<float*>(d_inj2.p),
-                 static_cast<__nv_bfloat16*>(d_r2.p), nullptr);
+    for (bool with_inj : {true, false}) {
+        for (int T : {1, 2, 4, 5, 8, 12, 16}) {
+            d_r1.fill(0);
+            d_r2.fill(0);
+            d_Xn1.fill(0);
+            d_Xn2.fill(0);
+            d_inj1.fill(0);
+            d_inj2.fill(0);
 
-    std::vector<__nv_bfloat16> h_r1(T * dims::kGrLowRankPadded), h_r2(T * dims::kGrLowRankPadded);
-    std::vector<float> h_i1(T * 4), h_i2(T * 4);
-    CUDA_CHECK(cudaMemcpy(h_r1.data(), d_r1.p, d_r1.bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_r2.data(), d_r2.p, d_r2.bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_i1.data(), d_inj1.p, d_inj1.bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_i2.data(), d_inj2.p, d_inj2.bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaDeviceSynchronize());
+            const __nv_bfloat16* inj_w = with_inj ? static_cast<const __nv_bfloat16*>(d_inj.p) : nullptr;
+            float* inj_o1 = with_inj ? static_cast<float*>(d_inj1.p) : nullptr;
+            float* inj_o2 = with_inj ? static_cast<float*>(d_inj2.p) : nullptr;
 
-    double r_err = 0.0, r_ref = 0.0;
-    for (std::size_t i = 0; i < h_r1.size(); ++i) {
-        const double a = __bfloat162float(h_r1[i]);
-        const double b = __bfloat162float(h_r2[i]);
-        r_err += (a - b) * (a - b);
-        r_ref += a * a;
+            gr_norm(static_cast<const float*>(d_X.p), T, static_cast<const float*>(d_norm.p),
+                    inj_w, static_cast<__nv_bfloat16*>(d_Xn1.p), inj_o1, nullptr);
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_Xn1.p), T, w,
+                       linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r1.p)), d_ws.p, d_ws.bytes,
+                       nullptr);
+
+            gr_norm_down(static_cast<const float*>(d_X.p), T, static_cast<const float*>(d_norm.p),
+                         inj_w, static_cast<const uint8_t*>(d_down_codes.p),
+                         static_cast<const __nv_bfloat16*>(d_down_scales.p),
+                         static_cast<__nv_bfloat16*>(d_Xn2.p), inj_o2,
+                         static_cast<__nv_bfloat16*>(d_r2.p), nullptr);
+
+            const std::size_t r_elems  = std::size_t(T) * dims::kGrLowRankPadded;
+            const std::size_t xn_elems = std::size_t(T) * dims::kStreamHidden;
+            std::vector<__nv_bfloat16> h_r1(r_elems), h_r2(r_elems);
+            std::vector<__nv_bfloat16> h_xn1(xn_elems), h_xn2(xn_elems);
+            std::vector<float> h_i1(std::size_t(T) * 4), h_i2(std::size_t(T) * 4);
+            CUDA_CHECK(cudaMemcpy(h_r1.data(), d_r1.p, r_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_r2.data(), d_r2.p, r_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_xn1.data(), d_Xn1.p, xn_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_xn2.data(), d_Xn2.p, xn_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            if (with_inj) {
+                CUDA_CHECK(cudaMemcpy(h_i1.data(), d_inj1.p, h_i1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_i2.data(), d_inj2.p, h_i2.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::size_t xn_mismatch = 0;
+            for (std::size_t i = 0; i < xn_elems; ++i) {
+                if (__bfloat16_as_ushort(h_xn1[i]) != __bfloat16_as_ushort(h_xn2[i])) ++xn_mismatch;
+            }
+            double r_err = 0.0, r_ref = 0.0;
+            for (std::size_t i = 0; i < r_elems; ++i) {
+                const double a = __bfloat162float(h_r1[i]);
+                const double b = __bfloat162float(h_r2[i]);
+                r_err += (a - b) * (a - b);
+                r_ref += a * a;
+            }
+            double i_err = 0.0;
+            if (with_inj) {
+                for (std::size_t i = 0; i < h_i1.size(); ++i)
+                    i_err = std::max(i_err, std::fabs(double(h_i1[i] - h_i2[i])));
+            }
+            const double rel = std::sqrt(r_err / r_ref);
+            if (T == 4 && with_inj) {
+                std::cout << "  gr_norm_down vs unfused (T=4) rel_rmse=" << rel
+                          << " inj_max_err=" << i_err << " xn_mismatch=" << xn_mismatch << "\n";
+            }
+            require(xn_mismatch == 0, "gr_norm_down Xn mismatch");
+            require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
+        }
     }
-    double i_err = 0.0;
-    for (std::size_t i = 0; i < h_i1.size(); ++i) i_err = std::max(i_err, std::fabs(double(h_i1[i] - h_i2[i])));
-    const double rel = std::sqrt(r_err / r_ref);
-    std::cout << "  gr_norm_down vs unfused rel_rmse=" << rel << " inj_max_err=" << i_err << "\n";
-    require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
+
+    // Repeated CUDA Graph replay check (verifies Split-K counter reset & L1/L2 coherence).
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    constexpr int kGraphT = 8;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    for (int rep = 0; rep < 4; ++rep) {
+        gr_norm_down(static_cast<const float*>(d_X.p), kGraphT, static_cast<const float*>(d_norm.p),
+                     static_cast<const __nv_bfloat16*>(d_inj.p),
+                     static_cast<const uint8_t*>(d_down_codes.p),
+                     static_cast<const __nv_bfloat16*>(d_down_scales.p),
+                     static_cast<__nv_bfloat16*>(d_Xn2.p), static_cast<float*>(d_inj2.p),
+                     static_cast<__nv_bfloat16*>(d_r2.p), stream);
+    }
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int i = 0; i < 5; ++i) CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+
+    // Compare graph output against unfused reference for kGraphT.
+    gr_norm(static_cast<const float*>(d_X.p), kGraphT, static_cast<const float*>(d_norm.p),
+            static_cast<const __nv_bfloat16*>(d_inj.p), static_cast<__nv_bfloat16*>(d_Xn1.p),
+            static_cast<float*>(d_inj1.p), nullptr);
+    linear_fp8(static_cast<const __nv_bfloat16*>(d_Xn1.p), kGraphT, w,
+               linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r1.p)), d_ws.p, d_ws.bytes,
+               nullptr);
+    std::vector<__nv_bfloat16> g_r1(std::size_t(kGraphT) * dims::kGrLowRankPadded);
+    std::vector<__nv_bfloat16> g_r2(g_r1.size());
+    CUDA_CHECK(cudaMemcpy(g_r1.data(), d_r1.p, g_r1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(g_r2.data(), d_r2.p, g_r2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    double g_err = 0.0, g_ref = 0.0;
+    for (std::size_t i = 0; i < g_r1.size(); ++i) {
+        const double a = __bfloat162float(g_r1[i]);
+        const double b = __bfloat162float(g_r2[i]);
+        g_err += (a - b) * (a - b);
+        g_ref += a * a;
+    }
+    require(std::sqrt(g_err / g_ref) < 1e-2, "gr_norm_down CUDA Graph replay mismatch");
+    std::cout << "  gr_norm_down all T in {1,2,4,5,8,12,16} (inject/no-inject) + graph replay OK\n";
 }
 
 }  // namespace

@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace qwengine::kernels {
 namespace {
@@ -575,6 +576,263 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
         }
     }
 }
+#else
+// ------------------------------------------------------------------ Ampere (sm_80/86) GR norm + down
+// Two-stage Ampere path for 1 <= tokens <= kGrNormDownMaxTokens (16):
+//   1) gr_norm_only_ampere_kernel: 4*T CTAs x 256 threads (1 CTA per (token, stream)). Reads FP32 X
+//      and hc_norm once without atomic/cluster sync and writes BF16 Xn directly into L2.
+//   2) gr_down_inject_mma_ampere_kernel: Zero-smem K-permuted register BF16 Tensor Core Split-K MMA
+//      (mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32) fusing all 256 FP8 down rows (16 tiles)
+//      and the 4 BF16 inject rows (tile 16 when Inject=true) across SplitK=8 splits (136/128 CTAs x
+//      128 threads). Because every K-permutation matching A and B is dot-product invariant, each
+//      4-lane group loads contiguous 64-byte sectors via ld.global.cs.v4.u32 and feeds 4 MMA steps
+//      with zero K-loop shared memory, zero shuffles, and zero K-loop __syncthreads().
+//      Latency is flat from T=1 to T=8 (eliminating the C4->C8 SIMT cliff completely).
+constexpr int kRLd             = dims::kGrLowRankPadded;  // 256
+constexpr int kAmpNTiles       = kDownRows / 16;          // 16
+constexpr int kAmpSplitK       = 8;
+constexpr int kAmpMmaWarps     = 4;
+constexpr int kAmpMmaThreads   = kAmpMmaWarps * 32;       // 128
+constexpr int kAmpKPerWarpStep = 64;                      // 4 lanes x 16 elements
+constexpr int kAmpKStep        = kAmpMmaWarps * kAmpKPerWarpStep;  // 256
+constexpr int kAmpKPerSplit    = kWidth / kAmpSplitK;     // 1024
+static_assert(kDownRows % 16 == 0);
+static_assert(kWidth % (kAmpSplitK * kAmpKStep) == 0);
+static_assert(kHidden % (kVector * 32) == 0);
+static_assert(kStreams == 4);
+
+// Per-device static Split-K reduction buffers (136 KB + 68 B, zero-initialized by CUDA runtime,
+// safe for CUDA Graph capture without runtime allocations).
+__device__ float g_gr_splitk_scratch[kAmpSplitK][kAmpNTiles + 1][16][kGrNormDownMaxTokens];
+__device__ unsigned int g_gr_splitk_done[kAmpNTiles + 1];
+
+__device__ __forceinline__ uint4 load_u4_cs(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ float load_f32_cg(const float* p) {
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void store_u32_cg(unsigned int* p, unsigned int v) {
+    asm volatile("st.global.cg.u32 [%0], %1;\n" :: "l"(p), "r"(v) : "memory");
+}
+
+__global__ void __launch_bounds__(kThreads)
+gr_norm_only_ampere_kernel(const float* __restrict__ x, const float* __restrict__ hc_norm,
+                           __nv_bfloat16* __restrict__ xn) {
+    const int bid   = static_cast<int>(blockIdx.x);
+    const int token = bid >> 2;
+    const int s     = bid & 3;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int d0    = tid * kVector;
+    const int k0    = s * kHidden + d0;
+    const float* xt = x + (static_cast<std::int64_t>(token) * kStreams + s) * kHidden + d0;
+
+    const float4 a = load_vec<float4>(xt);
+    const float4 b = load_vec<float4>(xt + 4);
+    const float v[kVector] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < kVector; ++i) ss = fmaf(v[i], v[i], ss);
+    ss = warp_sum(ss);
+
+    __shared__ float s_w[kWarps];
+    if (lane == 0) s_w[warp] = ss;
+    __syncthreads();
+    float sum = 0.f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) sum += s_w[w];
+    const float rs = rsqrtf(sum * (1.f / kHidden) + dims::kRmsEps);
+
+    const float4 ha = load_vec<float4>(hc_norm + k0);
+    const float4 hb = load_vec<float4>(hc_norm + k0 + 4);
+    const float h[kVector] = {ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w};
+    std::uint32_t pk[kVector / 2];
+#pragma unroll
+    for (int i = 0; i < kVector / 2; ++i) {
+        pk[i] = pack_bf16x2(v[2 * i] * rs * h[2 * i], v[2 * i + 1] * rs * h[2 * i + 1]);
+    }
+    store_vec(xn + static_cast<std::int64_t>(token) * kWidth + k0,
+              make_uint4(pk[0], pk[1], pk[2], pk[3]));
+}
+
+template <bool Inject, int TokenChunks>
+__global__ void __launch_bounds__(kAmpMmaThreads, 4)
+gr_down_inject_mma_ampere_kernel(const __nv_bfloat16* __restrict__ xn, int tokens,
+                                 const __nv_bfloat16* __restrict__ inject,
+                                 const std::uint8_t* __restrict__ codes,
+                                 const __nv_bfloat16* __restrict__ scales,
+                                 float* __restrict__ inj, __nv_bfloat16* __restrict__ r) {
+    static_assert(TokenChunks == 1 || TokenChunks == 2);
+    const int n_tile  = static_cast<int>(blockIdx.x);
+    const int k_split = static_cast<int>(blockIdx.y);
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int g       = lane >> 2;  // 0..7
+    const int l       = lane & 3;   // 0..3
+    const bool is_inj = Inject && (n_tile == kAmpNTiles);
+
+    const int k_start = k_split * kAmpKPerSplit + warp * kAmpKPerWarpStep + l * 16;
+    const int k_end   = (k_split + 1) * kAmpKPerSplit;
+
+    const std::uint8_t* w_lo   = codes + static_cast<std::int64_t>(n_tile * 16 + g) * kWidth;
+    const std::uint8_t* w_hi   = codes + static_cast<std::int64_t>(n_tile * 16 + g + 8) * kWidth;
+    const __nv_bfloat16* iw_lo = (is_inj && g < 4) ? (inject + static_cast<std::int64_t>(g) * kWidth) : nullptr;
+
+    const __nv_bfloat16* x_tok[TokenChunks];
+#pragma unroll
+    for (int c = 0; c < TokenChunks; ++c) {
+        const int tok = c * 8 + g;
+        x_tok[c]      = (tok < tokens) ? (xn + static_cast<std::int64_t>(tok) * kWidth) : nullptr;
+    }
+
+    float d0[TokenChunks], d1[TokenChunks], d2[TokenChunks], d3[TokenChunks];
+#pragma unroll
+    for (int c = 0; c < TokenChunks; ++c) {
+        d0[c] = 0.f;
+        d1[c] = 0.f;
+        d2[c] = 0.f;
+        d3[c] = 0.f;
+    }
+
+#pragma unroll 2
+    for (int k = k_start; k < k_end; k += kAmpKStep) {
+        std::uint32_t bx[TokenChunks][8];
+#pragma unroll
+        for (int c = 0; c < TokenChunks; ++c) {
+            const uint4 x0 = x_tok[c] ? load_vec<uint4>(x_tok[c] + k) : make_uint4(0, 0, 0, 0);
+            const uint4 x1 = x_tok[c] ? load_vec<uint4>(x_tok[c] + k + 8) : make_uint4(0, 0, 0, 0);
+            bx[c][0] = x0.x; bx[c][1] = x0.y; bx[c][2] = x0.z; bx[c][3] = x0.w;
+            bx[c][4] = x1.x; bx[c][5] = x1.y; bx[c][6] = x1.z; bx[c][7] = x1.w;
+        }
+
+        if (is_inj) {
+            const uint4 i0 = iw_lo ? load_u4_cs(iw_lo + k) : make_uint4(0, 0, 0, 0);
+            const uint4 i1 = iw_lo ? load_u4_cs(iw_lo + k + 8) : make_uint4(0, 0, 0, 0);
+            const std::uint32_t aw[8] = {i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w};
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const std::uint32_t a0 = aw[2 * s];
+                const std::uint32_t a2 = aw[2 * s + 1];
+                const std::uint32_t a1 = 0u;
+                const std::uint32_t a3 = 0u;
+#pragma unroll
+                for (int c = 0; c < TokenChunks; ++c) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0[c]), "+f"(d1[c]), "+f"(d2[c]), "+f"(d3[c])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bx[c][2 * s]),
+                          "r"(bx[c][2 * s + 1]));
+                }
+            }
+        } else {
+            const uint4 wl = load_u4_cs(w_lo + k);
+            const uint4 wh = load_u4_cs(w_hi + k);
+            const std::uint32_t wl_arr[4] = {wl.x, wl.y, wl.z, wl.w};
+            const std::uint32_t wh_arr[4] = {wh.x, wh.y, wh.z, wh.w};
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const std::uint16_t c0 = static_cast<std::uint16_t>(wl_arr[s] & 0xffffu);
+                const std::uint16_t c2 = static_cast<std::uint16_t>(wl_arr[s] >> 16);
+                const std::uint16_t c1 = static_cast<std::uint16_t>(wh_arr[s] & 0xffffu);
+                const std::uint16_t c3 = static_cast<std::uint16_t>(wh_arr[s] >> 16);
+                const std::uint32_t a0 = fp8_e4m3x2_to_bf16x2_bits_fast(c0);
+                const std::uint32_t a1 = fp8_e4m3x2_to_bf16x2_bits_fast(c1);
+                const std::uint32_t a2 = fp8_e4m3x2_to_bf16x2_bits_fast(c2);
+                const std::uint32_t a3 = fp8_e4m3x2_to_bf16x2_bits_fast(c3);
+#pragma unroll
+                for (int c = 0; c < TokenChunks; ++c) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0[c]), "+f"(d1[c]), "+f"(d2[c]), "+f"(d3[c])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bx[c][2 * s]),
+                          "r"(bx[c][2 * s + 1]));
+                }
+            }
+        }
+    }
+
+    __shared__ float s_out[kAmpMmaWarps][16][TokenChunks * 8];
+#pragma unroll
+    for (int c = 0; c < TokenChunks; ++c) {
+        s_out[warp][g][c * 8 + 2 * l]         = d0[c];
+        s_out[warp][g][c * 8 + 2 * l + 1]     = d1[c];
+        s_out[warp][g + 8][c * 8 + 2 * l]     = d2[c];
+        s_out[warp][g + 8][c * 8 + 2 * l + 1] = d3[c];
+    }
+    __syncthreads();
+
+    const int n_rows = is_inj ? kStreams : 16;
+    const int n_out  = n_rows * tokens;
+    for (int i = tid; i < n_out; i += kAmpMmaThreads) {
+        const int rr = i / tokens;
+        const int tt = i - rr * tokens;
+        const float sum =
+            s_out[0][rr][tt] + s_out[1][rr][tt] + s_out[2][rr][tt] + s_out[3][rr][tt];
+        g_gr_splitk_scratch[k_split][n_tile][rr][tt] = sum;
+    }
+
+    // Release CTA partials to L2 before incrementing the arrival counter; the last arriving CTA
+    // resets the counter for the next layer and reads all partials via ld.global.cg (bypass L1).
+    __syncthreads();
+    __threadfence();
+    __shared__ bool s_is_last;
+    if (tid == 0) {
+        const unsigned int prev = atomicAdd(&g_gr_splitk_done[n_tile], 1u);
+        s_is_last               = (prev == static_cast<unsigned int>(kAmpSplitK - 1));
+        if (s_is_last) {
+            store_u32_cg(&g_gr_splitk_done[n_tile], 0u);
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        for (int i = tid; i < n_out; i += kAmpMmaThreads) {
+            const int rr = i / tokens;
+            const int tt = i - rr * tokens;
+            float sum    = 0.f;
+#pragma unroll
+            for (int ks = 0; ks < kAmpSplitK; ++ks) {
+                sum += load_f32_cg(&g_gr_splitk_scratch[ks][n_tile][rr][tt]);
+            }
+            if (is_inj) {
+                inj[static_cast<std::int64_t>(tt) * kStreams + rr] = 2.f * sigmoid(sum * 0.25f);
+            } else {
+                const int row = n_tile * 16 + rr;
+                const float v = sum * __bfloat162float(scales[row]);
+                r[static_cast<std::int64_t>(tt) * kRLd + row] = __float2bfloat16_rn(silu(v * 0.25f));
+            }
+        }
+    }
+}
+
+template <bool Inject>
+void dispatch_norm_down_ampere(const float* X, std::int32_t tokens, const float* hc_norm,
+                               const __nv_bfloat16* inject, const std::uint8_t* codes,
+                               const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj,
+                               __nv_bfloat16* r, cudaStream_t stream) {
+    gr_norm_only_ampere_kernel<<<kStreams * tokens, kThreads, 0, stream>>>(X, hc_norm, Xn);
+    const dim3 grid(Inject ? (kAmpNTiles + 1) : kAmpNTiles, kAmpSplitK);
+    if (tokens <= 8) {
+        gr_down_inject_mma_ampere_kernel<Inject, 1><<<grid, kAmpMmaThreads, 0, stream>>>(
+            Xn, int(tokens), inject, codes, scales, inj, r);
+    } else {
+        gr_down_inject_mma_ampere_kernel<Inject, 2><<<grid, kAmpMmaThreads, 0, stream>>>(
+            Xn, int(tokens), inject, codes, scales, inj, r);
+    }
+}
 #endif // QWENGINE_MIN_ARCH >= 90
 
 bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15) == 0; }
@@ -664,10 +922,14 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
         throw std::invalid_argument("gr_norm_down: pointers must be 16-byte aligned");
     }
 #if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
-    // Pre-Hopper GPUs lack Thread Block Clusters; fall back cleanly to gr_norm + FP8 SiluQuarter.
-    gr_norm(X, tokens, hc_norm, inject, Xn, inj, stream);
-    const Fp8RowWeight down{down_codes, down_scales, kDownRows, kWidth};
-    linear_fp8(Xn, tokens, down, linear_silu_quarter(r), nullptr, 0, stream, Fp8LinearPath::A16);
+    if (inject != nullptr) {
+        dispatch_norm_down_ampere<true>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn,
+                                        inj, r, stream);
+    } else {
+        dispatch_norm_down_ampere<false>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn,
+                                         nullptr, r, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
 #else
     if (inject != nullptr) {
         dispatch_norm_down<true>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn, inj, r,

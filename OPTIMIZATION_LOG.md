@@ -139,3 +139,32 @@ On dual-socket PCIe Gen3 + Xeon UPI (`SYS`), pull-based P2P AllReduce stalls bot
   - `coding-turn2` greedy (DFlash2): `345.64` → **`351.21 ± 0.29 tok/s`** (`+7.0%` vs baseline, exact `2.46 a/r`)
   - `coding-turn1` sampled (DFlash2): `442.30` → **`451.55 ± 36.57 tok/s`** (`+12.1%` vs baseline)
   - `coding-turn2` sampled (DFlash2): `279.14` → **`285.52 ± 34.96 tok/s`** (`+12.6%` vs baseline)
+
+---
+
+## Iteration 3 — Ampere `sm_86` Parallel `gr_norm` + Zero-Smem K-Permuted BF16-MMA `gr_down_inject`
+
+### Hypothesis & Design
+On Ampere (`sm_86`, no SM_90 Thread Block Clusters), `gr_norm_down` previously fell back to unfused `gr_norm` (only `T` CTAs = 1..8 of 84 SMs, `~510–536 us` for 80 layers) + `linear_fp8(256, 8192, SiluQuarter)` (`485..830 us`, hitting a `C4 -> C8` SIMT cliff at `T=5`), totaling `1,197 us` at `T=1` and `1,514 us` at `T=8`.
+
+An initial single-launch 84-CTA fused Ampere kernel improved `T=1` (`-265 us`) but regressed `T=4..8` (`+1,298 us` at `T=8`) because every CTA redundantly read FP32 `X` twice (`512 KB × 84 = 43 MB/layer` L2 amplification) and spilled registers (`128` regs + `144 B` spill stores/loads).
+
+Replacing it with a two-stage Ampere `gr_norm_down` in `src/kernels/gr/gr.cu`:
+1. **`gr_norm_only_ampere_kernel` (`4*T` CTAs × 256 threads):** One CTA per `(token, stream)` normalizes FP32 `X * rsqrt(ms) * hc_norm` once into BF16 `Xn` (lands hot in L2, zero atomics/clusters, `114 us` across 80 layers in a CUDA Graph).
+2. **`gr_down_inject_mma_ampere_kernel` (`dim3(16+Inject, 8)` CTAs × 128 threads, `SplitK=8`):** Uses `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` Tensor Cores to fuse all 256 FP8 `down` rows (16 tiles) and 4 BF16 `inject` rows (tile 16). Exploiting K-permutation invariance of dot products, each 4-lane group loads contiguous 64-byte sectors via `ld.global.cs.v4.u32` and feeds 4 MMA instructions directly from registers with **zero K-loop shared memory, zero shuffles, and zero K-loop `__syncthreads()`**. Deterministic `SplitK=8` reduction uses per-device `__device__` static buffers (`136 KB + 68 B`, zero-alloc CUDA-Graph capture safe) with `__threadfence()` + `ld.global.cg` L1-bypass coherence and self-resetting arrival counters. Supports `T=1..8` (`TokenChunks=1`) and `T=9..16` (`TokenChunks=2`).
+
+### Verification & Results
+- **Unit tests (`ctest`):** **7/7 passed**. Expanded `test_ple_and_kernels` to check `T ∈ {1, 2, 4, 5, 8, 12, 16}` with and without `inject`, bit-exact `Xn` (`xn_mismatch = 0`), `rel_rmse = 0`, `inj_max_err = 1.19e-7`, and 5× repeated 4-call CUDA Graph replay.
+- **CUDA-Graph Step Latency (`qwengine-profile --tp 2 --pos 1024 --ctx 32768 --kv k8v8`, DFlash2):**
+  - `T=1`: `6,035.2` → **`5,783.0 us`** (`-252.2 us`, `-458.0 us` vs baseline)
+  - `T=2`: `6,634.8` → **`6,338.6 us`** (`-296.2 us`, `-456.3 us` vs baseline)
+  - `T=3`: `7,183.7` → **`6,815.0 us`** (`-368.7 us`, `-608.8 us` vs baseline)
+  - `T=4`: `7,467.4` → **`7,115.1 us`** (`-352.3 us`, `-695.0 us` vs baseline)
+  - `T=5`: `8,599.8` → **`8,150.2 us`** (`-449.6 us`, `-843.1 us` vs baseline)
+  - `T=8`: `9,322.1` → **`8,655.8 us`** (`-666.3 us`, **`-1,294.0 us` vs baseline**)
+  - Stage `03a+10a gr_norm_down (x80)` is now flat from `T=1` (`1,004.8 us` eager) to `T=8` (`1,025.6 us` eager; `~600 us` in CUDA Graph, down from `1,513.9 us`).
+- **End-to-End `qwengine-bench` (`--tp 2 --ctx 32768 --prefill-chunk 4096 --kv k8v8`):**
+  - `pp1024+tg256` (`spec=none`): `195.02` → **`203.45 ± 0.22 tok/s`** (`+8.8%` vs baseline, broke 200 tok/s without speculation)
+  - `coding-turn1` greedy (DFlash2): `470.62` → **`493.09 ± 0.79 tok/s`** (`+12.2%` vs baseline, `3.53 a/r`)
+  - `coding-turn2` greedy (DFlash2): `351.21` → **`360.08 ± 0.48 tok/s`** (`+9.7%` vs baseline, `2.17 DF / 5.50 lkp`)
+  - `coding-turn2` sampled (DFlash2): `285.52` → **`313.73 ± 12.91 tok/s`** (`+23.7%` vs baseline; note `coding-turn1` sampled overlapped with a brief `inkling-vllm` burst and logged `386.12 tok/s` at `2.65 a/r`)
