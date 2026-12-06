@@ -197,3 +197,36 @@ Added `src/kernels/linear/fp8/fp8_a16_reg_mma.cuh` (`fp8_a16_reg_mma_kernel<Geom
   - `coding-turn2` greedy (DFlash2): `360.08` → `309.88 ± 0.24 tok/s` (`1.61 a/r`, FP32 accumulation order shifted greedy completion branch on turn 1/2)
   - `coding-turn1` sampled (DFlash2): **`441.01 ± 85.81 tok/s`** (`+9.5%` vs baseline, `2.82 a/r`)
   - `coding-turn2` sampled (DFlash2): `313.73` → **`333.96 ± 27.30 tok/s`** (**`+31.7%` vs baseline**, `1.94 a/r`)
+
+---
+
+## Iteration 5 — Ampere `sm_86` Hybrid Streaming NVFP4 MoE Direct-FP16 MMA & Tensor-Core DFlash2 SWA
+
+### Hypothesis & Design
+1. **NVFP4 MoE (`src/kernels/moe/moe_decode.cu`):**
+   - Previously on `sm_86`, `decode_nvfp4()` expanded all 32 weights per chunk into 16 temporary registers using `e2m1 -> half2 -> float2 -> bf16x2` (`64` FP16 multiplies + `32` `half2->float2` + `32` `pack_bf16x2`) before calling `mma.bf16`.
+   - Replaced the `sm_86` path with **1-word-at-a-time streaming decode + $2^7$ scale hoisting** (`kAmpereWeightRestore = 128.0f`, exact for all finite E2M1 × E4M3 pairs, cutting `__hmul2` count in half and achieving **0 register spills**):
+     - `moe_up_decode_kernel` uses streaming BF16 MMA (`mma_frag<false>`, zero `x` conversion) and writes the private intermediate `ws.moe_decode.act` buffer in **FP16** (8× higher mantissa precision than BF16).
+     - `moe_down_combine_decode_kernel` runs **Direct-FP16 Tensor Core MMA** (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`, `mma_frag<true>`) directly on the FP16 `act` buffer with zero `half2->float2->bf16x2` conversions (`70` regs, 0 spills).
+   - Also A/B-tested a single-launch fused `moe_router_route_decode` kernel: while eager stage timing dropped (`520–580 us` → `375–457 us`), CUDA-Graph step latency regressed (`+125 us` at `T=1`, `+55 us` at `T=8`) because a global atomic barrier broke overlap with `aux_stream` shared experts; discarded the fused router and kept the faster PDL-overlapped path.
+2. **DFlash2 Ampere Acceleration (`src/kernels/dflash/dflash.cu`, `src/kernels/linear/fp8/shapes/n32768_k2048.cu`):**
+   - Added `dflash_swa_split_tc_kernel` (`dim3(32, 2)` = 64 CTAs = 1 wave on 84-SM `sm_86`) for `B <= 8`: each CTA reads K/V **once** across all 8 GQA Q-heads and all `B` queries (4× less KV traffic than the 256-CTA SIMT split kernel) and computes both $QK^T$ and $PV$ via `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` using bank-conflict-free shared tiles (`s_k[16][136]`, `s_vt[128][24]`, `s_p[8][8][24]`).
+   - Enabled `launch_fp8_reg_mma` for `n32768_k2048` (`T=2..16`) on `sm_86`.
+
+### Verification & Results
+- **Unit tests (`ctest`):** **7/7 passed** (`nvfp4_moe`, `dflash2` causal SWA ring-wrap `F=2500`, `tp2`, `paged_parallel`, `ple_and_kernels`, `text_and_spec`, `vision`).
+- **Greedy parity:** **160/160 exact bit-for-bit match** between `--spec none` and `--spec auto` (DFlash2).
+- **CUDA-Graph Step Latency (`qwengine-profile --tp 2 --pos 1024 --ctx 32768 --kv k8v8`, DFlash2):**
+  - `T=1`: `5,766.6` → **`5,666.8 us`** (`-99.8 us`, `-574.2 us` vs baseline)
+  - `T=4`: `7,094.6` → **`6,955.2 us`** (`-139.4 us`, `-854.9 us` vs baseline)
+  - `T=5`: `7,391.8` → **`7,266.5 us`** (`-125.3 us`, `-1,726.8 us` vs baseline)
+  - `T=6`: `7,571.2` → **`7,442.3 us`** (`-128.9 us`, `-1,918.6 us` vs baseline)
+  - `T=7`: `7,778.1` → **`7,616.8 us`** (`-161.3 us`, `-2,062.1 us` vs baseline)
+  - `T=8`: `7,955.6` → **`7,798.6 us`** (`-157.0 us`, **`-2,151.2 us` / `-21.6%` vs baseline**)
+  - Stage highlights: `13_moe_up_x40` `595 -> 512 us` (T=1) / `680 -> 567 us` (T=8); `14_moe_down_x40` `430 -> 398 us` (T=1) / `490 -> 438 us` (T=8); `23_df_swa_attn_x5` `170 -> 112 us` (`-34%`).
+- **End-to-End `qwengine-bench` (`--tp 2 --ctx 32768 --prefill-chunk 4096 --kv k8v8`):**
+  - `pp1024+tg256` (`spec=none`): `203.85` → **`204.63 ± 0.18 tok/s`** (`+9.4%` vs baseline)
+  - `coding-turn1` greedy (DFlash2): `564.14` → **`573.86 ± 0.29 tok/s`** (**`+30.6%` vs baseline**, `3.83 a/r`)
+  - `coding-turn2` greedy (DFlash2): `309.88` → **`449.86 ± 1.17 tok/s`** (**`+37.0%` vs baseline**, `2.82 a/r`; FP16 intermediate precision restored and improved turn-2 acceptance)
+  - `coding-turn1` sampled (DFlash2): `389.09 ± 93.16 tok/s` (`2.35 a/r`, high stochastic variance)
+  - `coding-turn2` sampled (DFlash2): `333.96` → **`341.60 ± 23.82 tok/s`** (**`+34.7%` vs baseline**, `1.96 DF / 5.00 lkp`)

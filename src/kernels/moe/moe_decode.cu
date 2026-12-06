@@ -113,6 +113,7 @@ __device__ __forceinline__ void bf16x2_from_e2m1x4(std::uint32_t w, std::uint32_
 
 // NVFP4 -> BF16x2 decode without per-element global factor (hoisted to epilogue):
 // E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, exact in BF16 and FP16.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, std::uint32_t (&o)[16]) {
     const std::uint32_t words[4] = {ch.q.x, ch.q.y, ch.q.z, ch.q.w};
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -145,6 +146,7 @@ __device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, std::uint32_t
     }
 #endif
 }
+#endif
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
                                          std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
@@ -169,6 +171,49 @@ __device__ __forceinline__ void load_w(Frag& f, const std::uint8_t* codes,
     f.r1 = load_chunk(codes + 8 * CB, scales + 8 * SB, c, pol);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+// Ampere (sm_80/86) streaming NVFP4 decode with fused 2^7 scale hoisting:
+//   - Raw E2M1 bits at FP16 [11:9] represent exact_value * 2^-14.
+//   - Multiply E4M3 block scale by 2^7 (128.0h, 0x5800): max 448 * 128 = 57344 <= 65504 (exact).
+//   - Product = exact_value * scale * 2^-7: min nonzero = 2^-17 = 128 FP16 subnormal ULPs
+//     (100% bit-exact for every finite E2M1 x E4M3 pair!), cutting __hmul2 count in half (34 vs 64).
+//   - moe_up runs streaming BF16 MMA (zero x conversion, 0 spills) and stores private act in FP16;
+//     moe_down runs streaming Direct-FP16 MMA directly on FP16 act (zero conversions, 70 regs,
+//     8x higher intermediate activation precision than BF16).
+//   - Epilogue restores the exact 2^7 = 128.0f scale via factor / wf.
+constexpr float kAmpereWeightRestore = 128.0f;
+
+__device__ __forceinline__ __half2 e2m1x2_raw_half2(std::uint32_t byte_val) {
+    const std::uint32_t s   = ((byte_val & 0x08u) << 12) | ((byte_val & 0x80u) << 24);
+    const std::uint32_t em  = ((byte_val & 0x07u) << 9) | ((byte_val & 0x70u) << 21);
+    const std::uint32_t raw = s | em;
+    return *reinterpret_cast<const __half2*>(&raw);
+}
+
+__device__ __forceinline__ std::uint32_t e2m1x2_scaled_f16_bits(std::uint32_t byte_val,
+                                                                __half2 sc_x128) {
+    const __half2 prod = __hmul2(e2m1x2_raw_half2(byte_val), sc_x128);
+    return *reinterpret_cast<const std::uint32_t*>(&prod);
+}
+
+__device__ __forceinline__ std::uint32_t e2m1x2_scaled_bf16_bits(std::uint32_t byte_val,
+                                                                 __half2 sc_x128) {
+    const __half2 prod = __hmul2(e2m1x2_raw_half2(byte_val), sc_x128);
+    const float2 f     = __half22float2(prod);
+    return pack_bf16x2(f.x, f.y);
+}
+
+__device__ __forceinline__ void mma_f16_acc(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
+                                            std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                            std::uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
 __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c) {
     if (xrow) {
         const std::uint8_t* xp = reinterpret_cast<const std::uint8_t*>(xrow + 32 * c);
@@ -185,7 +230,59 @@ __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c
 
 // pdl_wait / pdl_trigger / pdl_coherent / pdl_load_settled come from kernels/common/pdl.cuh.
 
+template <bool UseFp16Mma>
 __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    constexpr std::uint32_t k128Bits = 0x58005800u;  // (128.0h, 128.0h)
+    const __half2 k128 = *reinterpret_cast<const __half2*>(&k128Bits);
+    const __half2 s0   = __hmul2(fp8_e4m3x2_to_half2(f.r0.s), k128);
+    const __half2 s1   = __hmul2(fp8_e4m3x2_to_half2(f.r1.s), k128);
+    const __half2 s0lo = __low2half2(s0);
+    const __half2 s0hi = __high2half2(s0);
+    const __half2 s1lo = __low2half2(s1);
+    const __half2 s1hi = __high2half2(s1);
+    const std::uint32_t w0[4] = {f.r0.q.x, f.r0.q.y, f.r0.q.z, f.r0.q.w};
+    const std::uint32_t w1[4] = {f.r1.q.x, f.r1.q.y, f.r1.q.z, f.r1.q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const __half2 sc0      = w < 2 ? s0lo : s0hi;
+        const __half2 sc1      = w < 2 ? s1lo : s1hi;
+        const std::uint32_t q0 = w0[w];
+        const std::uint32_t q1 = w1[w];
+        if constexpr (UseFp16Mma) {
+            {
+                const std::uint32_t a0 = e2m1x2_scaled_f16_bits(q0, sc0);
+                const std::uint32_t a1 = e2m1x2_scaled_f16_bits(q1, sc1);
+                const std::uint32_t a2 = e2m1x2_scaled_f16_bits(q0 >> 8, sc0);
+                const std::uint32_t a3 = e2m1x2_scaled_f16_bits(q1 >> 8, sc1);
+                mma_f16_acc(d, a0, a1, a2, a3, f.x[4 * w + 0], f.x[4 * w + 1]);
+            }
+            {
+                const std::uint32_t a0 = e2m1x2_scaled_f16_bits(q0 >> 16, sc0);
+                const std::uint32_t a1 = e2m1x2_scaled_f16_bits(q1 >> 16, sc1);
+                const std::uint32_t a2 = e2m1x2_scaled_f16_bits(q0 >> 24, sc0);
+                const std::uint32_t a3 = e2m1x2_scaled_f16_bits(q1 >> 24, sc1);
+                mma_f16_acc(d, a0, a1, a2, a3, f.x[4 * w + 2], f.x[4 * w + 3]);
+            }
+        } else {
+            {
+                const std::uint32_t a0 = e2m1x2_scaled_bf16_bits(q0, sc0);
+                const std::uint32_t a1 = e2m1x2_scaled_bf16_bits(q1, sc1);
+                const std::uint32_t a2 = e2m1x2_scaled_bf16_bits(q0 >> 8, sc0);
+                const std::uint32_t a3 = e2m1x2_scaled_bf16_bits(q1 >> 8, sc1);
+                mma_bf16(d, a0, a1, a2, a3, f.x[4 * w + 0], f.x[4 * w + 1]);
+            }
+            {
+                const std::uint32_t a0 = e2m1x2_scaled_bf16_bits(q0 >> 16, sc0);
+                const std::uint32_t a1 = e2m1x2_scaled_bf16_bits(q1 >> 16, sc1);
+                const std::uint32_t a2 = e2m1x2_scaled_bf16_bits(q0 >> 24, sc0);
+                const std::uint32_t a3 = e2m1x2_scaled_bf16_bits(q1 >> 24, sc1);
+                mma_bf16(d, a0, a1, a2, a3, f.x[4 * w + 2], f.x[4 * w + 3]);
+            }
+        }
+    }
+#else
+    (void)UseFp16Mma;
     std::uint32_t a[16], b[16];
     decode_nvfp4(f.r0, a);
     decode_nvfp4(f.r1, b);
@@ -193,6 +290,7 @@ __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
     for (int i = 0; i < 8; ++i) {
         mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
     }
+#endif
 }
 
 __device__ __forceinline__ std::uint64_t slot_mask(int e, int lo, int hi) {
@@ -287,6 +385,7 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
     }
 }
 
+
 // --------------------------------------------------------------------------------------- moe_up
 
 template <int I>
@@ -314,7 +413,11 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
     const std::size_t row = static_cast<std::size_t>(e) * R + tile * TILE + g;
     const bool on = g < M && ((mask >> (8 * g)) & 0xffu);
     const __nv_bfloat16* xrow = on ? x + static_cast<std::size_t>(g) * K : nullptr;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    const float factor = ((g & 1) ? up_factor[e] : gate_factor[e]) * kAmpereWeightRestore;
+#else
     const float factor = (g & 1) ? up_factor[e] : gate_factor[e];
+#endif
     const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
     const std::uint8_t* wrow = w + row * CB;
     const std::uint8_t* wsrow = ws + row * SB;
@@ -331,7 +434,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
             load_w<K>(nxt, wrow, wsrow, cn, wpol);
             load_x(nxt, xrow, cn);
         }
-        mma_frag(cur, d);
+        mma_frag<false>(cur, d);
     }
 
 #pragma unroll
@@ -349,6 +452,16 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
         const float u1 = __shfl_xor_sync(0xffffffffu, s[1], 4);
         const float u2 = __shfl_xor_sync(0xffffffffu, s[2], 4);
         const float u3 = __shfl_xor_sync(0xffffffffu, s[3], 4);
+        auto pack_act = [](float val) -> __nv_bfloat16 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            // Store intermediate SwiGLU activation as FP16 in the private 2-byte act buffer so
+            // moe_down_combine_decode_kernel loads FP16 directly with zero conversion overhead.
+            const __half h = __float2half_rn(fminf(fmaxf(val, -65504.0f), 65504.0f));
+            return *reinterpret_cast<const __nv_bfloat16*>(&h);
+#else
+            return __float2bfloat16_rn(val);
+#endif
+        };
         if ((g & 1) == 0) {
             const int p0 = tile * (TILE / 2) + (g >> 1);
             const int p1 = p0 + 4;
@@ -356,8 +469,8 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
             const int n1 = 2 * t + 1;
             std::uint32_t km0 = n0 < M ? std::uint32_t(mask >> (8 * n0)) & 0xffu : 0u;
             if (km0) {
-                const __nv_bfloat16 a0 = __float2bfloat16_rn((s[0] / (1.f + expf(-s[0]))) * u0);
-                const __nv_bfloat16 a2 = __float2bfloat16_rn((s[2] / (1.f + expf(-s[2]))) * u2);
+                const __nv_bfloat16 a0 = pack_act((s[0] / (1.f + expf(-s[0]))) * u0);
+                const __nv_bfloat16 a2 = pack_act((s[2] / (1.f + expf(-s[2]))) * u2);
                 while (km0) {
                     const int k = __ffs(km0) - 1;
                     km0 &= km0 - 1;
@@ -368,8 +481,8 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
             }
             std::uint32_t km1 = n1 < M ? std::uint32_t(mask >> (8 * n1)) & 0xffu : 0u;
             if (km1) {
-                const __nv_bfloat16 a1 = __float2bfloat16_rn((s[1] / (1.f + expf(-s[1]))) * u1);
-                const __nv_bfloat16 a3 = __float2bfloat16_rn((s[3] / (1.f + expf(-s[3]))) * u3);
+                const __nv_bfloat16 a1 = pack_act((s[1] / (1.f + expf(-s[1]))) * u1);
+                const __nv_bfloat16 a3 = pack_act((s[3] / (1.f + expf(-s[3]))) * u3);
                 while (km1) {
                     const int k = __ffs(km1) - 1;
                     km1 &= km1 - 1;
@@ -480,14 +593,18 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         const int u = base + p;
         if (u + DOWN_PAR < U) load(u + DOWN_PAR, nxt), load_x(nxt, xrow(u + DOWN_PAR), c);
         float d[4] = {0.f, 0.f, 0.f, 0.f};
-        if (u < U) mma_frag(cur, d);
+        if (u < U) mma_frag<true>(cur, d);
 #pragma unroll
         for (int v = 0; v < 4; ++v) part[st][warp][lane][v] = d[v];
         __syncthreads();
         if (threadIdx.x < DOWN_PAR * 32 && base + (threadIdx.x >> 5) < U) {
             const int pp = threadIdx.x >> 5;
             const int uu = base + pp;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            const float wf = wfactor[uexp[uu]] * kAmpereWeightRestore;
+#else
             const float wf = wfactor[uexp[uu]];
+#endif
             const std::uint64_t um = umask[uu];
             float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -603,6 +720,7 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
     launch_pdl(moe_route_decode_kernel, dim3(static_cast<unsigned>(M)), 32, /*pdl=*/true, stream,
                router_logits, router_ld, M, idx, wts);
 }
+
 
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
                    const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream,

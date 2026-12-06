@@ -14,8 +14,13 @@ template <std::int32_t N>
 void launch_a16_n(const Fp8Call& call) {
     using Geometry = Fp8Geometry<N, 2048>;
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    if (call.tokens <= 8) return launch_fp8_reg_mma<Geometry, kKind, 8, 8>(call);
+    if (call.tokens <= 16) return launch_fp8_reg_mma<Geometry, kKind, 16, 8>(call);
+#else
     if (call.tokens <= 8) return launch_fp8_ksplit<Geometry, kKind, 8, KSplit8>(call);
     if (call.tokens <= 16) return launch_fp8_ksplit<Geometry, kKind, 16, KSplit16>(call);
+#endif
     throw std::invalid_argument("draft head: at most 16 columns");
 }
 } // namespace
