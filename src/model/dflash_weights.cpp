@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -86,10 +87,13 @@ DFlashConfig parse_config(const std::filesystem::path& dir) {
     return c;
 }
 
+enum class ShardMode : std::uint8_t { Replicated, RowShard, ColShard };
+
 struct PlanItem {
     bool is_fp8 = false;
     std::int32_t n = 0;
     std::int32_t k = 0;
+    ShardMode shard = ShardMode::Replicated;
     std::vector<std::string> srcs;
     std::uint64_t code_off  = 0;
     std::uint64_t scale_off = 0;
@@ -99,34 +103,84 @@ struct PlanItem {
     Bf16Weight* bf16_dst    = nullptr;
 };
 
-void read_bf16_concat(const SafetensorsModel& model, const std::vector<std::string>& srcs,
-                      std::int64_t expect_elems, std::uint16_t* dst, std::uint64_t& bytes_read) {
+void read_bf16_plan_item(const SafetensorsModel& model, const PlanItem& it, int tp, int rank,
+                         std::uint16_t* dst, std::vector<std::uint16_t>& col_tmp,
+                         std::uint64_t& bytes_read) {
+    const std::int64_t expect_elems = std::int64_t(it.n) * std::int64_t(it.k);
+    if (it.shard == ShardMode::ColShard && tp > 1) {
+        if (it.srcs.size() != 1) {
+            throw std::runtime_error("dflash: ColShard expects single source tensor");
+        }
+        const auto ref = model.at(it.srcs.front());
+        if (ref->dtype != "BF16") {
+            throw std::runtime_error("dflash: expected BF16 for " + it.srcs.front());
+        }
+        const std::int32_t full_k = it.k * tp;
+        const std::int64_t full_elems = std::int64_t(it.n) * std::int64_t(full_k);
+        if (ref->numel() != full_elems) {
+            throw std::runtime_error("dflash: col-shard size mismatch for " + it.srcs.front());
+        }
+        col_tmp.resize(std::size_t(full_elems));
+        ref.file->read(*ref.tensor, col_tmp.data());
+        bytes_read += ref->bytes;
+        const std::size_t col_off = std::size_t(rank) * std::size_t(it.k);
+        for (std::int32_t r = 0; r < it.n; ++r) {
+            std::memcpy(dst + std::size_t(r) * std::size_t(it.k),
+                        col_tmp.data() + std::size_t(r) * std::size_t(full_k) + col_off,
+                        std::size_t(it.k) * sizeof(std::uint16_t));
+        }
+        return;
+    }
+
     std::int64_t done = 0;
-    for (const auto& name : srcs) {
+    for (const auto& name : it.srcs) {
         const auto ref = model.at(name);
         if (ref->dtype != "BF16") {
             throw std::runtime_error("dflash: expected BF16 for " + name + ", got " + ref->dtype);
         }
-        const std::int64_t elems = ref->numel();
-        if (done + elems > expect_elems) {
-            throw std::runtime_error("dflash: size overflow reading " + name);
+        if (it.shard == ShardMode::RowShard && tp > 1) {
+            if (ref->numel() % tp != 0) {
+                throw std::runtime_error("dflash: row-shard not divisible by tp for " + name);
+            }
+            const std::int64_t shard_elems  = ref->numel() / tp;
+            const std::uint64_t shard_bytes = ref->bytes / std::uint64_t(tp);
+            if (done + shard_elems > expect_elems) {
+                throw std::runtime_error("dflash: size overflow reading " + name);
+            }
+            ref.file->read_range(ref->offset + std::uint64_t(rank) * shard_bytes, shard_bytes,
+                                 dst + done);
+            bytes_read += shard_bytes;
+            done += shard_elems;
+        } else {
+            const std::int64_t elems = ref->numel();
+            if (done + elems > expect_elems) {
+                throw std::runtime_error("dflash: size overflow reading " + name);
+            }
+            ref.file->read(*ref.tensor, dst + done);
+            bytes_read += ref->bytes;
+            done += elems;
         }
-        ref.file->read(*ref.tensor, dst + done);
-        bytes_read += ref->bytes;
-        done += elems;
     }
     if (done != expect_elems) {
-        throw std::runtime_error("dflash: element count mismatch for " + srcs.front());
+        throw std::runtime_error("dflash: element count mismatch for " + it.srcs.front());
     }
 }
 
 }  // namespace
 
 DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaStream_t stream,
-                                  bool dense_bf16) {
+                                  bool dense_bf16, int tp, int rank) {
+    if (tp != 1 && tp != 2) {
+        throw std::invalid_argument("dflash: tp must be 1 or 2");
+    }
+    if (rank < 0 || rank >= tp) {
+        throw std::invalid_argument("dflash: invalid tp rank");
+    }
     const auto t0 = std::chrono::steady_clock::now();
     DFlashWeights w;
-    w.cfg_ = parse_config(dflash_dir);
+    w.tp_   = tp;
+    w.rank_ = rank;
+    w.cfg_  = parse_config(dflash_dir);
     SafetensorsModel sf(dflash_dir);
 
     std::vector<PlanItem> plan;
@@ -144,11 +198,13 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
     };
 
     auto add_fp8 = [&](Fp8Weight* dst, std::int32_t n, std::int32_t k,
-                       std::vector<std::string> srcs) {
+                       std::vector<std::string> srcs,
+                       ShardMode shard = ShardMode::Replicated) {
         PlanItem it;
         it.is_fp8    = true;
         it.n         = n;
         it.k         = k;
+        it.shard     = shard;
         it.srcs      = std::move(srcs);
         it.code_off  = alloc_fp8(std::uint64_t(n) * std::uint64_t(k));
         it.scale_off = alloc_fp8(std::uint64_t(n) * sizeof(__nv_bfloat16));
@@ -182,6 +238,9 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
 
     constexpr std::int32_t H = kernels::kDflashHidden;
     constexpr std::int32_t I = 6144;
+    const std::int32_t q_dim = H / tp;
+    const std::int32_t kv_dim = kernels::kDflashKvDim / tp;
+    const std::int32_t local_I = I / tp;
     add_fp8(&w.fc_, H, kernels::kDflashNumTaps * H, {"fc.weight"});
     add_bf16_ptr(&w.hidden_norm_, H, 1, "hidden_norm.weight");
     add_bf16_ptr(&w.norm_, H, 1, "norm.weight");
@@ -198,20 +257,24 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
                 {p + "attention_conv.kernel_projection.weight"});
         add_bf16_ptr(&L.mlp_conv.base_kernel, 4, H, p + "mlp_conv.base_kernel");
         add_fp8(&L.mlp_conv.kernel_projection, 512, H, {p + "mlp_conv.kernel_projection.weight"});
-        add_fp8(&L.qkv_proj, H + 2 * kernels::kDflashKvDim, H,
+        add_fp8(&L.qkv_proj, q_dim + 2 * kv_dim, H,
                 {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight",
-                 p + "self_attn.v_proj.weight"});
-        add_fp8(&L.o_proj, H, H, {p + "self_attn.o_proj.weight"});
-        add_fp8(&L.gate_up_proj, 2 * I, H, {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
-        add_fp8(&L.down_proj, H, I, {p + "mlp.down_proj.weight"});
+                 p + "self_attn.v_proj.weight"},
+                ShardMode::RowShard);
+        add_fp8(&L.o_proj, H, q_dim, {p + "self_attn.o_proj.weight"}, ShardMode::ColShard);
+        add_fp8(&L.gate_up_proj, 2 * local_I, H,
+                {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, ShardMode::RowShard);
+        add_fp8(&L.down_proj, H, local_I, {p + "mlp.down_proj.weight"}, ShardMode::ColShard);
     }
 
-    add_bf16_mat(&w.selector_.hidden_projection, kernels::kDflashSelectorRank, H,
-                 "candidate_selector.hidden_projection.weight");
-    add_bf16_ptr(&w.selector_.predecessor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
-                 "candidate_selector.predecessor_codebook");
-    add_bf16_ptr(&w.selector_.successor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
-                 "candidate_selector.successor_codebook");
+    if (rank == 0) {
+        add_bf16_mat(&w.selector_.hidden_projection, kernels::kDflashSelectorRank, H,
+                     "candidate_selector.hidden_projection.weight");
+        add_bf16_ptr(&w.selector_.predecessor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
+                     "candidate_selector.predecessor_codebook");
+        add_bf16_ptr(&w.selector_.successor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
+                     "candidate_selector.successor_codebook");
+    }
 
     w.fp8_  = DeviceBuffer(fp8_cur);
     w.bf16_ = DeviceBuffer(bf16_cur);
@@ -224,12 +287,13 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
     }
     PinnedHostBuffer h_stage(max_elems * sizeof(std::uint16_t));
     DeviceBuffer d_stage(max_elems * sizeof(std::uint16_t));
+    std::vector<std::uint16_t> col_tmp;
 
     for (const auto& it : plan) {
         const std::int64_t elems = std::int64_t(it.n) * std::int64_t(it.k);
         const std::size_t bytes  = std::size_t(elems) * sizeof(std::uint16_t);
         auto* h_ptr              = static_cast<std::uint16_t*>(h_stage.data());
-        read_bf16_concat(sf, it.srcs, elems, h_ptr, w.bytes_read_);
+        read_bf16_plan_item(sf, it, tp, rank, h_ptr, col_tmp, w.bytes_read_);
 
         if (it.is_fp8) {
             auto* d_src = dense_bf16 ? reinterpret_cast<__nv_bfloat16*>(bf16_base + it.bf16_off)
@@ -256,26 +320,27 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-    // Bind zero-copy kv_proj slice (rows 2048..2559 of qkv_proj) for context KV materialization.
+    // Bind zero-copy kv_proj slice (rows q_dim .. q_dim + 2*kv_dim - 1 of qkv_proj).
     for (int l = 0; l < kernels::kDflashLayers; ++l) {
         auto& L             = w.layers_[std::size_t(l)];
-        L.kv_proj.codes     = L.qkv_proj.codes + std::size_t(H) * std::size_t(H);
-        L.kv_proj.scales    = L.qkv_proj.scales + H;
-        L.kv_proj.bf16      = L.qkv_proj.bf16 ? (L.qkv_proj.bf16 + std::size_t(H) * std::size_t(H))
+        L.kv_proj.codes     = L.qkv_proj.codes + std::size_t(q_dim) * std::size_t(H);
+        L.kv_proj.scales    = L.qkv_proj.scales + q_dim;
+        L.kv_proj.bf16      = L.qkv_proj.bf16 ? (L.qkv_proj.bf16 + std::size_t(q_dim) * std::size_t(H))
                                               : nullptr;
-        L.kv_proj.n         = 2 * kernels::kDflashKvDim;
+        L.kv_proj.n         = 2 * kv_dim;
         L.kv_proj.k         = H;
     }
 
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    spdlog::info("loaded DFlash2 ({}) in {:.2f}s: {:.1f} MiB VRAM (fp8 {:.1f} + bf16 {:.1f}), "
-                 "taps=[{},{},{},{},{}], block={}, window={}, causal={}",
-                 dflash_dir.filename().string(), secs, double(w.vram_bytes()) / double(1 << 20),
-                 double(w.fp8_.bytes) / double(1 << 20), double(w.bf16_.bytes) / double(1 << 20),
-                 w.cfg_.target_layer_ids[0], w.cfg_.target_layer_ids[1], w.cfg_.target_layer_ids[2],
-                 w.cfg_.target_layer_ids[3], w.cfg_.target_layer_ids[4], w.cfg_.block_size,
-                 w.cfg_.sliding_window, w.cfg_.is_causal);
+    spdlog::info("loaded DFlash2 ({}, tp={} rank={}) in {:.2f}s: {:.1f} MiB VRAM "
+                 "(fp8 {:.1f} + bf16 {:.1f}), taps=[{},{},{},{},{}], block={}, window={}, causal={}",
+                 dflash_dir.filename().string(), tp, rank, secs,
+                 double(w.vram_bytes()) / double(1 << 20), double(w.fp8_.bytes) / double(1 << 20),
+                 double(w.bf16_.bytes) / double(1 << 20), w.cfg_.target_layer_ids[0],
+                 w.cfg_.target_layer_ids[1], w.cfg_.target_layer_ids[2], w.cfg_.target_layer_ids[3],
+                 w.cfg_.target_layer_ids[4], w.cfg_.block_size, w.cfg_.sliding_window,
+                 w.cfg_.is_causal);
     return w;
 }
 

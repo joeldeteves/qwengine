@@ -93,8 +93,10 @@ public:
     [[nodiscard]] const ModelWeights& weights(int rank = 0) const noexcept {
         return weights_[std::size_t(rank)];
     }
-    [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
-    [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] const DFlashWeights& dflash_weights(int rank = 0) const noexcept {
+        return dflash_weights_[std::size_t(rank)];
+    }
+    [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_[0].loaded(); }
     [[nodiscard]] bool has_vision() const noexcept { return vision_encoder_ != nullptr; }
     [[nodiscard]] VisionEncoder* vision_encoder() const noexcept { return vision_encoder_.get(); }
     [[nodiscard]] int vision_device() const noexcept { return vision_device_; }
@@ -202,7 +204,7 @@ private:
     std::array<cudaStream_t, 2> bg_stream_{nullptr, nullptr};   // lowest priority; verify GDN/PLE folds
     std::array<cudaStream_t, 2> aux_stream_{nullptr, nullptr};  // short parallel branches inside a layer
     std::array<ModelWeights, 2> weights_{};
-    DFlashWeights dflash_weights_;
+    std::array<DFlashWeights, 2> dflash_weights_{};
     VisionWeights vision_weights_;
     std::unique_ptr<VisionEncoder> vision_encoder_;
     int vision_rank_   = 0;

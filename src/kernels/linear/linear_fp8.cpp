@@ -27,7 +27,10 @@ const std::array kShapes{&detail::kFp8N12288K2048,       &detail::kFp8N9216K2048
                          &detail::kFp8N2048K10240,       &detail::kFp8N6144K2048,
                          &detail::kFp8N4608K2048,        &detail::kFp8N2048K2048F32,
                          &detail::kFp8N512K2048SwiGlu,   &detail::kFp8N2048K256,
-                         &detail::kFp8N124160K2048};
+                         &detail::kFp8N124160K2048,      &detail::kFp8N256K2048,
+                         &detail::kFp8N1280K2048,        &detail::kFp8N2048K1024,
+                         &detail::kFp8N6144K2048SwiGlu,  &detail::kFp8N2048K3072,
+                         &detail::kFp8N16384K2048,       &detail::kFp8N24576K2048};
 
 const Fp8ShapeEntry* find_shape(std::int32_t n, std::int32_t k) {
     for (const auto* shape : kShapes)

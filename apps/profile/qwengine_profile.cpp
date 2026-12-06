@@ -288,14 +288,15 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                   ws.linear_ws_bytes, s, rt.options().fp8_path);
                     k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
                                            cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v,
-                                           s);
+                                           s, rt.tp_size());
                 });
                 us["23_df_swa_attn_x5"] += timer.measure_us(s, [&] {
                     k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v,
                                             st.dflash_k_ring(l), st.dflash_v_ring(l),
                                             ws.dflash_frontier, B, cfg.sliding_window,
                                             k::kDflashRingCapacity, cfg.is_causal,
-                                            ws.dflash_attn_out, ws.dflash_attn_ws, s);
+                                            ws.dflash_attn_out, ws.dflash_attn_ws, s, nullptr, 0,
+                                            rt.tp_size());
                 });
                 us["24_df_oproj_fin_x5"] += timer.measure_us(s, [&] {
                     k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
@@ -328,13 +329,14 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                 });
             }
             const bool use_short = rt.options().dflash_use_draft_head && wts.draft_head().codes;
-            const int32_t vocab  = use_short ? wts.draft_head().n : dims::kVocab;
+            const int32_t vocab  = use_short ? wts.draft_head().n : wts.lm_head().n;
+            float* df_logits     = (rt.tp_size() == 2) ? ws.logits_shard : ws.logits;
             us["26_df_head_x7"] += timer.measure_us(s, [&] {
-                if (use_short) fwd.draft_head(ws.dflash_n, S, ws.logits, s);
-                else fwd.lm_head(ws.dflash_n, S, ws.logits, s);
+                if (use_short) fwd.draft_head(ws.dflash_n, S, df_logits, s);
+                else fwd.lm_head(ws.dflash_n, S, df_logits, s);
             });
             us["27_df_topk16_sel"] += timer.measure_us(s, [&] {
-                k::dflash_topk16(ws.logits, S, vocab, use_short ? wts.draft_vocab() : nullptr,
+                k::dflash_topk16(df_logits, S, vocab, use_short ? wts.draft_vocab() : nullptr,
                                  ws.dflash_topk_ws, ws.dflash_topk_vals, ws.dflash_topk_ids, s);
                 k::linear_bf16(ws.dflash_n, S, bf16(df.selector().hidden_projection),
                                k::linear_store_f32(ws.dflash_g), fwd.context().cublas, ws.linear_ws,

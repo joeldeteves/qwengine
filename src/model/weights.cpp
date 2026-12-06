@@ -986,7 +986,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 }
 
 void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream,
-                                    const Fp8Weight* lm_head_hi) {
+                                    const Fp8Weight* lm_head_peer, bool peer_is_lo) {
     if (vocab.empty()) return;
     const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
     const std::uint64_t cb  = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
@@ -999,9 +999,10 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
     auto* d_voc             = reinterpret_cast<std::int32_t*>(base + cb + sb);
     CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
-    gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales, stream,
-                    lm_head_hi ? lm_head_hi->codes : nullptr,
-                    lm_head_hi ? lm_head_hi->scales : nullptr, lm_head_.n);
+    const Fp8Weight* lo = (lm_head_peer && peer_is_lo) ? lm_head_peer : &lm_head_;
+    const Fp8Weight* hi = (lm_head_peer && peer_is_lo) ? &lm_head_ : lm_head_peer;
+    gather_fp8_rows(lo->codes, lo->scales, d_voc, rows, kHidden, codes, scales, stream,
+                    hi ? hi->codes : nullptr, hi ? hi->scales : nullptr, lo->n);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     draft_head_  = {codes, scales, nullptr, rows, kHidden};
     draft_vocab_ = d_voc;

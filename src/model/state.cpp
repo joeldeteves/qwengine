@@ -74,8 +74,9 @@ Layout layout(const StateOptions& o) {
   off = align_up(off + static_cast<std::size_t>(slots) * static_cast<std::size_t>(l.num_pages) *
                            sizeof(int32_t));
   if (o.has_dflash) {
+    const std::size_t kv_dim = std::size_t(kernels::kDflashKvDim / o.tp);
     const std::size_t layer_kv_bytes =
-        std::size_t(kernels::kDflashRingCapacity) * kernels::kDflashKvDim * sizeof(__nv_bfloat16);
+        std::size_t(kernels::kDflashRingCapacity) * kv_dim * sizeof(__nv_bfloat16);
     l.dflash_slot_bytes = std::size_t(kernels::kDflashLayers) * 2 * layer_kv_bytes;
     l.dflash_ring = off;
     off = align_up(off + static_cast<std::size_t>(slots) * l.dflash_slot_bytes);
@@ -140,7 +141,7 @@ ModelState::ModelState(const StateOptions& options, void* memory)
     dflash_slot_bytes_ = l.dflash_slot_bytes;
     dflash_slot_stride_elems_ = dflash_slot_bytes_ / sizeof(__nv_bfloat16);
     const std::size_t elems =
-        std::size_t(kernels::kDflashRingCapacity) * kernels::kDflashKvDim;
+        std::size_t(kernels::kDflashRingCapacity) * std::size_t(kernels::kDflashKvDim / options.tp);
     auto* p = reinterpret_cast<__nv_bfloat16*>(dflash_ring_base_);
     for (int i = 0; i < kernels::kDflashLayers; ++i) {
       dflash_k_[std::size_t(i)] = p;

@@ -70,10 +70,12 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
     const int32_t df_ctx = std::min(T, kernels::kDflashRingCapacity);
     const LinearShape df_fp8[] = {
         {2048, 10240, LinearEpilogue::StoreBf16, df_ctx},
-        {512, 2048, LinearEpilogue::StoreBf16, df_ctx},
-        {2560, 2048, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
-        {12288, 2048, LinearEpilogue::SwiGlu, kernels::kDflashBlockSize},
-        {2048, 6144, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
+        {512 / tp, 2048, LinearEpilogue::StoreBf16, df_ctx},
+        {512, 2048, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
+        {2560 / tp, 2048, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
+        {2048, 2048 / tp, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
+        {12288 / tp, 2048, LinearEpilogue::SwiGlu, kernels::kDflashBlockSize},
+        {2048, 6144 / tp, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
     };
     for (const auto& s : df_fp8) {
       best = std::max(best, kernels::linear_fp8_workspace_bytes(s.n, s.k, s.rows));

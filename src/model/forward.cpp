@@ -588,6 +588,7 @@ void Forward::dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
     ModelState& st           = *ctx_.state;
     const DFlashWeights& df  = *ctx_.dflash;
     const DFlashConfig& cfg  = df.config();
+    const int32_t tp         = ctx_.tp_size;
     const int32_t T_mat      = std::min(T, ws.dflash_max_ctx_rows);
     const int32_t pos_start  = pos0_host + (T - T_mat);
     if (T_mat <= 0) return;
@@ -603,7 +604,7 @@ void Forward::dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
         k::dflash_context_kv_write(ws.dflash_ctx_kv, L.k_norm, pos0_dev, valid_count_dev, T_mat,
                                    pos_start, k::kDflashRingCapacity, cfg.rms_norm_eps,
                                    st.dflash_k_ring(l, base_slot), st.dflash_v_ring(l, base_slot),
-                                   s, single_slot, slot_stride);
+                                   s, single_slot, slot_stride, tp);
     }
 }
 
@@ -617,6 +618,7 @@ void Forward::dflash_context_materialize_batched(int32_t B, const int32_t* posit
     ModelState& st          = *ctx_.state;
     const DFlashWeights& df = *ctx_.dflash;
     const DFlashConfig& cfg = df.config();
+    const int32_t tp        = ctx_.tp_size;
 
     dense(ws.dflash_feat, B, df.fc(), k::linear_store_bf16(ws.dflash_ctx), s);
     k::dflash_rmsnorm_bf16(ws.dflash_ctx, df.hidden_norm(), B, cfg.rms_norm_eps, ws.dflash_ctx, s);
@@ -626,7 +628,7 @@ void Forward::dflash_context_materialize_batched(int32_t B, const int32_t* posit
         dense(ws.dflash_ctx, B, L.kv_proj, k::linear_store_bf16(ws.dflash_ctx_kv), s);
         k::dflash_context_kv_write_batched(ws.dflash_ctx_kv, L.k_norm, positions_dev, slot_ids_dev,
                                            B, k::kDflashRingCapacity, slot_stride, cfg.rms_norm_eps,
-                                           st.dflash_k_ring(l, 0), st.dflash_v_ring(l, 0), s);
+                                           st.dflash_k_ring(l, 0), st.dflash_v_ring(l, 0), s, tp);
     }
 }
 
@@ -642,6 +644,7 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     ModelState& st          = *ctx_.state;
     const DFlashWeights& df = *ctx_.dflash;
     const DFlashConfig& cfg = df.config();
+    const int32_t tp        = ctx_.tp_size;
     constexpr int32_t B     = k::kDflashBlockSize;
     constexpr int32_t S     = k::kDflashDraftSlots;
 
@@ -658,12 +661,18 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                ws.dflash_conv_in, s);
         dense(ws.dflash_conv_in, B, L.qkv_proj, k::linear_store_bf16(ws.dflash_qkv), s);
         k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
-                               cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v, s);
+                               cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v, s, tp);
         k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v, st.dflash_k_ring(l, 0),
                                 st.dflash_v_ring(l, 0), ws.dflash_frontier, B, cfg.sliding_window,
                                 k::kDflashRingCapacity, cfg.is_causal, ws.dflash_attn_out,
-                                ws.dflash_attn_ws, s, single_slot, slot_stride);
-        dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+                                ws.dflash_attn_ws, s, single_slot, slot_stride, tp);
+        if (tp == 2) {
+            __nv_bfloat16* partial = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/0);
+            dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(partial), s);
+            ctx_.comm->allreduce_sum_bf16(ctx_.tp_rank, /*slot=*/0, B, ws.dflash_sub_out, s);
+        } else {
+            dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        }
         k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
                                           L.attention_conv.base_kernel, ws.dflash_x,
                                           L.post_attention_layernorm, B, 0, cfg.rms_norm_eps,
@@ -674,7 +683,13 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
         k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel, B,
                                ws.dflash_conv_in, s);
         dense(ws.dflash_conv_in, B, L.gate_up_proj, k::linear_swiglu(ws.dflash_mlp_h), s);
-        dense(ws.dflash_mlp_h, B, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        if (tp == 2) {
+            __nv_bfloat16* partial = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/1);
+            dense(ws.dflash_mlp_h, B, L.down_proj, k::linear_store_bf16(partial), s);
+            ctx_.comm->allreduce_sum_bf16(ctx_.tp_rank, /*slot=*/1, B, ws.dflash_sub_out, s);
+        } else {
+            dense(ws.dflash_mlp_h, B, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        }
         const bool last_layer          = (l + 1 == k::kDflashLayers);
         const __nv_bfloat16* next_norm = last_layer ? df.norm() : df.layer(l + 1).input_layernorm;
         k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
@@ -684,16 +699,25 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
 
     // ws.dflash_n[0..6] now holds the 7 final normalized mask hidden states.
     const bool use_short = use_draft_head && ctx_.weights->draft_head().codes != nullptr;
-    const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
+    const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : ctx_.weights->lm_head().n;
     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
+
+    if (tp == 2 && ctx_.tp_rank == 1) {
+        if (use_short) {
+            draft_head(ws.dflash_n, S, ws.logits_shard, s);
+        } else {
+            lm_head(ws.dflash_n, S, ws.logits_shard, s);
+        }
+        k::dflash_topk16_push(ws.logits_shard, S, vocab, idmap,
+                              use_short ? 0 : (dims::kVocab / 2), ws.dflash_topk_ws,
+                              ctx_.comm->logit_topk_recv(0), k::P2pComm::kLogitTopK,
+                              ctx_.comm->logit_topk_flag(0), ctx_.comm->logit_topk_seq(1), s);
+        return;
+    }
 
     StepIo fake_io;
     fake_io.pass           = Pass::Decode;
     const cudaStream_t aux = fork_aux(fake_io, s);
-    if (!use_short && ctx_.tp_size == 2) {
-        throw std::invalid_argument(
-            "dflash_draft_block: --dflash-full-head is not supported with --tp 2 (use default draft head)");
-    }
     auto launch_supp       = [&](cudaStream_t st_s) {
         const Fp8Weight* peer = ctx_.peer_lm_head;
         const int32_t split   = ctx_.weights->lm_head().n;
@@ -715,28 +739,43 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
               aux);
         if (use_short) launch_supp(aux);
     }
+
+    float* logit_buf = (tp == 2) ? ws.logits_shard : ws.logits;
     if (use_short) {
-        draft_head(ws.dflash_n, S, ws.logits, s);
+        draft_head(ws.dflash_n, S, logit_buf, s);
+    } else {
+        lm_head(ws.dflash_n, S, logit_buf, s);
+    }
+
+    if (tp == 2) {
+        // Overlap rank 0's local stage-1 top-16 scan with rank 1's stage-1 + P2P push.
+        k::dflash_topk16_stage1(logit_buf, S, vocab, ws.dflash_topk_ws, s);
         if (!aux) {
             dense(ws.dflash_n, S, df.selector().hidden_projection,
                   k::linear_store_f32(ws.dflash_g), s);
-            launch_supp(s);
+            if (use_short) launch_supp(s);
         } else {
             join_aux(s);
         }
-        k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                         ws.dflash_topk_ids, s, ws.dflash_supp_logits, ws.dflash_supp_ids,
-                         ws.dflash_supp_count);
+        ctx_.comm->wait_logit_topk_rank0(s);
+        k::dflash_topk16_stage2(ws.dflash_topk_ws, S, idmap, ws.dflash_topk_vals,
+                                ws.dflash_topk_ids, s,
+                                use_short ? ws.dflash_supp_logits : nullptr,
+                                use_short ? ws.dflash_supp_ids : nullptr,
+                                use_short ? ws.dflash_supp_count : nullptr,
+                                ctx_.comm->logit_topk_recv(0), k::P2pComm::kLogitTopK);
     } else {
-        lm_head(ws.dflash_n, S, ws.logits, s);
-        k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                         ws.dflash_topk_ids, s);
-        if (aux) {
-            join_aux(s);
-        } else {
+        if (!aux) {
             dense(ws.dflash_n, S, df.selector().hidden_projection,
                   k::linear_store_f32(ws.dflash_g), s);
+            if (use_short) launch_supp(s);
+        } else {
+            join_aux(s);
         }
+        k::dflash_topk16(logit_buf, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
+                         ws.dflash_topk_ids, s, use_short ? ws.dflash_supp_logits : nullptr,
+                         use_short ? ws.dflash_supp_ids : nullptr,
+                         use_short ? ws.dflash_supp_count : nullptr);
     }
     k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                 df.selector().predecessor_codebook,

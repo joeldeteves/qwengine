@@ -52,6 +52,8 @@ public:
     // (used when ablation or custom epilogue needs the reduced delta before adding into X).
     void allreduce_sum_f32(int rank, int slot, std::int32_t T, float* out,
                            cudaStream_t stream) const;
+    void allreduce_sum_bf16(int rank, int slot, std::int32_t T, __nv_bfloat16* out,
+                            cudaStream_t stream) const;
 
     // Gathers rank 1's upper-half logits [rows][hi_vocab] into rank 0's full [rows][full_vocab]
     // buffer at column offset `lo_vocab`, synchronized via P2P flag so rank 0 can sample inside

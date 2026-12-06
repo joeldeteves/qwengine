@@ -310,6 +310,53 @@ void test_p2p_comm() {
         }
     }
 
+    // Test allreduce_sum_bf16 (push T=8 and pull-large T=128) for bit-exact parity across GPUs.
+    {
+        constexpr int kBigT = 128;
+        P2pComm big_comm({0, 1}, kBigT);
+        std::vector<__nv_bfloat16> hb0(std::size_t(kBigT) * kH), hb1(std::size_t(kBigT) * kH);
+        for (std::size_t i = 0; i < hb0.size(); ++i) {
+            hb0[i] = __float2bfloat16(float(int(i % 131) - 65) * 0.015625f);
+            hb1[i] = __float2bfloat16(float(int(i % 113) - 56) * 0.015625f);
+        }
+        __nv_bfloat16 *db_out0 = nullptr, *db_out1 = nullptr;
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaMalloc(&db_out0, hb0.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemcpy(big_comm.partial_bf16(0, 0), hb0.data(),
+                              hb0.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaSetDevice(1));
+        CUDA_CHECK(cudaMalloc(&db_out1, hb1.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemcpy(big_comm.partial_bf16(1, 0), hb1.data(),
+                              hb1.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        for (int t_test : {1, 8, kBigT}) {
+            CUDA_CHECK(cudaSetDevice(0));
+            big_comm.allreduce_sum_bf16(0, 0, t_test, db_out0, s0);
+            CUDA_CHECK(cudaSetDevice(1));
+            big_comm.allreduce_sum_bf16(1, 0, t_test, db_out1, s1);
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaStreamSynchronize(s0));
+            CUDA_CHECK(cudaSetDevice(1));
+            CUDA_CHECK(cudaStreamSynchronize(s1));
+            std::vector<__nv_bfloat16> o0(std::size_t(t_test) * kH), o1(std::size_t(t_test) * kH);
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaMemcpy(o0.data(), db_out0, o0.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaSetDevice(1));
+            CUDA_CHECK(cudaMemcpy(o1.data(), db_out1, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            require(std::memcmp(o0.data(), o1.data(), o0.size() * sizeof(__nv_bfloat16)) == 0,
+                    "allreduce_sum_bf16 output not bit-identical across GPUs");
+            for (std::size_t i = 0; i < o0.size(); ++i) {
+                const __nv_bfloat16 ref =
+                    __float2bfloat16_rn(__bfloat162float(hb0[i]) + __bfloat162float(hb1[i]));
+                require(std::memcmp(&o0[i], &ref, sizeof(__nv_bfloat16)) == 0,
+                        "allreduce_sum_bf16 numeric mismatch");
+            }
+        }
+        CUDA_CHECK(cudaSetDevice(0));
+        cudaFree(db_out0);
+        CUDA_CHECK(cudaSetDevice(1));
+        cudaFree(db_out1);
+    }
+
     CUDA_CHECK(cudaSetDevice(0));
     cudaGraphExecDestroy(ge0);
     cudaGraphDestroy(g0);

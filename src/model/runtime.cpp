@@ -101,11 +101,14 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             weights_[std::size_t(r)] = ModelWeights::load(sf, stream_[std::size_t(r)], wopt);
         }
 
-        CUDA_CHECK(cudaSetDevice(devices_[0]));
         if (has_dflash) {
-            dflash_weights_ =
-                DFlashWeights::load(options_.dflash_dir, stream_[0], options_.dense_bf16);
+            for (int r = 0; r < tp_size_; ++r) {
+                CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+                dflash_weights_[std::size_t(r)] = DFlashWeights::load(
+                    options_.dflash_dir, stream_[std::size_t(r)], options_.dense_bf16, tp_size_, r);
+            }
         }
+        CUDA_CHECK(cudaSetDevice(devices_[0]));
 
         if (options_.load_vision && config_.vision.present &&
             VisionWeights::has_vision_tensors(sf)) {
@@ -149,8 +152,21 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     vocab[std::size_t(bpe_count + i)] = kSpecialBase + i;
                 }
             }
-            const Fp8Weight* lm_hi = tp_size_ == 2 ? &weights_[1].lm_head() : nullptr;
-            weights_[0].build_draft_head(vocab, stream_[0], lm_hi);
+            if (tp_size_ == 2 && has_dflash) {
+                const std::size_t half_v = vocab.size() / 2;
+                std::vector<int32_t> vocab0(vocab.begin(), vocab.begin() + std::ptrdiff_t(half_v));
+                std::vector<int32_t> vocab1(vocab.begin() + std::ptrdiff_t(half_v), vocab.end());
+                CUDA_CHECK(cudaSetDevice(devices_[0]));
+                weights_[0].build_draft_head(vocab0, stream_[0], &weights_[1].lm_head(),
+                                             /*peer_is_lo=*/false);
+                CUDA_CHECK(cudaSetDevice(devices_[1]));
+                weights_[1].build_draft_head(vocab1, stream_[1], &weights_[0].lm_head(),
+                                             /*peer_is_lo=*/true);
+                CUDA_CHECK(cudaSetDevice(devices_[0]));
+            } else {
+                const Fp8Weight* lm_hi = tp_size_ == 2 ? &weights_[1].lm_head() : nullptr;
+                weights_[0].build_draft_head(vocab, stream_[0], lm_hi);
+            }
             if (has_dflash) {
                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
                 for (int32_t id : vocab) {
@@ -179,7 +195,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             sopt.max_context  = options_.max_context;
             sopt.kv_format    = options_.kv;
             sopt.has_mtp      = options_.mtp;
-            sopt.has_dflash   = (r == 0 && has_dflash);
+            sopt.has_dflash   = has_dflash;
             sopt.tp           = tp_size_;
             sopt.max_parallel = options_.max_parallel;
             state_[std::size_t(r)] = std::make_unique<ModelState>(sopt);
@@ -189,7 +205,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             wsopt.logit_rows = options_.logit_rows;
             wsopt.max_blocks = (state_[std::size_t(r)]->capacity() + 3) / 4;
             wsopt.dense_bf16 = options_.dense_bf16;
-            wsopt.has_dflash = (r == 0 && has_dflash);
+            wsopt.has_dflash = has_dflash;
             wsopt.tp         = tp_size_;
             workspace_[std::size_t(r)] = std::make_unique<WorkspaceBuffer>(wsopt);
 
@@ -225,7 +241,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ctx.cublas           = cublas_[std::size_t(r)].get();
         ctx.bg_stream        = bg_stream_[std::size_t(r)];
         ctx.aux_stream       = aux_stream_[std::size_t(r)];
-        ctx.dflash           = (r == 0 && has_dflash) ? &dflash_weights_ : nullptr;
+        ctx.dflash           = has_dflash ? &dflash_weights_[std::size_t(r)] : nullptr;
         ctx.comm             = comm_.get();
         ctx.tp_size          = tp_size_;
         ctx.tp_rank          = r;
@@ -609,9 +625,13 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             }
         }
     }
-    if (dflash_weights_.loaded()) {
+    if (has_dflash()) {
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            forward_[std::size_t(r)]->dflash_context_materialize(
+                T, nullptr, nullptr, p0, stream_[std::size_t(r)], slot, nullptr);
+        }
         CUDA_CHECK(cudaSetDevice(devices_[0]));
-        forward_[0]->dflash_context_materialize(T, nullptr, nullptr, p0, stream_[0], slot, nullptr);
     }
     sync_all();
 
@@ -696,8 +716,8 @@ std::string ModelRuntime::summary() const {
     if (options_.max_parallel > 1) {
         o << ", parallel " << options_.max_parallel;
     }
-    if (dflash_weights_.loaded()) {
-        o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    if (has_dflash()) {
+        o << ", dflash2 " << double(dflash_weights_[0].vram_bytes()) / kGiB << " GiB";
     }
     if (vision_weights_.loaded()) {
         o << ", vision " << double(vision_weights_.vram_bytes()) / kGiB << " GiB (gpu "

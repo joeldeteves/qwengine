@@ -156,7 +156,7 @@ public:
     [[nodiscard]] int tp_rank() const noexcept { return tp_rank_; }
 
     void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream,
-                          const Fp8Weight* lm_head_hi = nullptr);
+                          const Fp8Weight* lm_head_peer = nullptr, bool peer_is_lo = false);
     [[nodiscard]] const Fp8Weight& draft_head() const noexcept { return draft_head_; }
     [[nodiscard]] const std::int32_t* draft_vocab() const noexcept { return draft_vocab_; }
 

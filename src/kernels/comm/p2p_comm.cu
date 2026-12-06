@@ -383,6 +383,123 @@ __global__ void p2p_ar_sum_pull_large_f32_kernel(const float* __restrict__ p0,
     }
 }
 
+__global__ void p2p_ar_sum_push_bf16_kernel(const __nv_bfloat16* __restrict__ local_partial,
+                                            __nv_bfloat16* __restrict__ peer_recv0,
+                                            __nv_bfloat16* __restrict__ peer_recv1,
+                                            const __nv_bfloat16* __restrict__ local_recv0,
+                                            const __nv_bfloat16* __restrict__ local_recv1,
+                                            __nv_bfloat16* __restrict__ out,
+                                            std::uint32_t* __restrict__ local_flag,
+                                            std::uint32_t* __restrict__ peer_flag,
+                                            std::uint32_t* __restrict__ seq_scalar,
+                                            std::uint32_t* __restrict__ arrive_counter,
+                                            std::int32_t T,
+                                            int rank) {
+    __shared__ std::uint32_t s_seq;
+    if (threadIdx.x == 0) {
+        s_seq = *seq_scalar + 1u;
+    }
+    __syncthreads();
+    const std::uint32_t seq = s_seq;
+    const int parity        = static_cast<int>(seq & 1u);
+
+    const uint4* __restrict__ loc_v = reinterpret_cast<const uint4*>(local_partial);
+    uint4* __restrict__ dst_peer_v  = reinterpret_cast<uint4*>(parity ? peer_recv1 : peer_recv0);
+    const uint4* __restrict__ src_loc_recv_v =
+        reinterpret_cast<const uint4*>(parity ? local_recv1 : local_recv0);
+    uint4* __restrict__ out_v = reinterpret_cast<uint4*>(out);
+
+    const int n8    = T * (dims::kHidden / 8);
+    const int slice = n8 / static_cast<int>(gridDim.x);
+    const int start = static_cast<int>(blockIdx.x) * slice;
+    const int end   = start + slice;
+
+    auto add_u4 = [rank](const uint4& loc, const uint4& pr) -> uint4 {
+        const uint4 ua           = (rank == 0) ? loc : pr;
+        const uint4 ub           = (rank == 0) ? pr : loc;
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&ua);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&ub);
+        uint4 ov;
+        auto* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 fa = __bfloat1622float2(a2[k]);
+            const float2 fb = __bfloat1622float2(b2[k]);
+            o2[k]           = __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y);
+        }
+        return ov;
+    };
+
+    if (slice <= 2 * kArThreads) {
+        uint4 cached[2];
+        int count = 0;
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = start + iter * kArThreads + static_cast<int>(threadIdx.x);
+            if (idx < end) {
+                const uint4 v   = loc_v[idx];
+                cached[iter]    = v;
+                dst_peer_v[idx] = v;
+                ++count;
+            }
+        }
+        p2p_push_1flag_sync(seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            if (iter < count) {
+                const int idx = start + iter * kArThreads + static_cast<int>(threadIdx.x);
+                out_v[idx]    = add_u4(cached[iter], ld_cg_u4(src_loc_recv_v + idx));
+            }
+        }
+    } else {
+        for (int idx = start + static_cast<int>(threadIdx.x); idx < end; idx += kArThreads) {
+            dst_peer_v[idx] = loc_v[idx];
+        }
+        p2p_push_1flag_sync(seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+        for (int idx = start + static_cast<int>(threadIdx.x); idx < end; idx += kArThreads) {
+            out_v[idx] = add_u4(loc_v[idx], ld_cg_u4(src_loc_recv_v + idx));
+        }
+    }
+}
+
+__global__ void p2p_ar_sum_pull_large_bf16_kernel(const __nv_bfloat16* __restrict__ p0,
+                                                  const __nv_bfloat16* __restrict__ p1,
+                                                  __nv_bfloat16* __restrict__ out,
+                                                  std::uint32_t* __restrict__ local_flag,
+                                                  std::uint32_t* __restrict__ peer_flag,
+                                                  std::uint32_t* __restrict__ seq_scalar,
+                                                  std::uint32_t* __restrict__ arrive_counter,
+                                                  std::int32_t T) {
+    __shared__ std::uint32_t s_seq;
+    if (threadIdx.x == 0) {
+        s_seq = *seq_scalar + 1u;
+    }
+    __syncthreads();
+    p2p_push_1flag_sync(s_seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+
+    const int n8      = T * (dims::kHidden / 8);
+    const int stride  = static_cast<int>(gridDim.x * blockDim.x);
+    const int tid_glb = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const uint4* p0v  = reinterpret_cast<const uint4*>(p0);
+    const uint4* p1v  = reinterpret_cast<const uint4*>(p1);
+    uint4* ov         = reinterpret_cast<uint4*>(out);
+    for (int idx = tid_glb; idx < n8; idx += stride) {
+        const uint4 ua           = p0v[idx];
+        const uint4 ub           = p1v[idx];
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&ua);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&ub);
+        uint4 res;
+        auto* o2 = reinterpret_cast<__nv_bfloat162*>(&res);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 fa = __bfloat1622float2(a2[k]);
+            const float2 fb = __bfloat1622float2(b2[k]);
+            o2[k]           = __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y);
+        }
+        ov[idx] = res;
+    }
+}
+
 __global__ void p2p_barrier_kernel(std::uint32_t* __restrict__ local_flags,
                                    std::uint32_t* __restrict__ peer_flags,
                                    std::uint32_t* __restrict__ seq_counters) {
@@ -644,6 +761,26 @@ void P2pComm::allreduce_sum_f32(int rank, int slot, std::int32_t T, float* out,
     } else {
         p2p_ar_sum_pull_large_f32_kernel<<<kMaxCtas, kArLargeThreads, 0, stream>>>(
             partial_f32(0, slot), partial_f32(1, slot), out,
+            ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void P2pComm::allreduce_sum_bf16(int rank, int slot, std::int32_t T, __nv_bfloat16* out,
+                                 cudaStream_t stream) const {
+    const int peer = 1 - rank;
+    if (T <= kPushMaxT) {
+        const int ctas = (T <= 8) ? 8 : 16;
+        p2p_ar_sum_push_bf16_kernel<<<ctas, kArThreads, 0, stream>>>(
+            partial_bf16(rank, slot),
+            reinterpret_cast<__nv_bfloat16*>(recv_[peer][0]),
+            reinterpret_cast<__nv_bfloat16*>(recv_[peer][1]),
+            reinterpret_cast<const __nv_bfloat16*>(recv_[rank][0]),
+            reinterpret_cast<const __nv_bfloat16*>(recv_[rank][1]),
+            out, ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T, rank);
+    } else {
+        p2p_ar_sum_pull_large_bf16_kernel<<<kMaxCtas, kArLargeThreads, 0, stream>>>(
+            partial_bf16(0, slot), partial_bf16(1, slot), out,
             ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T);
     }
     CUDA_CHECK(cudaGetLastError());

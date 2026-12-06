@@ -68,13 +68,15 @@ struct DFlashSelectorWeights {
 class DFlashWeights {
 public:
     static DFlashWeights load(const std::filesystem::path& dflash_dir, cudaStream_t stream,
-                              bool dense_bf16 = false);
+                              bool dense_bf16 = false, int tp = 1, int rank = 0);
 
     DFlashWeights()                                    = default;
     DFlashWeights(DFlashWeights&&) noexcept            = default;
     DFlashWeights& operator=(DFlashWeights&&) noexcept = default;
 
     [[nodiscard]] bool loaded() const noexcept { return fc_.codes != nullptr; }
+    [[nodiscard]] int tp() const noexcept { return tp_; }
+    [[nodiscard]] int rank() const noexcept { return rank_; }
     [[nodiscard]] const DFlashConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] const Fp8Weight& fc() const noexcept { return fc_; }
     [[nodiscard]] const __nv_bfloat16* hidden_norm() const noexcept { return hidden_norm_; }
@@ -96,6 +98,8 @@ public:
     }
 
 private:
+    int tp_   = 1;
+    int rank_ = 0;
     DFlashConfig cfg_;
     DeviceBuffer fp8_;
     DeviceBuffer bf16_;

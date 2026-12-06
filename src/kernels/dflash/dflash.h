@@ -73,7 +73,7 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                              std::int32_t T, std::int32_t pos0_host, std::int32_t ring_cap,
                              float eps, __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
                              cudaStream_t stream, const std::int32_t* single_slot = nullptr,
-                             std::size_t slot_stride_elems = 0);
+                             std::size_t slot_stride_elems = 0, std::int32_t tp = 1);
 
 // Batched decode counterpart: writes B independent tokens into their respective slot rings at
 // positions[b] & (ring_cap - 1), keeping every slot's DFlash2 sliding-window KV ring hot.
@@ -82,7 +82,7 @@ void dflash_context_kv_write_batched(const __nv_bfloat16* kv_raw, const __nv_bfl
                                      std::int32_t B, std::int32_t ring_cap,
                                      std::size_t slot_stride_elems, float eps,
                                      __nv_bfloat16* k_ring_base, __nv_bfloat16* v_ring_base,
-                                     cudaStream_t stream);
+                                     cudaStream_t stream, std::int32_t tp = 1);
 
 // Builds block embeddings BF16 [B][2048]: row 0 = embed[*anchor_dev], rows 1..B-1 = embed[mask_id],
 // and computes layer-0 plain RMSNorm into `norm0_out` BF16 [B][2048].
@@ -116,7 +116,7 @@ void dflash_conv_finish_add_rmsnorm(const __nv_bfloat16* sub_out, const __nv_bfl
 void dflash_qk_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                          const __nv_bfloat16* k_norm_w, const std::int32_t* frontier_dev,
                          std::int32_t B, float eps, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
-                         __nv_bfloat16* v_out, cudaStream_t stream);
+                         __nv_bfloat16* v_out, cudaStream_t stream, std::int32_t tp = 1);
 
 // Split-K causal sliding-window GQA attention for B=8 block queries against context KV ring
 // `[max(0, p_q - (S - 1)), F)` plus block KV `[F, p_q]` (causal when `is_causal == true`,
@@ -127,7 +127,7 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                           std::int32_t B, std::int32_t sliding_window, std::int32_t ring_cap,
                           bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
                           cudaStream_t stream, const std::int32_t* single_slot = nullptr,
-                          std::size_t slot_stride_elems = 0);
+                          std::size_t slot_stride_elems = 0, std::int32_t tp = 1);
 
 // Scores up to kDflashMaxSupplement (512) out-of-draft-vocab token rows from full FP8 lm_head
 // against BF16 x [rows][2048] -> FP32 supp_logits [rows][kDflashMaxSupplement].
@@ -157,6 +157,25 @@ void dflash_topk16(const float* logits, std::int32_t rows, std::int32_t vocab,
                    std::int32_t* out_ids, cudaStream_t stream,
                    const float* supp_logits = nullptr, const std::int32_t* supp_ids = nullptr,
                    const std::int32_t* supp_count_dev = nullptr);
+
+// Split stage-1 / stage-2 top-16 + TP2 peer top-16 push so rank 0 overlaps its local stage-1 scan
+// with rank 1's stage-1 + P2P push, then waits once before merging rank 1's global-ID top-16 keys.
+void dflash_topk16_stage1(const float* logits, std::int32_t rows, std::int32_t vocab,
+                          unsigned long long* tile_ws, cudaStream_t stream);
+
+void dflash_topk16_stage2(const unsigned long long* tile_ws, std::int32_t rows,
+                          const std::int32_t* id_map, float* out_vals, std::int32_t* out_ids,
+                          cudaStream_t stream, const float* supp_logits = nullptr,
+                          const std::int32_t* supp_ids = nullptr,
+                          const std::int32_t* supp_count_dev = nullptr,
+                          const unsigned long long* peer_topk_keys = nullptr,
+                          std::int32_t peer_topk_stride = 0);
+
+void dflash_topk16_push(const float* logits, std::int32_t rows, std::int32_t vocab,
+                        const std::int32_t* id_map, std::int32_t id_offset,
+                        unsigned long long* tile_ws, unsigned long long* peer_topk_recv,
+                        std::int32_t peer_topk_stride, std::uint32_t* peer_topk_flag,
+                        std::uint32_t* rank1_seq, cudaStream_t stream);
 
 // Lazy sequential DFlash2 candidate-selector walk (1 CTA, 256 threads, rank=256, top_k=16):
 //   - Greedy (`config->temperature <= 0`): argmax per slot, `dists_out[i].n = 0`.

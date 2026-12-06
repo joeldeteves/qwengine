@@ -15,8 +15,8 @@ void launch_a16_n(const Fp8Call& call) {
     using Geometry = Fp8Geometry<N, 2048>;
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
 #if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
-    if (call.tokens <= 8) return launch_fp8_reg_mma<Geometry, kKind, 8, 8>(call);
-    if (call.tokens <= 16) return launch_fp8_reg_mma<Geometry, kKind, 16, 8>(call);
+    if (call.tokens <= 8) return launch_fp8_reg_mma<Geometry, kKind, 8, 4>(call);
+    if (call.tokens <= 16) return launch_fp8_reg_mma<Geometry, kKind, 16, 4>(call);
 #else
     if (call.tokens <= 8) return launch_fp8_ksplit<Geometry, kKind, 8, KSplit8>(call);
     if (call.tokens <= 16) return launch_fp8_ksplit<Geometry, kKind, 16, KSplit16>(call);
@@ -25,6 +25,8 @@ void launch_a16_n(const Fp8Call& call) {
 }
 } // namespace
 
+const Fp8ShapeEntry kFp8N16384K2048{16384, 2048, kKind, launch_a16_n<16384>, nullptr, kFp8AutoNeverA8};
+const Fp8ShapeEntry kFp8N24576K2048{24576, 2048, kKind, launch_a16_n<24576>, nullptr, kFp8AutoNeverA8};
 const Fp8ShapeEntry kFp8N32768K2048{32768, 2048, kKind, launch_a16_n<32768>, nullptr, kFp8AutoNeverA8};
 const Fp8ShapeEntry kFp8N49152K2048{49152, 2048, kKind, launch_a16_n<49152>, nullptr, kFp8AutoNeverA8};
 } // namespace qwengine::kernels::detail

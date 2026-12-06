@@ -424,12 +424,16 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
             }
         }
     }
-    const bool rank1_needs_out = tp2 && (T > 1 || (draft && mtp_) || !raw_greedy);
+    const bool rank1_needs_out = tp2 && (T > 1 || (draft && mtp_) || dflash_ || !raw_greedy);
     if (rank1_needs_out) {
         rt_.comm()->send_bytes_from_rank0(0, out_dev_[0], out_dev_[1], sizeof(StepOutDev), s);
     }
     if (T > 1) {
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+        constexpr int32_t kBackgroundFoldCtas = 24;
+#else
         constexpr int32_t kBackgroundFoldCtas = 128;
+#endif
         const bool overlap_fold               = draft || dflash_;
         const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
@@ -497,22 +501,35 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
         rt_.comm()->gather_logits_hi_f32(1, T, half, half, dims::kVocab, ws.logits_shard,
                                          rt_.ws(0).logits, s);
     }
-    const bool need_out = (T > 1 || (draft && mtp_) || !raw_greedy);
+    const bool need_out = (T > 1 || (draft && mtp_) || dflash_ || !raw_greedy);
     if (need_out) {
         rt_.comm()->send_bytes_from_rank0(1, nullptr, nullptr, sizeof(StepOutDev), s);
         if (!raw_greedy) step_sync_token_counts(out_dev_[1], config_dev_[1], s);
     }
     if (T > 1) {
         step_set_gdn_commit(out_dev_[1], st.gdn_control(), s);
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+        constexpr int32_t kBackgroundFoldCtas = 24;
+#else
         constexpr int32_t kBackgroundFoldCtas = 128;
-        const bool overlap_fold               = draft && mtp_;
+#endif
+        const bool overlap_fold               = (draft && mtp_) || dflash_;
         const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
                     bg ? kBackgroundFoldCtas : 0);
         k::ple_fold(st.ple_conv_state_base(), ws.c_record, &out_dev_[1]->licensed_count, T,
                     bg ? bg : s, &in_dev_[1]->slot);
     }
-    if (draft && mtp_) {
+    if (dflash_) {
+        fwd.dflash_context_materialize(T, &in_dev_[1]->positions[0], &out_dev_[1]->licensed_count,
+                                       0, s, 0, &in_dev_[1]->slot);
+        if (draft) {
+            fwd.dflash_draft_block(&out_dev_[1]->anchor, &in_dev_[1]->positions[0],
+                                   &out_dev_[1]->licensed_count, &in_dev_[1]->seq, config_dev_[1],
+                                   nullptr, nullptr, rt_.options().dflash_use_draft_head, s,
+                                   &in_dev_[1]->slot);
+        }
+    } else if (draft && mtp_) {
         enqueue_mtp_rank1(T, ws.X, s);
     }
     fwd.join_background(s);
@@ -661,7 +678,7 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) 
             }
         }
     }
-    const bool rank1_needs_out = (T > 1 || (draft && mtp_) || !raw_greedy);
+    const bool rank1_needs_out = (T > 1 || (draft && mtp_) || dflash_ || !raw_greedy);
     if (rank1_needs_out) {
         comm->send_bytes_from_rank0(0, out_dev_[0], out_dev_[1], sizeof(StepOutDev), s0);
         CUDA_CHECK(cudaSetDevice(rt_.device(1)));
@@ -685,13 +702,26 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) 
         rt_.forward(0).dflash_context_materialize(T, &in_dev_[0]->positions[0],
                                                   &out_dev_[0]->licensed_count, 0, s0, 0,
                                                   &in_dev_[0]->slot);
+        CUDA_CHECK(cudaSetDevice(rt_.device(1)));
+        rt_.forward(1).dflash_context_materialize(T, &in_dev_[1]->positions[0],
+                                                  &out_dev_[1]->licensed_count, 0, s1, 0,
+                                                  &in_dev_[1]->slot);
         if (draft) {
+            std::thread t1([&] {
+                CUDA_CHECK(cudaSetDevice(rt_.device(1)));
+                rt_.forward(1).dflash_draft_block(
+                    &out_dev_[1]->anchor, &in_dev_[1]->positions[0], &out_dev_[1]->licensed_count,
+                    &in_dev_[1]->seq, config_dev_[1], nullptr, nullptr,
+                    rt_.options().dflash_use_draft_head, s1, &in_dev_[1]->slot);
+            });
+            CUDA_CHECK(cudaSetDevice(rt_.device(0)));
             rt_.forward(0).dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->positions[0],
                                               &out_dev_[0]->licensed_count, &in_dev_[0]->seq,
                                               config_dev_[0], out_dev_[0]->mtp_drafts, dists_->next,
                                               rt_.options().dflash_use_draft_head, s0,
                                               &in_dev_[0]->slot);
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
+            t1.join();
         }
     } else if (draft && mtp_) {
         std::thread t1([&] {
@@ -779,7 +809,10 @@ void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s) {
                               comm->logit_topk_flag(0), comm->logit_topk_seq(1), s);
     comm->send_bytes_from_rank0(1, nullptr, nullptr, sizeof(BatchedStepOutDev), s);
     step_batched_sync_token_counts(batched_in_dev_[1], batched_out_dev_[1], B, configs_dev_[1], s);
-    if (mtp_) {
+    if (dflash_) {
+        fwd.dflash_context_materialize_batched(B, batched_in_dev_[1]->positions,
+                                               batched_in_dev_[1]->slot_ids, s);
+    } else if (mtp_) {
         StepIo mio = io;
         mio.tokens = batched_out_dev_[1]->sampled;
         fwd.mtp_layer_kv_prep(ws.X, mio, s);
@@ -845,6 +878,9 @@ void StepRunner::enqueue_batched_tp2_eager(int32_t B) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
         rt_.forward(0).dflash_context_materialize_batched(B, batched_in_dev_[0]->positions,
                                                           batched_in_dev_[0]->slot_ids, s0);
+        CUDA_CHECK(cudaSetDevice(rt_.device(1)));
+        rt_.forward(1).dflash_context_materialize_batched(B, batched_in_dev_[1]->positions,
+                                                          batched_in_dev_[1]->slot_ids, s1);
     } else if (mtp_) {
         StepIo mio1 = io[1];
         mio1.tokens = batched_out_dev_[1]->sampled;
@@ -981,10 +1017,29 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
     const bool draft        = draft_mtp || draft_dflash;
     if (draft_dflash) {
         rt_.sync_dflash_supplement(s0, slot);
-        fwd0.dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->length, nullptr, &in_dev_[0]->seq,
-                                config_dev_[0], out_dev_[0]->mtp_drafts, dists_->next,
-                                rt_.options().dflash_use_draft_head, s0, &in_dev_[0]->slot);
-        if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
+        if (tp2) {
+            std::thread t1([&] {
+                CUDA_CHECK(cudaSetDevice(rt_.device(1)));
+                rt_.forward(1).dflash_draft_block(&out_dev_[1]->anchor, &in_dev_[1]->length,
+                                                  nullptr, &in_dev_[1]->seq, config_dev_[1],
+                                                  nullptr, nullptr,
+                                                  rt_.options().dflash_use_draft_head,
+                                                  rt_.stream(1), &in_dev_[1]->slot);
+            });
+            CUDA_CHECK(cudaSetDevice(rt_.device(0)));
+            fwd0.dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->length, nullptr,
+                                    &in_dev_[0]->seq, config_dev_[0], out_dev_[0]->mtp_drafts,
+                                    dists_->next, rt_.options().dflash_use_draft_head, s0,
+                                    &in_dev_[0]->slot);
+            if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
+            t1.join();
+        } else {
+            fwd0.dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->length, nullptr,
+                                    &in_dev_[0]->seq, config_dev_[0], out_dev_[0]->mtp_drafts,
+                                    dists_->next, rt_.options().dflash_use_draft_head, s0,
+                                    &in_dev_[0]->slot);
+            if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
+        }
     } else if (draft_mtp) {
         if (tp2) {
             CUDA_CHECK(cudaMemcpyAsync(x_ar_[0], x_last0, sizeof(float) * dims::kStreamHidden,

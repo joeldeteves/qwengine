@@ -230,3 +230,36 @@ Added `src/kernels/linear/fp8/fp8_a16_reg_mma.cuh` (`fp8_a16_reg_mma_kernel<Geom
   - `coding-turn2` greedy (DFlash2): `309.88` → **`449.86 ± 1.17 tok/s`** (**`+37.0%` vs baseline**, `2.82 a/r`; FP16 intermediate precision restored and improved turn-2 acceptance)
   - `coding-turn1` sampled (DFlash2): `389.09 ± 93.16 tok/s` (`2.35 a/r`, high stochastic variance)
   - `coding-turn2` sampled (DFlash2): `333.96` → **`341.60 ± 23.82 tok/s`** (**`+34.7%` vs baseline**, `1.96 DF / 5.00 lkp`)
+
+---
+
+## Iteration 6 — TP=2 Sharded DFlash2 Draft Model, Draft Head Top-16 Push & `sm_86` Background Fold Tuning
+
+### Hypothesis & Design
+After Iteration 5, DFlash2 ran exclusively on rank 0 (`~941 us` serialized per verify step on GPU 0 while GPU 1 sat idle), and `--dflash-full-head` threw `std::invalid_argument` under `--tp 2`. Sharding DFlash2 across both GPUs halves its attention, MLP, and draft-head compute while enabling full 248K `--dflash-full-head` on TP=2:
+1. **TP=2 DFlash2 Weight Sharding (`src/model/dflash_weights.{h,cpp}`, `src/model/weights.{h,cpp}`):**
+   - Sharded `qkv_proj` (`2560x2048` → `1280x2048`, 8 Q / 1 KV head per rank), `kv_proj` (`512x2048` → `256x2048`), `o_proj` (`2048x2048` → `2048x1024`), `gate_up_proj` (`12288x2048` → `6144x2048` paired SwiGLU), `down_proj` (`2048x6144` → `2048x3072`), and 32K/48K `draft_head` (`16384x2048` / `24576x2048` per rank via `build_draft_head(..., peer_is_lo)`).
+   - Added dedicated Ampere `sm_86` `reg_mma` FP8 linear shape entries (`n256_k2048`, `n1280_k2048`, `n2048_k1024`, `n6144_k2048_swiglu`, `n2048_k3072`, `kFp8N16384K2048`, `kFp8N24576K2048`) and parameterized DFlash2 context KV write, QK-norm/RoPE, and Tensor-Core/SIMT SWA attention by `tp`.
+2. **BF16 Push AllReduce & Overlapped Draft-Head Top-16 Push (`src/kernels/comm/p2p_comm.{h,cu}`, `src/kernels/dflash/dflash.{h,cu}`):**
+   - Added `P2pComm::allreduce_sum_bf16` (8-CTA register-cached posted-write push for `T <= 8`, 16-CTA push for `T <= 64`, 1-pass pull for `T > 64`) for bit-identical BF16 reduction after `o_proj` and `down_proj`.
+   - Split DFlash2 top-16 extraction into `dflash_topk16_stage1`, `dflash_topk16_push` (rank 1 computes its 7×16 top candidates and pushes 896 B directly to rank 0 via `logit_topk_recv`), and `dflash_topk16_stage2` (rank 0 overlaps its local stage-1 + `aux_stream` selector/supplement scoring with rank 1's push, then merges both top-16 lists).
+3. **`sm_86` Background Fold Contention Fix (`src/model/step_graph.cpp`):**
+   - Initial profiling of TP=2 DFlash2 showed `-262 us` lower serialized DFlash2 compute (`941 → 679 us`), but flat `T=8` CUDA-graph latency (`7,796.6 us`) because `kBackgroundFoldCtas = 128` saturated all 84 SMs on both RTX A6000 GPUs and induced inter-GPU arrival skew across DFlash2's 10 P2P AllReduce barriers.
+   - Lowering `kBackgroundFoldCtas` to `24` on `QWENGINE_MIN_ARCH < 90` leaves 71% of SMs free for DFlash2 while `gdn_fold` + `ple_fold` still finish cleanly inside the DFlash2 window, immediately unlocking `-85 to -126 us` across `T=4..8`!
+
+### Verification & Results
+- **Unit tests (`ctest`):** **7/7 passed** (`8.02s`), including new `allreduce_sum_bf16` (`T ∈ {1, 8, 128}`) bit-identical cross-GPU parity test in `tests/test_tp2.cu`.
+- **Parity:** **160/160 exact greedy match** between `--spec auto` and `--spec auto --dflash-full-head`, and **160/160 exact greedy match** between CUDA-graph and eager (`--no-cuda-graph`) TP=2 DFlash2.
+- **CUDA-Graph Step Latency (`qwengine-profile --tp 2 --pos 1024 --ctx 32768 --kv k8v8`, DFlash2):**
+  - `T=1`: `5,666.8` → **`5,573.4 us`** (`-93.4 us`, `-667.6 us` vs baseline)
+  - `T=4`: `6,955.2` → **`6,841.0 us`** (`-114.2 us`, `-969.1 us` vs baseline)
+  - `T=5`: `7,266.5` → **`7,148.9 us`** (`-117.6 us`, `-1,844.4 us` vs baseline)
+  - `T=7`: `7,616.8` → **`7,516.1 us`** (`-100.7 us`, `-2,162.8 us` vs baseline)
+  - `T=8`: `7,798.6` → **`7,735.1 us`** (`-63.5 us`, **`-2,214.7 us` / `-22.3%` vs baseline**; `7,711.1 us` at 32 bg CTAs)
+  - DFlash2 serialized stages: `22_df_qkv_rope_x5` `85 → 60 us`, `23_df_swa_attn_x5` `148 → 104 us`, `25_df_mlp_x5` `311 → 195 us`, `26_df_head_x7` `103 → 55 us`, `27_df_topk16_sel` `50 → 31 us`.
+- **End-to-End `qwengine-bench` (`--tp 2 --ctx 32768 --prefill-chunk 4096 --kv k8v8`):**
+  - `pp1024+tg256` (`spec=none`): **`204.06 ± 0.10 tok/s`** (`+9.1%` vs baseline)
+  - `coding-turn1` greedy (DFlash2): `573.86` → **`584.42 ± 0.10 tok/s`** (**`+33.0%` vs baseline**, exact `3.83 a/r`)
+  - `coding-turn2` greedy (DFlash2): `449.86` → **`445.19 ± 0.17 tok/s`** (`+35.6%` vs baseline, `2.71 a/r`)
+  - `coding-turn1` sampled (DFlash2): **`474.91 ± 45.72 tok/s`** (**`+17.9%` vs baseline**, `3.13 a/r`)
+  - `coding-turn2` sampled (DFlash2): **`338.73 ± 33.69 tok/s`** (**`+33.5%` vs baseline**, `1.95 DF / 4.00 lkp`)
