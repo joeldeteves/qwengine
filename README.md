@@ -9,7 +9,7 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 - **Direct Hugging Face safetensors loading**: ~4.0 s cold load on RTX 5090 (~8–9 s on RTX A6000) with no repack step, keeping `embed_tokens` in VRAM when `>= 4 GiB` headroom is available.
 - **Blackwell + Ampere support (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`)**: Preserves native Blackwell PTX (`cvt.rn.bf16x2.e2m1x2`, `cvt.rn.f16x2.e4m3x2`, SM_90+ PDL, and Thread Block Clusters) on `sm_120a` while providing exact branchless FP16-product NVFP4/FP8 codecs and automatic SM_90+ fallbacks for Ampere (`sm_80`/`sm_86`) GPUs.
 - **Native DFlash2 block-diffusion speculative decoding (`--dflash-dir`)**: 5-layer parallel 7-token drafter (`block_size = 8`) with 10 MiB sliding-window KV ring (`window = 2048`), dynamic 2-tap grouped convolutions, B=8 shared-KV split-K attention, Tensor Core SwiGLU MLP, lazy rank-256 candidate selector, and an L2-resident 32K draft head + per-sequence 512-token supplement (default on; opt out with `--dflash-full-head`). Replaces MTP when enabled, using **0.44 GiB less VRAM** at 256K context (`23.85 GiB` total).
-- **Loop4-HC v3.0 zero-LoRA looped-transformer sidecar (`--loop4hc-sidecar`)**: Runs `1..4` recurrent core passes across layers `12..28` (`64.82 MiB` FP32 sidecar) with coalesced multi-token FP32/TF32 bridge kernels, `--loop4hc-prompt-split` (`T_prompt=1 -> T_gen=N`), and `--loop4hc-thinking-only` (full `T=3` looped reasoning inside `<think>...</think>`, fast single-pass `T=1` output after `</think>` with lazy multi-turn core-state fork sync). Reaches **518.8 tok/s** on `coding-turn1`, **672–674 tok/s** on math reasoning, and **1,014–1,052 tok/s** on verbatim code edits on dual RTX A6000 TP=2.
+- **Loop4-HC v3.0 zero-LoRA looped-transformer sidecar (`--loop4hc-sidecar`)**: Supports [0xBakeer's Loop4-HC v3.0](https://huggingface.co/collections/0xBakeer/loop4-hc-v30-qwen4-35b-a3b) sidecar, running `1..4` recurrent core passes across layers `12..28` (`64.82 MiB` FP32 sidecar) with coalesced multi-token FP32/TF32 bridge kernels, `--loop4hc-prompt-split` (`T_prompt=1 -> T_gen=N`), and `--loop4hc-thinking-only` (full `T=3` looped reasoning inside `<think>...</think>`, fast single-pass `T=1` output after `</think>` with lazy multi-turn core-state fork sync). Reaches **518.8 tok/s** on `coding-turn1`, **672–674 tok/s** on math reasoning, and **1,014–1,052 tok/s** on verbatim code edits on dual RTX A6000 TP=2.
 - **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell PTX on `sm_120a` or branchless FP16-product unpack on Ampere (`sm_80`/`sm_86`), with single-read expert deduplication across `T = 1..16` (paired 8-token MMA tiles for `T = 9..16`).
 - **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
@@ -198,6 +198,8 @@ You can also run the original non-abliterated Hessian-calibrated NVFP4 quantizat
 
 Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for llama.cpp / Ollama / LM Studio are available at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
 
+Optional **Loop4-HC v3.0** zero-LoRA looped-transformer sidecars by **0xBakeer** are available in the [`0xBakeer/loop4-hc-v30-qwen4-35b-a3b`](https://huggingface.co/collections/0xBakeer/loop4-hc-v30-qwen4-35b-a3b) Hugging Face collection.
+
 ## Usage
 
 Replace `./build/apps/` with `./build-sm86/apps/` or `./build-sm80/apps/` when using the Ampere presets.
@@ -372,6 +374,7 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
 
 - **Upstream Engine**: [satellitedown/qwengine](https://github.com/satellitedown/qwengine) for the original Blackwell `Qwen4-35B-A3B` inference engine.
 - **Original NVFP4 Quantization**: [Integral Inference](https://huggingface.co/Integral-Inference) for the Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) quantization that [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) is built on.
+- **Loop4-HC v3.0 Looped-Transformer Architecture & Sidecars**: [0xBakeer](https://huggingface.co/0xBakeer) for the [`Loop4-HC v3.0 Qwen4-35B-A3B`](https://huggingface.co/collections/0xBakeer/loop4-hc-v30-qwen4-35b-a3b) zero-LoRA looped-transformer architecture and weights.
 - **Base Model**: [Qwen](https://huggingface.co/Qwen) for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
 
 ## License
