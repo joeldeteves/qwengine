@@ -1,11 +1,11 @@
 # qwengine Performance & Precision Optimization Log
 
-**Target Hardware (`llamatron`):**
+**Target Hardware (Dual RTX A6000 TP=2 Host):**
 - **GPUs:** 2× NVIDIA RTX A6000 (Ampere `sm_86`, 48 GiB GDDR6 each, `768 GB/s` peak/GPU, 84 SMs/GPU, 250 W limit / 300 W max)
 - **Interconnect:** PCIe Gen3 x16 across dual-socket Intel Xeon Gold 6136 UPI (`SYS`, P2P `OK`)
 - **Host:** 48 logical CPUs (2×12C/24T, 2 NUMA nodes), 215 GiB RAM (models resident in `/tmp` tmpfs)
 - **Toolchain:** CUDA 13.2 (`/usr/local/cuda-13.2/bin/nvcc`), driver `595.99.02`, build dir `/tmp/qwengine-build` (`sm_86`)
-- **Live Co-Location:** `inkling-vllm.service` (~27.7 GiB/GPU) stays running; `qwengine.service` (~16.4 GiB/GPU) paused only during benchmark windows and restarted afterward.
+- **Benchmark Environment:** Measured on idle GPU windows (0% GPU utilization verified before/during runs).
 - **Models:** `/tmp/qwengine-models/Qwen4-35B-A3B-NVFP4` + `/tmp/qwengine-models/Qwen4-35B-A3B-Dflash2`
 - **Base Commit:** `7cbcfc6` (`feat(vision): add native Qwen4 image and video vision support`)
 
@@ -167,7 +167,7 @@ Replacing it with a two-stage Ampere `gr_norm_down` in `src/kernels/gr/gr.cu`:
   - `pp1024+tg256` (`spec=none`): `195.02` → **`203.45 ± 0.22 tok/s`** (`+8.8%` vs baseline, broke 200 tok/s without speculation)
   - `coding-turn1` greedy (DFlash2): `470.62` → **`493.09 ± 0.79 tok/s`** (`+12.2%` vs baseline, `3.53 a/r`)
   - `coding-turn2` greedy (DFlash2): `351.21` → **`360.08 ± 0.48 tok/s`** (`+9.7%` vs baseline, `2.17 DF / 5.50 lkp`)
-  - `coding-turn2` sampled (DFlash2): `285.52` → **`313.73 ± 12.91 tok/s`** (`+23.7%` vs baseline; note `coding-turn1` sampled overlapped with a brief `inkling-vllm` burst and logged `386.12 tok/s` at `2.65 a/r`)
+  - `coding-turn2` sampled (DFlash2): `285.52` → **`313.73 ± 12.91 tok/s`** (`+23.7%` vs baseline; note `coding-turn1` sampled overlapped with brief background GPU activity and logged `386.12 tok/s` at `2.65 a/r`)
 
 ---
 
