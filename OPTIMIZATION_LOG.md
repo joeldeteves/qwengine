@@ -113,3 +113,29 @@ Since both argmax and exact top-20 sampling are associative reductions over `sco
   - `coding-turn2` greedy (DFlash2): `328.30` → **`345.64 ± 0.24 tok/s`** (`+5.3%`, exact `2.46 a/r`)
   - `coding-turn1` sampled (DFlash2): `402.85` → **`442.30 ± 36.00 tok/s`** (`+9.8%`, `3.60 a/r`)
   - `coding-turn2` sampled (DFlash2): `253.66` → **`279.14 ± 34.09 tok/s`** (`+10.0%`, `1.86 DF / 4.33 lkp`)
+
+---
+
+## Iteration 2 — Posted-Write (Push) P2P AllReduce + Single-Flag Barrier
+
+### Hypothesis & Design
+On dual-socket PCIe Gen3 + Xeon UPI (`SYS`), pull-based P2P AllReduce stalls both GPUs behind a per-CTA round-trip barrier before issuing non-posted PCIe split-read transactions (`1,386 us` for 80× AR at `T=8`). Converting decode/verify AllReduces (`T <= 64`) to **posted-write (push) with single-flag synchronization** overlaps both GPUs' PCIe writes in full-duplex and hides inter-GPU arrival skew:
+- Added compact double-buffered `recv_[2][2]` (`<= 64` tokens = `1 MiB`/GPU) indexed by `seq & 1` and a shared scalar `ar_seq_` + `ar_arrive_` + single `ar_flags_` counter.
+- Each CTA pushes its contiguous `float4`/`uint4` slice directly into peer VRAM (keeping local `partial` in registers for `T <= 8` so it is read once), flushes with `__threadfence_system()`, increments local `ar_arrive_`, and the last CTA resets `ar_arrive_`, advances `ar_seq_`, and emits **one** `st.release.sys` flag TLP (`8` CTAs at `T=1`, `16` CTAs at `T=2..64`).
+- Peer receive loads use L2-coherent `ld.global.cg.v4.{f32,u32}` (L1 bypass) and sum in fixed `partial[0] + partial[1]` order for **100% bit-exact FP32 parity** across GPUs.
+- Prefill (`T > 64`, where `partial > 6 MiB` L2 cache) uses the 1-pass pull kernel sharing the same single-flag barrier, avoiding L2 thrash and saving `63 MiB`/GPU of VRAM.
+- Also tested BF16-wire and block-scaled FP16-wire microbenchmarks: FP32 push achieves ~95% of PCIe+UPI bidirectional bandwidth (~15 GB/s aggregate, 5.56 us empty barrier floor) with zero precision loss; kept bit-exact FP32 to preserve full output quality.
+
+### Verification & Results
+- **Unit tests (`ctest`):** **7/7 passed**, including new variable-`T` (`1, 8, 3, 1, 8` on the same `slot=0`) 25× dual-stream CUDA Graph stress test verifying bit-identical FP32 parity across GPUs.
+- **CUDA-Graph Step Latency (`qwengine-profile --tp 2 --pos 1024 --ctx 32768 --kv k8v8`):**
+  - `T=1`: `6,214.5` → **`6,035.2 us`** (`-179.3 us`, `-205.8 us` vs baseline)
+  - `T=4`: `7,677.1` → **`7,467.4 us`** (`-209.7 us`, `-342.7 us` vs baseline)
+  - `T=5`: `8,826.8` → **`8,599.8 us`** (`-227.0 us`, `-393.5 us` vs baseline)
+  - `T=8`: `9,589.5` → **`9,322.1 us`** (`-267.4 us`, `-627.7 us` vs baseline)
+- **End-to-End `qwengine-bench` (`--tp 2 --ctx 32768 --prefill-chunk 4096 --kv k8v8`):**
+  - `pp1024+tg256` (`spec=none`): **`4,598.04 ± 13.16`** prefill (`+0.5%`), **`195.02 ± 0.36 tok/s`** decode (`+4.3%` vs baseline)
+  - `coding-turn1` greedy (DFlash2): `462.49` → **`470.62 ± 1.08 tok/s`** (`+7.1%` vs baseline, exact `3.57 a/r`)
+  - `coding-turn2` greedy (DFlash2): `345.64` → **`351.21 ± 0.29 tok/s`** (`+7.0%` vs baseline, exact `2.46 a/r`)
+  - `coding-turn1` sampled (DFlash2): `442.30` → **`451.55 ± 36.57 tok/s`** (`+12.1%` vs baseline)
+  - `coding-turn2` sampled (DFlash2): `279.14` → **`285.52 ± 34.96 tok/s`** (`+12.6%` vs baseline)

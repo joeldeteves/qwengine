@@ -12,6 +12,18 @@ namespace {
 constexpr std::size_t kAlign = 256;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
+constexpr int kArThreads         = 128;
+constexpr int kArLargeThreads    = 256;
+constexpr std::int32_t kPushMaxT = 64;
+
+// Both n4 = T * 512 (FP32 float4s) and n8 = T * 256 (BF16 uint4s) are exact multiples of 8 and 16.
+// Single-flag atomic arrive allows choosing 8 CTAs at T=1 (lower fence overhead) and 16 CTAs at T>=2
+// (more SMs for both PCIe posted-write burst and local 4-stream GR residual RMW) while sharing a
+// single monotonic sequence counter and double-buffered recv parity `seq & 1`.
+// For T > kPushMaxT (prefill chunks where partial exceeds L2 cache), we use a 1-pass pull kernel
+// with the same single-flag barrier to avoid L2 thrashing and save 63 MiB/GPU of recv VRAM.
+int choose_push_ctas(std::int32_t T) { return (T <= 1) ? 8 : 16; }
+
 __device__ __forceinline__ void st_release_sys(std::uint32_t* p, std::uint32_t v) {
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 }
@@ -22,8 +34,23 @@ __device__ __forceinline__ std::uint32_t ld_acquire_sys(const std::uint32_t* p) 
     return v;
 }
 
-// Per-CTA P2P barrier: each CTA signals its matching peer CTA flag after __threadfence_system()
-// and spins until the peer signals its local flag for the same monotonic sequence number.
+__device__ __forceinline__ float4 ld_cg_f4(const float4* p) {
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint4 ld_cg_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+// Per-CTA P2P barrier (used by P2pComm::barrier).
 __device__ __forceinline__ void p2p_cta_barrier(std::uint32_t* local_flags,
                                                 std::uint32_t* peer_flags,
                                                 std::uint32_t* seq_counters) {
@@ -39,57 +66,276 @@ __device__ __forceinline__ void p2p_cta_barrier(std::uint32_t* local_flags,
     __syncthreads();
 }
 
-template <typename TPartial>
-__global__ void p2p_ar_gr_write_kernel(const TPartial* __restrict__ p0,
-                                       const TPartial* __restrict__ p1,
-                                       const float* __restrict__ inj,
-                                       float* __restrict__ X,
-                                       std::uint32_t* __restrict__ local_flags,
-                                       std::uint32_t* __restrict__ peer_flags,
-                                       std::uint32_t* __restrict__ seq_counters,
-                                       std::int32_t T) {
-    p2p_cta_barrier(local_flags, peer_flags, seq_counters);
+// Single-flag multi-CTA P2P handoff after every CTA has written its slice to peer VRAM:
+// 1. Each CTA flushes its own posted P2P writes to system visibility via __threadfence_system().
+// 2. Local L2 atomicAdd counts arriving CTAs; the last CTA resets arrive, advances ar_seq, and
+//    emits ONE st.release.sys flag TLP to the peer GPU.
+// 3. Every CTA waits for peer's single local flag >= seq via ld.acquire.sys.
+__device__ __forceinline__ void p2p_push_1flag_sync(std::uint32_t seq,
+                                                    std::uint32_t* local_flag,
+                                                    std::uint32_t* peer_flag,
+                                                    std::uint32_t* seq_scalar,
+                                                    std::uint32_t* arrive_counter) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const std::uint32_t done = atomicAdd(arrive_counter, 1u) + 1u;
+        if (done == static_cast<std::uint32_t>(gridDim.x)) {
+            *arrive_counter = 0u;
+            *seq_scalar     = seq;
+            st_release_sys(peer_flag, seq);
+        }
+        while (ld_acquire_sys(local_flag) < seq) {
+        }
+    }
+    __syncthreads();
+}
 
-    constexpr int H   = dims::kHidden;  // 2048
-    const int n       = T * H;
-    const int stride  = gridDim.x * blockDim.x;
-    const int tid_glb = blockIdx.x * blockDim.x + threadIdx.x;
+__device__ __forceinline__ void gr_write_f4(float* __restrict__ X, int t, int d,
+                                            const float4& inj4, const float4& y) {
+    const std::size_t base = static_cast<std::size_t>(t) * 4 * dims::kHidden + d;
+    const float w[4]       = {inj4.x, inj4.y, inj4.z, inj4.w};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float4* dst =
+            reinterpret_cast<float4*>(X + base + static_cast<std::size_t>(s) * dims::kHidden);
+        float4 cur = *dst;
+        cur.x += w[s] * y.x;
+        cur.y += w[s] * y.y;
+        cur.z += w[s] * y.z;
+        cur.w += w[s] * y.w;
+        *dst = cur;
+    }
+}
 
-    if constexpr (std::is_same_v<TPartial, float>) {
-        const int n4        = n / 4;
-        const float4* p0v   = reinterpret_cast<const float4*>(p0);
-        const float4* p1v   = reinterpret_cast<const float4*>(p1);
-        for (int idx = tid_glb; idx < n4; idx += stride) {
-            const int elem = idx * 4;
-            const int t    = elem / H;
-            const int d    = elem - t * H;
-            const float4 a = p0v[idx];
-            const float4 b = p1v[idx];
-            const float4 y = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
-            const float* it = inj + t * 4;
-            #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const float w = it[s];
-                float4* dst =
-                    reinterpret_cast<float4*>(X + (static_cast<std::size_t>(t) * 4 + s) * H + d);
-                float4 cur = *dst;
-                cur.x += w * y.x;
-                cur.y += w * y.y;
-                cur.z += w * y.z;
-                cur.w += w * y.w;
-                *dst = cur;
+// Posted-write (push) FP32 AllReduce + fused 4-stream GR residual write with single-flag sync.
+// Bit-exact vs pull FP32 AllReduce: fixed partial[0] + partial[1] order on both ranks.
+__global__ void p2p_ar_gr_write_push_f32_kernel(const float* __restrict__ local_partial,
+                                                float* __restrict__ peer_recv0,
+                                                float* __restrict__ peer_recv1,
+                                                const float* __restrict__ local_recv0,
+                                                const float* __restrict__ local_recv1,
+                                                const float* __restrict__ inj,
+                                                float* __restrict__ X,
+                                                std::uint32_t* __restrict__ local_flag,
+                                                std::uint32_t* __restrict__ peer_flag,
+                                                std::uint32_t* __restrict__ seq_scalar,
+                                                std::uint32_t* __restrict__ arrive_counter,
+                                                std::int32_t T,
+                                                int rank) {
+    __shared__ std::uint32_t s_seq;
+    if (threadIdx.x == 0) {
+        s_seq = *seq_scalar + 1u;
+    }
+    __syncthreads();
+    const std::uint32_t seq = s_seq;
+    const int parity        = static_cast<int>(seq & 1u);
+
+    const float4* __restrict__ loc_v = reinterpret_cast<const float4*>(local_partial);
+    float4* __restrict__ dst_peer_v  = reinterpret_cast<float4*>(parity ? peer_recv1 : peer_recv0);
+    const float4* __restrict__ src_loc_recv_v =
+        reinterpret_cast<const float4*>(parity ? local_recv1 : local_recv0);
+    const float4* __restrict__ inj_v = reinterpret_cast<const float4*>(inj);
+
+    const int n4    = T * (dims::kHidden / 4);
+    const int slice = n4 / static_cast<int>(gridDim.x);
+    const int start = static_cast<int>(blockIdx.x) * slice;
+    const int end   = start + slice;
+
+    // Fast register-cached path for decode/verify T <= 8:
+    // At T=1 (8 CTAs, 128 thr): slice=64  -> <= 1 float4/thread.
+    // At T=2..8 (16 CTAs, 128 thr): slice=64..256 -> <= 2 float4s/thread.
+    if (T <= 8) {
+        float4 cached[2];
+        int count = 0;
+        #pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = start + iter * kArThreads + threadIdx.x;
+            if (idx < end) {
+                const float4 v  = loc_v[idx];
+                cached[iter]    = v;
+                dst_peer_v[idx] = v;
+                ++count;
+            }
+        }
+        p2p_push_1flag_sync(seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+        #pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            if (iter < count) {
+                const int idx    = start + iter * kArThreads + threadIdx.x;
+                const float4 pr  = ld_cg_f4(src_loc_recv_v + idx);
+                const float4 loc = cached[iter];
+                const float4 a   = (rank == 0) ? loc : pr;
+                const float4 b   = (rank == 0) ? pr : loc;
+                const float4 y   = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+                const int t      = idx >> 9;
+                const int d      = (idx & 511) << 2;
+                gr_write_f4(X, t, d, inj_v[t], y);
             }
         }
     } else {
-        const int n8      = n / 8;
-        const uint4* p0v  = reinterpret_cast<const uint4*>(p0);
-        const uint4* p1v  = reinterpret_cast<const uint4*>(p1);
+        for (int idx = start + threadIdx.x; idx < end; idx += kArThreads) {
+            dst_peer_v[idx] = loc_v[idx];
+        }
+        p2p_push_1flag_sync(seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+        for (int idx = start + threadIdx.x; idx < end; idx += kArThreads) {
+            const float4 loc = loc_v[idx];
+            const float4 pr  = ld_cg_f4(src_loc_recv_v + idx);
+            const float4 a   = (rank == 0) ? loc : pr;
+            const float4 b   = (rank == 0) ? pr : loc;
+            const float4 y   = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+            const int t      = idx >> 9;
+            const int d      = (idx & 511) << 2;
+            gr_write_f4(X, t, d, inj_v[t], y);
+        }
+    }
+}
+
+__global__ void p2p_ar_gr_write_push_bf16_kernel(const __nv_bfloat16* __restrict__ local_partial,
+                                                 __nv_bfloat16* __restrict__ peer_recv0,
+                                                 __nv_bfloat16* __restrict__ peer_recv1,
+                                                 const __nv_bfloat16* __restrict__ local_recv0,
+                                                 const __nv_bfloat16* __restrict__ local_recv1,
+                                                 const float* __restrict__ inj,
+                                                 float* __restrict__ X,
+                                                 std::uint32_t* __restrict__ local_flag,
+                                                 std::uint32_t* __restrict__ peer_flag,
+                                                 std::uint32_t* __restrict__ seq_scalar,
+                                                 std::uint32_t* __restrict__ arrive_counter,
+                                                 std::int32_t T,
+                                                 int rank) {
+    __shared__ std::uint32_t s_seq;
+    if (threadIdx.x == 0) {
+        s_seq = *seq_scalar + 1u;
+    }
+    __syncthreads();
+    const std::uint32_t seq = s_seq;
+    const int parity        = static_cast<int>(seq & 1u);
+
+    const uint4* __restrict__ loc_v = reinterpret_cast<const uint4*>(local_partial);
+    uint4* __restrict__ dst_peer_v  = reinterpret_cast<uint4*>(parity ? peer_recv1 : peer_recv0);
+    const uint4* __restrict__ src_loc_recv_v =
+        reinterpret_cast<const uint4*>(parity ? local_recv1 : local_recv0);
+    const float4* __restrict__ inj_v = reinterpret_cast<const float4*>(inj);
+
+    const int n8    = T * (dims::kHidden / 8);
+    const int slice = n8 / static_cast<int>(gridDim.x);
+    const int start = static_cast<int>(blockIdx.x) * slice;
+    const int end   = start + slice;
+
+    for (int idx = start + threadIdx.x; idx < end; idx += kArThreads) {
+        dst_peer_v[idx] = loc_v[idx];
+    }
+    p2p_push_1flag_sync(seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+
+    for (int idx = start + threadIdx.x; idx < end; idx += kArThreads) {
+        const uint4 loc          = loc_v[idx];
+        const uint4 pr           = ld_cg_u4(src_loc_recv_v + idx);
+        const uint4 ua           = (rank == 0) ? loc : pr;
+        const uint4 ub           = (rank == 0) ? pr : loc;
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&ua);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&ub);
+        float yv[8];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 fa = __bfloat1622float2(a2[k]);
+            const float2 fb = __bfloat1622float2(b2[k]);
+            yv[2 * k]       = fa.x + fb.x;
+            yv[2 * k + 1]   = fa.y + fb.y;
+        }
+        const int t     = idx >> 8;
+        const int d     = (idx & 255) << 3;
+        const float4 it = inj_v[t];
+        gr_write_f4(X, t, d, it, make_float4(yv[0], yv[1], yv[2], yv[3]));
+        gr_write_f4(X, t, d + 4, it, make_float4(yv[4], yv[5], yv[6], yv[7]));
+    }
+}
+
+__global__ void p2p_ar_sum_push_f32_kernel(const float* __restrict__ local_partial,
+                                           float* __restrict__ peer_recv0,
+                                           float* __restrict__ peer_recv1,
+                                           const float* __restrict__ local_recv0,
+                                           const float* __restrict__ local_recv1,
+                                           float* __restrict__ out,
+                                           std::uint32_t* __restrict__ local_flag,
+                                           std::uint32_t* __restrict__ peer_flag,
+                                           std::uint32_t* __restrict__ seq_scalar,
+                                           std::uint32_t* __restrict__ arrive_counter,
+                                           std::int32_t T,
+                                           int rank) {
+    __shared__ std::uint32_t s_seq;
+    if (threadIdx.x == 0) {
+        s_seq = *seq_scalar + 1u;
+    }
+    __syncthreads();
+    const std::uint32_t seq = s_seq;
+    const int parity        = static_cast<int>(seq & 1u);
+
+    const float4* __restrict__ loc_v = reinterpret_cast<const float4*>(local_partial);
+    float4* __restrict__ dst_peer_v  = reinterpret_cast<float4*>(parity ? peer_recv1 : peer_recv0);
+    const float4* __restrict__ src_loc_recv_v =
+        reinterpret_cast<const float4*>(parity ? local_recv1 : local_recv0);
+    float4* __restrict__ ov = reinterpret_cast<float4*>(out);
+
+    const int n4    = T * (dims::kHidden / 4);
+    const int slice = n4 / static_cast<int>(gridDim.x);
+    const int start = static_cast<int>(blockIdx.x) * slice;
+    const int end   = start + slice;
+
+    for (int idx = start + threadIdx.x; idx < end; idx += kArThreads) {
+        dst_peer_v[idx] = loc_v[idx];
+    }
+    p2p_push_1flag_sync(seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+
+    for (int idx = start + threadIdx.x; idx < end; idx += kArThreads) {
+        const float4 loc = loc_v[idx];
+        const float4 pr  = ld_cg_f4(src_loc_recv_v + idx);
+        const float4 a   = (rank == 0) ? loc : pr;
+        const float4 b   = (rank == 0) ? pr : loc;
+        ov[idx]          = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+}
+
+// Large-T (prefill, T > kPushMaxT) 1-pass pull kernels using the same single-flag barrier.
+template <typename TPartial>
+__global__ void p2p_ar_gr_write_pull_large_kernel(const TPartial* __restrict__ p0,
+                                                  const TPartial* __restrict__ p1,
+                                                  const float* __restrict__ inj,
+                                                  float* __restrict__ X,
+                                                  std::uint32_t* __restrict__ local_flag,
+                                                  std::uint32_t* __restrict__ peer_flag,
+                                                  std::uint32_t* __restrict__ seq_scalar,
+                                                  std::uint32_t* __restrict__ arrive_counter,
+                                                  std::int32_t T) {
+    __shared__ std::uint32_t s_seq;
+    if (threadIdx.x == 0) {
+        s_seq = *seq_scalar + 1u;
+    }
+    __syncthreads();
+    p2p_push_1flag_sync(s_seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+
+    const float4* __restrict__ inj_v = reinterpret_cast<const float4*>(inj);
+    const int stride                 = gridDim.x * blockDim.x;
+    const int tid_glb                = blockIdx.x * blockDim.x + threadIdx.x;
+    if constexpr (std::is_same_v<TPartial, float>) {
+        const int n4      = T * (dims::kHidden / 4);
+        const float4* p0v = reinterpret_cast<const float4*>(p0);
+        const float4* p1v = reinterpret_cast<const float4*>(p1);
+        for (int idx = tid_glb; idx < n4; idx += stride) {
+            const float4 a = p0v[idx];
+            const float4 b = p1v[idx];
+            const float4 y = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+            const int t    = idx >> 9;
+            const int d    = (idx & 511) << 2;
+            gr_write_f4(X, t, d, inj_v[t], y);
+        }
+    } else {
+        const int n8     = T * (dims::kHidden / 8);
+        const uint4* p0v = reinterpret_cast<const uint4*>(p0);
+        const uint4* p1v = reinterpret_cast<const uint4*>(p1);
         for (int idx = tid_glb; idx < n8; idx += stride) {
-            const int elem = idx * 8;
-            const int t    = elem / H;
-            const int d    = elem - t * H;
-            const uint4 ua = p0v[idx];
-            const uint4 ub = p1v[idx];
+            const uint4 ua           = p0v[idx];
+            const uint4 ub           = p1v[idx];
             const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&ua);
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&ub);
             float yv[8];
@@ -100,34 +346,31 @@ __global__ void p2p_ar_gr_write_kernel(const TPartial* __restrict__ p0,
                 yv[2 * k]       = fa.x + fb.x;
                 yv[2 * k + 1]   = fa.y + fb.y;
             }
-            const float* it = inj + t * 4;
-            #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const float w = it[s];
-                float4* dst0 =
-                    reinterpret_cast<float4*>(X + (static_cast<std::size_t>(t) * 4 + s) * H + d);
-                float4* dst1 = dst0 + 1;
-                float4 c0    = *dst0;
-                float4 c1    = *dst1;
-                c0.x += w * yv[0]; c0.y += w * yv[1]; c0.z += w * yv[2]; c0.w += w * yv[3];
-                c1.x += w * yv[4]; c1.y += w * yv[5]; c1.z += w * yv[6]; c1.w += w * yv[7];
-                *dst0 = c0;
-                *dst1 = c1;
-            }
+            const int t     = idx >> 8;
+            const int d     = (idx & 255) << 3;
+            const float4 it = inj_v[t];
+            gr_write_f4(X, t, d, it, make_float4(yv[0], yv[1], yv[2], yv[3]));
+            gr_write_f4(X, t, d + 4, it, make_float4(yv[4], yv[5], yv[6], yv[7]));
         }
     }
 }
 
-__global__ void p2p_ar_sum_f32_kernel(const float* __restrict__ p0,
-                                      const float* __restrict__ p1,
-                                      float* __restrict__ out,
-                                      std::uint32_t* __restrict__ local_flags,
-                                      std::uint32_t* __restrict__ peer_flags,
-                                      std::uint32_t* __restrict__ seq_counters,
-                                      std::int32_t T) {
-    p2p_cta_barrier(local_flags, peer_flags, seq_counters);
+__global__ void p2p_ar_sum_pull_large_f32_kernel(const float* __restrict__ p0,
+                                                 const float* __restrict__ p1,
+                                                 float* __restrict__ out,
+                                                 std::uint32_t* __restrict__ local_flag,
+                                                 std::uint32_t* __restrict__ peer_flag,
+                                                 std::uint32_t* __restrict__ seq_scalar,
+                                                 std::uint32_t* __restrict__ arrive_counter,
+                                                 std::int32_t T) {
+    __shared__ std::uint32_t s_seq;
+    if (threadIdx.x == 0) {
+        s_seq = *seq_scalar + 1u;
+    }
+    __syncthreads();
+    p2p_push_1flag_sync(s_seq, local_flag, peer_flag, seq_scalar, arrive_counter);
 
-    const int n4      = (T * dims::kHidden) / 4;
+    const int n4      = T * (dims::kHidden / 4);
     const int stride  = gridDim.x * blockDim.x;
     const int tid_glb = blockIdx.x * blockDim.x + threadIdx.x;
     const float4* p0v = reinterpret_cast<const float4*>(p0);
@@ -169,8 +412,6 @@ __global__ void p2p_scatter_logits_hi_kernel(const float* __restrict__ src_hi,
         *d = *s;
     }
 
-    // Signal rank 0 once all CTAs have finished writing.
-    // Because we use 1 CTA per barrier slot (gridDim.x CTAs), each CTA signals rank0_flag[blockIdx.x].
     __syncthreads();
     if (threadIdx.x == 0) {
         const int cta           = blockIdx.x;
@@ -238,23 +479,22 @@ __global__ void p2p_wait_bytes_rank1_kernel(std::uint32_t* __restrict__ rank1_fl
     }
 }
 
-int choose_ar_ctas(std::int32_t T) {
-    if (T <= 1) return 1;
-    if (T <= 8) return 4;
-    return P2pComm::kMaxCtas;
-}
-
 }  // namespace
 
 std::size_t P2pComm::estimate_per_gpu_bytes(std::int32_t max_tokens) noexcept {
     const std::size_t partial_bytes =
         align_up(static_cast<std::size_t>(max_tokens) * dims::kHidden * sizeof(float));
+    const std::size_t recv_bytes =
+        align_up(static_cast<std::size_t>(std::min<std::int32_t>(max_tokens, kPushMaxT)) *
+                 dims::kHidden * sizeof(float));
     const std::size_t ctrl_bytes = align_up(sizeof(std::uint32_t) * kMaxCtas);
     const std::size_t topk_bytes =
         align_up(sizeof(unsigned long long) * kLogitMaxCols * kLogitTopK);
-    // 2 partial slots + 2 flag arrays + 2 seq arrays + logit_flag/seq + ctrl_flag/seq
+    // 2 partial slots + 2 small double-buffered push recv slots (<= kPushMaxT) + ar_flags/ar_seq/ar_arrive
+    // + 2 barrier flag arrays + 2 barrier seq arrays + logit_flag/seq + ctrl_flag/seq
     // + topk_recv + topk_flag/seq
-    return kSlots * partial_bytes + (2 * kSlots + 6) * ctrl_bytes + topk_bytes;
+    return kSlots * partial_bytes + kSlots * recv_bytes + (2 * kSlots + 9) * ctrl_bytes +
+           topk_bytes;
 }
 
 P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
@@ -288,6 +528,9 @@ P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
 
     const std::size_t partial_bytes =
         align_up(static_cast<std::size_t>(max_tokens_) * dims::kHidden * sizeof(float));
+    const std::size_t recv_bytes =
+        align_up(static_cast<std::size_t>(std::min<std::int32_t>(max_tokens_, kPushMaxT)) *
+                 dims::kHidden * sizeof(float));
     const std::size_t ctrl_bytes = align_up(sizeof(std::uint32_t) * kMaxCtas);
     per_gpu_bytes_               = estimate_per_gpu_bytes(max_tokens_);
 
@@ -300,6 +543,16 @@ P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
             partial_[r][s] = reinterpret_cast<float*>(p);
             p += partial_bytes;
         }
+        for (int s = 0; s < kSlots; ++s) {
+            recv_[r][s] = reinterpret_cast<float*>(p);
+            p += recv_bytes;
+        }
+        ar_flags_[r] = reinterpret_cast<std::uint32_t*>(p);
+        p += ctrl_bytes;
+        ar_seq_[r] = reinterpret_cast<std::uint32_t*>(p);
+        p += ctrl_bytes;
+        ar_arrive_[r] = reinterpret_cast<std::uint32_t*>(p);
+        p += ctrl_bytes;
         for (int s = 0; s < kSlots; ++s) {
             flags_[r][s] = reinterpret_cast<std::uint32_t*>(p);
             p += ctrl_bytes;
@@ -342,31 +595,57 @@ P2pComm::~P2pComm() {
 
 void P2pComm::allreduce_gr_write_bf16(int rank, int slot, std::int32_t T, const float* inj,
                                       float* X, cudaStream_t stream) const {
-    const int ctas = choose_ar_ctas(T);
     const int peer = 1 - rank;
-    p2p_ar_gr_write_kernel<__nv_bfloat16><<<ctas, 256, 0, stream>>>(
-        partial_bf16(0, slot), partial_bf16(1, slot), inj, X,
-        flags_[rank][slot], flags_[peer][slot], seq_[rank][slot], T);
+    if (T <= kPushMaxT) {
+        const int ctas = choose_push_ctas(T);
+        p2p_ar_gr_write_push_bf16_kernel<<<ctas, kArThreads, 0, stream>>>(
+            partial_bf16(rank, slot),
+            reinterpret_cast<__nv_bfloat16*>(recv_[peer][0]),
+            reinterpret_cast<__nv_bfloat16*>(recv_[peer][1]),
+            reinterpret_cast<const __nv_bfloat16*>(recv_[rank][0]),
+            reinterpret_cast<const __nv_bfloat16*>(recv_[rank][1]),
+            inj, X, ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T, rank);
+    } else {
+        p2p_ar_gr_write_pull_large_kernel<__nv_bfloat16><<<kMaxCtas, kArLargeThreads, 0, stream>>>(
+            partial_bf16(0, slot), partial_bf16(1, slot), inj, X,
+            ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void P2pComm::allreduce_gr_write_f32(int rank, int slot, std::int32_t T, const float* inj,
                                      float* X, cudaStream_t stream) const {
-    const int ctas = choose_ar_ctas(T);
     const int peer = 1 - rank;
-    p2p_ar_gr_write_kernel<float><<<ctas, 256, 0, stream>>>(
-        partial_f32(0, slot), partial_f32(1, slot), inj, X,
-        flags_[rank][slot], flags_[peer][slot], seq_[rank][slot], T);
+    if (T <= kPushMaxT) {
+        const int ctas = choose_push_ctas(T);
+        p2p_ar_gr_write_push_f32_kernel<<<ctas, kArThreads, 0, stream>>>(
+            partial_f32(rank, slot),
+            recv_[peer][0], recv_[peer][1],
+            recv_[rank][0], recv_[rank][1],
+            inj, X, ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T, rank);
+    } else {
+        p2p_ar_gr_write_pull_large_kernel<float><<<kMaxCtas, kArLargeThreads, 0, stream>>>(
+            partial_f32(0, slot), partial_f32(1, slot), inj, X,
+            ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void P2pComm::allreduce_sum_f32(int rank, int slot, std::int32_t T, float* out,
                                 cudaStream_t stream) const {
-    const int ctas = choose_ar_ctas(T);
     const int peer = 1 - rank;
-    p2p_ar_sum_f32_kernel<<<ctas, 256, 0, stream>>>(
-        partial_f32(0, slot), partial_f32(1, slot), out,
-        flags_[rank][slot], flags_[peer][slot], seq_[rank][slot], T);
+    if (T <= kPushMaxT) {
+        const int ctas = choose_push_ctas(T);
+        p2p_ar_sum_push_f32_kernel<<<ctas, kArThreads, 0, stream>>>(
+            partial_f32(rank, slot),
+            recv_[peer][0], recv_[peer][1],
+            recv_[rank][0], recv_[rank][1],
+            out, ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T, rank);
+    } else {
+        p2p_ar_sum_pull_large_f32_kernel<<<kMaxCtas, kArLargeThreads, 0, stream>>>(
+            partial_f32(0, slot), partial_f32(1, slot), out,
+            ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

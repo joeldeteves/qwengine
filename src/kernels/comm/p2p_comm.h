@@ -98,6 +98,10 @@ private:
 
     void* base_[2]               = {nullptr, nullptr};
     float* partial_[2][kSlots]   = {{nullptr, nullptr}, {nullptr, nullptr}};
+    float* recv_[2][kSlots]      = {{nullptr, nullptr}, {nullptr, nullptr}};
+    std::uint32_t* ar_flags_[2]  = {nullptr, nullptr};
+    std::uint32_t* ar_seq_[2]    = {nullptr, nullptr};
+    std::uint32_t* ar_arrive_[2] = {nullptr, nullptr};
     std::uint32_t* flags_[2][kSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
     std::uint32_t* seq_[2][kSlots]   = {{nullptr, nullptr}, {nullptr, nullptr}};
     std::uint32_t* logit_flag_[2]    = {nullptr, nullptr};

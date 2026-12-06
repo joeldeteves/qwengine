@@ -205,6 +205,60 @@ void test_p2p_comm() {
     }
     require(max_gerr < 1e-2f, "CUDA Graph P2P allreduce_gr_write_bf16 numeric mismatch");
 
+    // Stress variable-T (T=1, 8, 3, 1, 8) back-to-back on the SAME slot=0 inside a dual CUDA Graph
+    // to verify single-flag arrive + parity double-buffering across varying CTA counts (8 vs 16).
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMemcpy(comm.partial_f32(0, 0), h_p0.data(), h_p0.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_x0, 0, h_x_init.size() * sizeof(float)));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaMemcpy(comm.partial_f32(1, 0), h_p1.data(), h_p1.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_x1, 0, h_x_init.size() * sizeof(float)));
+    const std::array<int, 5> kMixT = {1, 8, 3, 1, 8};
+    cudaGraph_t mg0 = nullptr, mg1 = nullptr;
+    cudaGraphExec_t mge0 = nullptr, mge1 = nullptr;
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaStreamBeginCapture(s0, cudaStreamCaptureModeRelaxed));
+    for (int t_step : kMixT) comm.allreduce_gr_write_f32(0, 0, t_step, d_inj0, d_x0, s0);
+    CUDA_CHECK(cudaStreamEndCapture(s0, &mg0));
+    CUDA_CHECK(cudaGraphInstantiate(&mge0, mg0, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaStreamBeginCapture(s1, cudaStreamCaptureModeRelaxed));
+    for (int t_step : kMixT) comm.allreduce_gr_write_f32(1, 0, t_step, d_inj1, d_x1, s1);
+    CUDA_CHECK(cudaStreamEndCapture(s1, &mg1));
+    CUDA_CHECK(cudaGraphInstantiate(&mge1, mg1, nullptr, nullptr, 0));
+    constexpr int kMixIters = 25;
+    for (int it = 0; it < kMixIters; ++it) {
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaGraphLaunch(mge0, s0));
+        CUDA_CHECK(cudaSetDevice(1));
+        CUDA_CHECK(cudaGraphLaunch(mge1, s1));
+    }
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+    CUDA_CHECK(cudaMemcpy(out_x0.data(), d_x0, out_x0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaStreamSynchronize(s1));
+    CUDA_CHECK(cudaMemcpy(out_x1.data(), d_x1, out_x1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    require(std::memcmp(out_x0.data(), out_x1.data(), out_x0.size() * sizeof(float)) == 0,
+            "Mixed-T CUDA Graph P2P allreduce_gr_write_f32 X not bit-identical across GPUs");
+    float max_merr = 0.0f;
+    for (int t = 0; t < kT; ++t) {
+        int hits = 0;
+        for (int t_step : kMixT) if (t < t_step) ++hits;
+        for (int s = 0; s < kS; ++s) {
+            for (int d = 0; d < kH; ++d) {
+                const float ref = float(hits * kMixIters) * h_inj[t * kS + s] *
+                                  (h_p0[t * kH + d] + h_p1[t * kH + d]);
+                max_merr = std::max(max_merr, std::fabs(out_x0[(t * kS + s) * kH + d] - ref));
+            }
+        }
+    }
+    require(max_merr < 1e-3f, "Mixed-T CUDA Graph P2P allreduce_gr_write_f32 numeric mismatch");
+    CUDA_CHECK(cudaGraphExecDestroy(mge0));
+    CUDA_CHECK(cudaGraphDestroy(mg0));
+    CUDA_CHECK(cudaGraphExecDestroy(mge1));
+    CUDA_CHECK(cudaGraphDestroy(mg1));
+
     // Test gather_logits_hi_f32 for rows=1 and rows=8
     constexpr int kLo = 124160;
     constexpr int kHi = 124160;
