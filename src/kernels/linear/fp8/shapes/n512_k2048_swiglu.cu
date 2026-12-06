@@ -20,8 +20,13 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>;
     if (tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>;
     if (tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4>;
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    if (tokens <= 8) return launch_fp8_reg_mma<Geometry, kKind, 8, 8>;
+    return launch_fp8_reg_mma<Geometry, kKind, 16, 8>;
+#else
     if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8>;
     return launch_fp8_simt<Geometry, kKind, 16, C16>;
+#endif
 }
 } // namespace
 

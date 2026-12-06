@@ -27,6 +27,12 @@ template <int N, bool MmaTile8 = false>
 void launch_a16_tile(const Fp8Call& call) {
     using Geometry = Fp8Geometry<N, 2048>;
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>(call);
+    if (call.tokens == 3) return launch_fp8_simt<Geometry, kKind, 4, C4>(call);
+    if (call.tokens <= 8) return launch_fp8_reg_mma<Geometry, kKind, 8, 4>(call);
+    return launch_fp8_reg_mma<Geometry, kKind, 16, 4>(call);
+#else
     if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>(call);
     if (call.tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4>(call);
     if (call.tokens <= 8) {
@@ -37,6 +43,7 @@ void launch_a16_tile(const Fp8Call& call) {
         }
     }
     return launch_fp8_ksplit<Geometry, kKind, 16, Tile16>(call);
+#endif
 }
 
 // A16 for any T: SIMT/GEMV for T <= 8 (bit-exact across T=1..8), K-split for T <= 16, tiled A16 GEMM above.

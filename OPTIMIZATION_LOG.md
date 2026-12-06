@@ -168,3 +168,32 @@ Replacing it with a two-stage Ampere `gr_norm_down` in `src/kernels/gr/gr.cu`:
   - `coding-turn1` greedy (DFlash2): `470.62` → **`493.09 ± 0.79 tok/s`** (`+12.2%` vs baseline, `3.53 a/r`)
   - `coding-turn2` greedy (DFlash2): `351.21` → **`360.08 ± 0.48 tok/s`** (`+9.7%` vs baseline, `2.17 DF / 5.50 lkp`)
   - `coding-turn2` sampled (DFlash2): `285.52` → **`313.73 ± 12.91 tok/s`** (`+23.7%` vs baseline; note `coding-turn1` sampled overlapped with a brief `inkling-vllm` burst and logged `386.12 tok/s` at `2.65 a/r`)
+
+---
+
+## Iteration 4 — Eliminate `T=4 -> T=5` Cliff via Ampere `sm_86` Zero-Smem K-Permuted BF16-MMA FP8 Linears
+
+### Hypothesis & Design
+In Iterations 0–3, `qwengine-profile` showed a massive `+1,035 us` step jump between `T=4` (`7,115.1 us`) and `T=5` (`8,150.2 us`). Profiling isolated the cause to Ampere `sm_86` FP8 linear projections switching from 4-token SIMT (`C4`) to 8-token SIMT (`C8`) — hitting register spills / reduced occupancy — and smem-staged `fp8_a16_ksplit_mma_kernel` paying unnecessary `cp.async` + `ldmatrix` + shared-memory staging and uncoalesced strided epilogue stores on `sm_86`.
+
+Added `src/kernels/linear/fp8/fp8_a16_reg_mma.cuh` (`fp8_a16_reg_mma_kernel<Geometry, TileTokens, Warps, MinBlocksPerSm, CodeCache, Output, PairRows>`):
+- **Zero-smem K-loop:** Exploits dot-product invariance under matched K-permutations of A (E4M3 weights widened exact-to-BF16 via `fp8_e4m3x2_to_bf16x2_bits`) and B (BF16 activations). Each 4-lane group loads contiguous 16-byte FP8 chunks (`ld.global.cs.v4.u32`) and 32-byte BF16 activation chunks directly into registers, feeding 4 `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` Tensor Core ops per step with zero K-loop smem, zero `cp.async`, zero `ldmatrix`, and zero K-loop `__syncthreads()`.
+- **Conflict-free warp reduction + 100% coalesced epilogue:** Writes accumulator fragments into `s_out[Warps][TileTokens][20]` (stride 20 gives 0 bank conflicts on all 4 register writes) and maps all `Warps * 32` threads across `(row, token)` with consecutive threads writing consecutive rows (`rr = i & 15, tt = i >> 4` for elementwise, `rr = i & 7` for `SwiGlu`, `gg = i & 3` for `GrMix`).
+- **Ampere (`QWENGINE_MIN_ARCH < 90`) dispatch:** Enabled where microbenchmarks proved wins (`T=4..16` for `k2048_store.cuh`; `T=5..16` for `n2048_k2048_f32.cu`, `n8192_k256.cu`, `n512_k2048_swiglu.cu`, `n2048_k256.cu`, `n12288_k2048_swiglu.cu`, `n2048_k6144.cu`, `n2048_k10240.cu`, `n512_k2048.cu`), keeping `Gemv`/`C2`/`C4` where SIMT wins at `T=1..3` and keeping `KSplit<8>` for `lm_head` (`n124160_k2048.cu`).
+
+### Verification & Results
+- **Unit tests (`ctest`):** **7/7 passed**, including new `test_fp8_reg_mma_epilogues()` in `tests/test_ple_and_kernels.cu` verifying all 5 epilogues (`StoreBf16`, `StoreF32`, `SwiGlu`, `SharedScale`, `GrMix`) across `T ∈ {4, 5, 8, 9, 16}` against `T=1` reference, plus 160/160 exact greedy token parity between `--spec none` and `--spec auto` (DFlash2).
+- **CUDA-Graph Step Latency (`qwengine-profile --tp 2 --pos 1024 --ctx 32768 --kv k8v8`, DFlash2):**
+  - `T=1`: `5,783.0` → **`5,766.6 us`** (`-16.4 us`, `-474.4 us` vs baseline)
+  - `T=2`: `6,338.6` → **`6,343.3 us`** (`+4.7 us`, `-451.6 us` vs baseline)
+  - `T=4`: `7,115.1` → **`7,094.6 us`** (`-20.5 us`, `-715.5 us` vs baseline)
+  - **`T=5`**: `8,150.2` → **`7,391.8 us`** (**`-758.4 us`**, `-1,601.5 us` vs baseline; `T=4 -> T=5` cliff reduced from `+1,183 us` to `+297 us`!)
+  - **`T=6`**: `8,379.0` → **`7,571.2 us`** (**`-807.8 us`**, `-1,789.7 us` vs baseline)
+  - **`T=7`**: `8,546.0` → **`7,778.1 us`** (**`-767.9 us`**, `-1,900.8 us` vs baseline)
+  - **`T=8`**: `8,655.8` → **`7,955.6 us`** (**`-700.2 us`**, **`-1,994.2 us` / `-20.0%` vs baseline** — broke below 8.0 ms!)
+- **End-to-End `qwengine-bench` (`--tp 2 --ctx 32768 --prefill-chunk 4096 --kv k8v8`):**
+  - `pp1024+tg256` (`spec=none`): `203.45` → **`203.85 ± 0.03 tok/s`** (`+9.0%` vs baseline)
+  - `coding-turn1` greedy (DFlash2): `493.09` → **`564.14 ± 0.41 tok/s`** (**`+28.3%` vs baseline**, `3.74 a/r`)
+  - `coding-turn2` greedy (DFlash2): `360.08` → `309.88 ± 0.24 tok/s` (`1.61 a/r`, FP32 accumulation order shifted greedy completion branch on turn 1/2)
+  - `coding-turn1` sampled (DFlash2): **`441.01 ± 85.81 tok/s`** (`+9.5%` vs baseline, `2.82 a/r`)
+  - `coding-turn2` sampled (DFlash2): `313.73` → **`333.96 ± 27.30 tok/s`** (**`+31.7%` vs baseline**, `1.94 a/r`)

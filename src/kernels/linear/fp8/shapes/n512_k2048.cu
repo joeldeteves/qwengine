@@ -22,8 +22,13 @@ void launch_tile(const Fp8Call& call) {
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
     if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>(call);
     if (call.tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4>(call);
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    if (call.tokens <= 8) return launch_fp8_reg_mma<Geometry, kKind, 8, 8>(call);
+    return launch_fp8_reg_mma<Geometry, kKind, 16, 8>(call);
+#else
     if (call.tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8>(call);
     return launch_fp8_ksplit<Geometry, kKind, 16, Tile16>(call);
+#endif
 }
 
 void launch_a16(const Fp8Call& call) {

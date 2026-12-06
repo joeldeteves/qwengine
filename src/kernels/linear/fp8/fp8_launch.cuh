@@ -8,6 +8,7 @@
 #include "kernels/common/math.h"
 #include "kernels/linear/fp8/fp8_a16_gemm_mma.cuh"
 #include "kernels/linear/fp8/fp8_a16_ksplit_mma.cuh"
+#include "kernels/linear/fp8/fp8_a16_reg_mma.cuh"
 #include "kernels/linear/fp8/fp8_a8.h"
 #include "kernels/linear/fp8/fp8_a8_mma.cuh"
 #include "kernels/linear/fp8/fp8_gemv.cuh"
@@ -87,6 +88,21 @@ void launch_fp8_ksplit(const Fp8Call& call) {
                                                     typename Traits::Output, true, Traits::kPair>,
                           dim3(kBlocks), dim3(Schedule::kThreads), 0, call.stream, call.x, call.codes,
                           call.scales, output, int(call.tokens)));
+}
+
+// Zero-smem K-permuted register BF16 MMA over sixteen-row CTAs (Ampere sm_80/86 decode/verify).
+template <class Geometry, LinearEpilogue Kind, int TileTokens, int Warps,
+          int MinBlocksPerSm = (Warps == 4 && TileTokens == 8 ? 4 : 2),
+          Fp8CodeCache CodeCache = Fp8CodeCache::Streaming>
+void launch_fp8_reg_mma(const Fp8Call& call) {
+    using Traits          = EpilogueTraits<Kind>;
+    constexpr int kBlocks = Geometry::kOutputRows / 16;
+    const auto output     = Traits::make(*call.epilogue, Geometry::kOutputRows);
+    CUDA_CHECK(pdl_launch(
+        fp8_a16_reg_mma_kernel<Geometry, TileTokens, Warps, MinBlocksPerSm, CodeCache,
+                               typename Traits::Output, Traits::kPair>,
+        dim3(kBlocks), dim3(Warps * 32), 0, call.stream, call.x, call.codes, call.scales, output,
+        int(call.tokens)));
 }
 
 // Tiled A16 BF16 MMA for any epilogue (pairs, 4-row groups, elementwise).

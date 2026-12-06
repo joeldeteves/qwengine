@@ -260,6 +260,200 @@ void test_gr_norm_down_equivalence() {
     std::cout << "  gr_norm_down all T in {1,2,4,5,8,12,16} (inject/no-inject) + graph replay OK\n";
 }
 
+void test_fp8_reg_mma_epilogues() {
+    // Verify linear_fp8 across all Ampere reg_mma epilogues (StoreBf16, StoreF32, SwiGlu,
+    // SharedScale, GrMix) and token counts T in {4, 5, 8, 9, 16} against per-token T=1 reference.
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> ndist(0.0f, 0.35f);
+    constexpr int kTestTs[] = {4, 5, 8, 9, 16};
+    constexpr int kMaxT = 16;
+
+    auto make_fp8_weight = [&](int N, int K, DeviceBuffer& d_codes, DeviceBuffer& d_scales) {
+        std::vector<__nv_bfloat16> h_w(std::size_t(N) * K);
+        for (auto& v : h_w) v = __float2bfloat16(ndist(rng));
+        DeviceBuffer d_bf16(h_w.size() * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_bf16.p, h_w.data(), d_bf16.bytes, cudaMemcpyHostToDevice));
+        d_codes  = DeviceBuffer(std::size_t(N) * K);
+        d_scales = DeviceBuffer(std::size_t(N) * sizeof(__nv_bfloat16));
+        quantize_bf16_to_fp8_row(static_cast<const __nv_bfloat16*>(d_bf16.p), N, K,
+                                  static_cast<uint8_t*>(d_codes.p),
+                                  static_cast<__nv_bfloat16*>(d_scales.p), nullptr);
+        return Fp8RowWeight{static_cast<const uint8_t*>(d_codes.p),
+                         static_cast<const __nv_bfloat16*>(d_scales.p), N, K};
+    };
+
+    DeviceBuffer d_ws(1024 * 1024);
+
+    // 1) StoreBf16 [2048, 2048] and StoreF32 [2048, 2048]
+    {
+        constexpr int N = 2048, K = 2048;
+        DeviceBuffer d_codes, d_scales;
+        Fp8RowWeight w = make_fp8_weight(N, K, d_codes, d_scales);
+        std::vector<__nv_bfloat16> h_x(std::size_t(kMaxT) * K);
+        for (auto& v : h_x) v = __float2bfloat16(ndist(rng));
+        DeviceBuffer d_x(h_x.size() * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+
+        DeviceBuffer d_ref_bf16(std::size_t(kMaxT) * N * sizeof(__nv_bfloat16));
+        DeviceBuffer d_out_bf16(std::size_t(kMaxT) * N * sizeof(__nv_bfloat16));
+        DeviceBuffer d_ref_f32(std::size_t(kMaxT) * N * sizeof(float));
+        DeviceBuffer d_out_f32(std::size_t(kMaxT) * N * sizeof(float));
+
+        for (int t = 0; t < kMaxT; ++t) {
+            const auto* xt = static_cast<const __nv_bfloat16*>(d_x.p) + std::size_t(t) * K;
+            linear_fp8(xt, 1, w,
+                       linear_store_bf16(static_cast<__nv_bfloat16*>(d_ref_bf16.p) + std::size_t(t) * N),
+                       d_ws.p, d_ws.bytes, nullptr);
+            linear_fp8(xt, 1, w,
+                       linear_store_f32(static_cast<float*>(d_ref_f32.p) + std::size_t(t) * N),
+                       d_ws.p, d_ws.bytes, nullptr);
+        }
+
+        std::vector<__nv_bfloat16> h_ref_b(std::size_t(kMaxT) * N), h_got_b(std::size_t(kMaxT) * N);
+        std::vector<float> h_ref_f(std::size_t(kMaxT) * N), h_got_f(std::size_t(kMaxT) * N);
+        CUDA_CHECK(cudaMemcpy(h_ref_b.data(), d_ref_bf16.p, d_ref_bf16.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ref_f.data(), d_ref_f32.p, d_ref_f32.bytes, cudaMemcpyDeviceToHost));
+
+        for (int T : kTestTs) {
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                       linear_store_bf16(static_cast<__nv_bfloat16*>(d_out_bf16.p)), d_ws.p,
+                       d_ws.bytes, nullptr);
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                       linear_store_f32(static_cast<float*>(d_out_f32.p)), d_ws.p, d_ws.bytes,
+                       nullptr);
+            CUDA_CHECK(cudaMemcpy(h_got_b.data(), d_out_bf16.p, std::size_t(T) * N * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_got_f.data(), d_out_f32.p, std::size_t(T) * N * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            double err_b = 0.0, ref_b = 0.0, max_f = 0.0;
+            for (std::size_t i = 0; i < std::size_t(T) * N; ++i) {
+                const double a = __bfloat162float(h_ref_b[i]), b = __bfloat162float(h_got_b[i]);
+                err_b += (a - b) * (a - b);
+                ref_b += a * a;
+                max_f = std::max(max_f, std::fabs(double(h_ref_f[i] - h_got_f[i])));
+            }
+            require(std::sqrt(err_b / ref_b) < 1e-3, "linear_fp8 StoreBf16 reg_mma mismatch");
+            require(max_f < 1e-3, "linear_fp8 StoreF32 reg_mma mismatch");
+        }
+    }
+
+    // 2) SwiGlu [512, 2048]
+    {
+        constexpr int N = 512, K = 2048, Half = N / 2;
+        DeviceBuffer d_codes, d_scales;
+        Fp8RowWeight w = make_fp8_weight(N, K, d_codes, d_scales);
+        std::vector<__nv_bfloat16> h_x(std::size_t(kMaxT) * K);
+        for (auto& v : h_x) v = __float2bfloat16(ndist(rng));
+        DeviceBuffer d_x(h_x.size() * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+        DeviceBuffer d_ref(std::size_t(kMaxT) * Half * sizeof(__nv_bfloat16));
+        DeviceBuffer d_out(std::size_t(kMaxT) * Half * sizeof(__nv_bfloat16));
+        for (int t = 0; t < kMaxT; ++t) {
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p) + std::size_t(t) * K, 1, w,
+                       linear_swiglu(static_cast<__nv_bfloat16*>(d_ref.p) + std::size_t(t) * Half),
+                       d_ws.p, d_ws.bytes, nullptr);
+        }
+        std::vector<__nv_bfloat16> h_ref(std::size_t(kMaxT) * Half), h_got(std::size_t(kMaxT) * Half);
+        CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref.p, d_ref.bytes, cudaMemcpyDeviceToHost));
+        for (int T : kTestTs) {
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                       linear_swiglu(static_cast<__nv_bfloat16*>(d_out.p)), d_ws.p, d_ws.bytes,
+                       nullptr);
+            CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.p, std::size_t(T) * Half * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            double err = 0.0, ref = 0.0;
+            for (std::size_t i = 0; i < std::size_t(T) * Half; ++i) {
+                const double a = __bfloat162float(h_ref[i]), b = __bfloat162float(h_got[i]);
+                err += (a - b) * (a - b);
+                ref += a * a;
+            }
+            require(std::sqrt(err / ref) < 2e-3, "linear_fp8 SwiGlu reg_mma mismatch");
+        }
+    }
+
+    // 3) SharedScale [2048, 256]
+    {
+        constexpr int N = 2048, K = 256;
+        DeviceBuffer d_codes, d_scales;
+        Fp8RowWeight w = make_fp8_weight(N, K, d_codes, d_scales);
+        std::vector<__nv_bfloat16> h_x(std::size_t(kMaxT) * K);
+        std::vector<float> h_gate(kMaxT);
+        for (auto& v : h_x) v = __float2bfloat16(ndist(rng));
+        for (auto& v : h_gate) v = ndist(rng);
+        DeviceBuffer d_x(h_x.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_gate(h_gate.size() * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_gate.p, h_gate.data(), d_gate.bytes, cudaMemcpyHostToDevice));
+        DeviceBuffer d_ref(std::size_t(kMaxT) * N * sizeof(float));
+        DeviceBuffer d_out(std::size_t(kMaxT) * N * sizeof(float));
+        for (int t = 0; t < kMaxT; ++t) {
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p) + std::size_t(t) * K, 1, w,
+                       linear_shared_scale(static_cast<float*>(d_ref.p) + std::size_t(t) * N,
+                                           static_cast<const float*>(d_gate.p) + t, 1),
+                       d_ws.p, d_ws.bytes, nullptr);
+        }
+        std::vector<float> h_ref(std::size_t(kMaxT) * N), h_got(std::size_t(kMaxT) * N);
+        CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref.p, d_ref.bytes, cudaMemcpyDeviceToHost));
+        for (int T : kTestTs) {
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                       linear_shared_scale(static_cast<float*>(d_out.p),
+                                           static_cast<const float*>(d_gate.p), 1),
+                       d_ws.p, d_ws.bytes, nullptr);
+            CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.p, std::size_t(T) * N * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            double max_e = 0.0;
+            for (std::size_t i = 0; i < std::size_t(T) * N; ++i)
+                max_e = std::max(max_e, std::fabs(double(h_ref[i] - h_got[i])));
+            require(max_e < 1e-4, "linear_fp8 SharedScale reg_mma mismatch");
+        }
+    }
+
+    // 4) GrMix [8192, 256]
+    {
+        constexpr int N = 8192, K = 256, Dims = N / 4;
+        DeviceBuffer d_codes, d_scales;
+        Fp8RowWeight w = make_fp8_weight(N, K, d_codes, d_scales);
+        std::vector<__nv_bfloat16> h_x(std::size_t(kMaxT) * K);
+        std::vector<__nv_bfloat16> h_xn(std::size_t(kMaxT) * N);
+        for (auto& v : h_x) v = __float2bfloat16(ndist(rng));
+        for (auto& v : h_xn) v = __float2bfloat16(ndist(rng));
+        DeviceBuffer d_x(h_x.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_xn(h_xn.size() * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_xn.p, h_xn.data(), d_xn.bytes, cudaMemcpyHostToDevice));
+        DeviceBuffer d_ref(std::size_t(kMaxT) * Dims * sizeof(__nv_bfloat16));
+        DeviceBuffer d_out(std::size_t(kMaxT) * Dims * sizeof(__nv_bfloat16));
+        for (int t = 0; t < kMaxT; ++t) {
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p) + std::size_t(t) * K, 1, w,
+                       linear_gr_mix(static_cast<__nv_bfloat16*>(d_ref.p) + std::size_t(t) * Dims,
+                                     static_cast<const __nv_bfloat16*>(d_xn.p) + std::size_t(t) * N),
+                       d_ws.p, d_ws.bytes, nullptr);
+        }
+        std::vector<__nv_bfloat16> h_ref(std::size_t(kMaxT) * Dims), h_got(std::size_t(kMaxT) * Dims);
+        CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref.p, d_ref.bytes, cudaMemcpyDeviceToHost));
+        for (int T : kTestTs) {
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                       linear_gr_mix(static_cast<__nv_bfloat16*>(d_out.p),
+                                     static_cast<const __nv_bfloat16*>(d_xn.p)),
+                       d_ws.p, d_ws.bytes, nullptr);
+            CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.p, std::size_t(T) * Dims * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            double err = 0.0, ref = 0.0;
+            for (std::size_t i = 0; i < std::size_t(T) * Dims; ++i) {
+                const double a = __bfloat162float(h_ref[i]), b = __bfloat162float(h_got[i]);
+                err += (a - b) * (a - b);
+                ref += a * a;
+            }
+            require(std::sqrt(err / ref) < 1e-3, "linear_fp8 GrMix reg_mma mismatch");
+        }
+    }
+    std::cout << "  linear_fp8 reg_mma all epilogues (StoreBf16/StoreF32/SwiGlu/SharedScale/GrMix) OK\n";
+}
+
 }  // namespace
 
 int main() {
@@ -267,6 +461,7 @@ int main() {
     test_ngram_hashing();
     test_ple_dequant();
     test_gr_norm_down_equivalence();
+    test_fp8_reg_mma_epilogues();
     std::cout << "PASS\n";
     return 0;
 }
