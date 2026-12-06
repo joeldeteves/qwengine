@@ -49,11 +49,19 @@ struct PleMixWeights {
 void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
              __nv_bfloat16* conv_state, __nv_bfloat16* c_record, std::int32_t T,
              bool commit_state, void* workspace, std::size_t workspace_bytes,
-             cudaStream_t stream);
+             cudaStream_t stream, const std::int32_t* single_slot = nullptr);
+
+// Batched decode (B independent slots, 1 token per slot): token b mixes against and updates
+// conv_states[slot_ids[b]] in place. Bit-exact with B sequential ple_mix(T=1, commit=true) calls.
+void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                     const PleMixWeights& w, __nv_bfloat16* conv_states,
+                     const std::int32_t* slot_ids, __nv_bfloat16* c_record, std::int32_t B,
+                     void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
 // conv_state = last 9 of (conv_state || c_record[0:n]) with n = clamp(*n_commit, 0, max_commit)
 // read from device memory (accepted drafts + 1). c_record is BF16 [>= max_commit][8192].
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
-              const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream);
+              const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream,
+              const std::int32_t* single_slot = nullptr);
 
 } // namespace qwengine::kernels

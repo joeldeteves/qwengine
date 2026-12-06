@@ -14,6 +14,37 @@ __global__ void copy16_kernel(int4* dst, const int4* src, int n) {
   for (int i = int(threadIdx.x); i < n; i += int(blockDim.x)) dst[i] = src[i];
 }
 
+__global__ void prepare_single_slot_kernel(const StepInDev* in,
+                                           kernels::GdnStepControl* gdn_control,
+                                           const kernels::SamplingConfig* configs_array,
+                                           kernels::SamplingConfig* active_config,
+                                           const StepDraftDists* slot_dists,
+                                           StepDraftDists* active_dists) {
+  const int32_t slot = in->slot;
+  if (threadIdx.x == 0) {
+    gdn_control->source_slot      = slot;
+    gdn_control->destination_slot = slot;
+    if (configs_array != nullptr && active_config != nullptr) {
+      *active_config = configs_array[slot];
+    }
+  }
+  if (slot_dists != nullptr && active_dists != nullptr) {
+    constexpr int kVecs = int(sizeof(active_dists->next) / sizeof(int4));
+    const auto* src     = reinterpret_cast<const int4*>(slot_dists[slot].next);
+    auto* dst           = reinterpret_cast<int4*>(active_dists->next);
+    for (int i = int(threadIdx.x); i < kVecs; i += int(blockDim.x)) dst[i] = src[i];
+  }
+}
+
+__global__ void save_slot_dists_kernel(const StepInDev* in, const StepDraftDists* active_dists,
+                                       StepDraftDists* slot_dists) {
+  const int32_t slot  = in->slot;
+  constexpr int kVecs = int(sizeof(active_dists->next) / sizeof(int4));
+  const auto* src     = reinterpret_cast<const int4*>(active_dists->next);
+  auto* dst           = reinterpret_cast<int4*>(slot_dists[slot].next);
+  for (int i = int(threadIdx.x); i < kVecs; i += int(blockDim.x)) dst[i] = src[i];
+}
+
 __global__ void finish_single_kernel(const StepInDev* in, StepOutDev* out) {
   if (threadIdx.x != 0) return;
   out->licensed_count = 1;
@@ -488,6 +519,22 @@ __global__ void log_softmax_gather_kernel(const float* __restrict__ logits, int3
 void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s) {
   if (bytes % 16 != 0) throw std::invalid_argument("step_copy: size must be a multiple of 16");
   copy16_kernel<<<1, 32, 0, s>>>(static_cast<int4*>(dst), static_cast<const int4*>(src), int(bytes / 16));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_prepare_single_slot(const StepInDev* in, kernels::GdnStepControl* gdn_control,
+                              const kernels::SamplingConfig* configs_array,
+                              kernels::SamplingConfig* active_config,
+                              const StepDraftDists* slot_dists, StepDraftDists* active_dists,
+                              cudaStream_t s) {
+  prepare_single_slot_kernel<<<1, 32, 0, s>>>(in, gdn_control, configs_array, active_config,
+                                              slot_dists, active_dists);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_save_slot_dists(const StepInDev* in, const StepDraftDists* active_dists,
+                          StepDraftDists* slot_dists, cudaStream_t s) {
+  save_slot_dists_kernel<<<1, 32, 0, s>>>(in, active_dists, slot_dists);
   CUDA_CHECK(cudaGetLastError());
 }
 

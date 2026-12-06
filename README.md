@@ -14,6 +14,7 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
 - **Long context on single GPUs**: Fits **256K context** (`k8v8`) in **23.85 GiB** VRAM on 32 GB GPUs, and full **1M context (`--ctx 1048576`)** on 48 GB Ampere GPUs (`~33.3 GiB` total VRAM with `--kv k8v8`, or `~43.2 GiB` with unquantized `--kv bf16`).
 - **Single-process Tensor Parallelism (`--tp 2 --devices 0,1`)**: Shards MoE experts, GDN heads, QSA heads + KV cache, and `lm_head` across two P2P-capable GPUs inside one process (zero NCCL / MPI dependency) using fused P2P all-reduce + `gr_write` kernels (`~7–11 us`/AR over PCIe Gen4) and dual-GPU CUDA Graphs (`T = 1..8`). Cuts per-GPU VRAM nearly in half (`~11.6 GiB/GPU` at 8K ctx with DFlash2; `~14.9 GiB/GPU` at 512K ctx) while accelerating decode by **1.18–1.28×**.
+- **Unified Paged KV Pool & Concurrent Batched Decode (`--parallel 1..8`)**: Unified 64-token physical KV + indexer page pool with hash-keyed refcounted prefix page sharing (APC) and coupled recurrent checkpoints. Preserves full single-request `--ctx` capacity and full **DFlash2/MTP** CUDA-Graph speed at `B = 1` while automatically switching to **true batched decode CUDA Graphs** for `B = 2..8` across both TP=1 and TP=2 (`~630 tok/s` aggregate at `B = 8` on dual RTX A6000 TP=2).
 - **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
 - **OpenAI-compatible HTTP server (`qwengine-serve`)**: Text-only streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
@@ -71,6 +72,19 @@ Measured on dual PCIe Gen4 RTX A6000 (`--tp 2 --devices 0,1`, `--kv k8v8`, `--de
 
 - CUDA-graph step latency at **512K context** (`--ctx 524288 --kv k8v8`): **6,119 us** (`T=1`, `163.4 tok/s`), **7,747 us** (`T=4 verify+MTP`), **8,994 us** (`T=5 verify+MTP`).
 - Per-GPU VRAM at **512K context** (`--ctx 524288 --kv k8v8`): **~13.9–15.0 GiB/GPU** (with MTP or DFlash2), leaving >32 GiB/GPU free on 48 GB GPUs for co-located workloads.
+
+#### Concurrent Continuous Batching (`--parallel 8 --ctx 524288 --kv k8v8`, Dual RTX A6000 TP=2, DFlash2)
+
+Measured streaming 256 output tokens per request (`temperature = 0.7`) with a shared system prompt (`APC` prefix page reuse):
+
+| Concurrency (`B`) | Decode Mode | Aggregate Throughput | Per-User Throughput | Avg TTFT |
+|---:|---|---:|---:|---:|
+| `B = 1` | DFlash2 CUDA Graph | **190.1 tok/s** | 190.1 tok/s | 44.7 ms |
+| `B = 2` | Batched Decode Graph | **300.3 tok/s** | 150.2 tok/s | 75.2 ms |
+| `B = 4` | Batched Decode Graph | **468.5 tok/s** | 117.1 tok/s | 133.2 ms |
+| `B = 8` | Batched Decode Graph | **629.6 tok/s** | 78.7 tok/s | 245.9 ms |
+
+- Unified paged KV pool keeps total KV VRAM identical to `--parallel 1` (one active request can still consume the full `--ctx`); per-slot recurrent/ring state adds only **~40 MiB/GPU per slot** (`~+140 MiB/GPU` at `--parallel 4`, `~+290 MiB/GPU` at `--parallel 8`).
 
 ## Requirements
 
@@ -202,7 +216,7 @@ On 48 GB+ GPUs (such as RTX A6000, A40, or A100 80 GB), you can raise `--ctx` up
   --kv k8v8
 ```
 
-To split weights and KV cache across two P2P-capable GPUs (e.g. dual RTX A6000 or dual RTX 3090), add `--tp 2 --devices 0,1`:
+To split weights and KV cache across two P2P-capable GPUs (e.g. dual RTX A6000 or dual RTX 3090) and serve concurrent requests with shared-prefix paging and batched decode, add `--tp 2 --devices 0,1 --parallel 4`:
 
 ```bash
 ./build-sm86/apps/qwengine-serve \
@@ -210,6 +224,7 @@ To split weights and KV cache across two P2P-capable GPUs (e.g. dual RTX A6000 o
   --dflash-dir /path/to/qwen4-dflash2 \
   --tp 2 \
   --devices 0,1 \
+  --parallel 4 \
   --host 127.0.0.1 \
   --port 8004 \
   --ctx 524288 \

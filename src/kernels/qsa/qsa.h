@@ -84,17 +84,28 @@ struct QsaKvPlane {
 std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tokens,
                                         int32_t tp = 1);
 
+// Device-resident page table mapping logical pages (position >> 6) to physical pages in the
+// unified QSA KV + block-key pool. When `tables == nullptr`, falls back to the identity mapping
+// (physical_page == logical_page) so `--parallel 1` and existing unit tests stay bit-exact.
+struct PageTableView {
+    const int32_t* tables      = nullptr;  // [max_parallel][stride]; nullptr => identity
+    const int32_t* slot_ids    = nullptr;  // [T] for BatchedDecode; nullptr => *single_slot
+    const int32_t* single_slot = nullptr;  // [1] for B=1 / DFlash2 / Prefill; nullptr => slot 0
+    int32_t stride             = 0;        // physical pages per slot row (capacity / 64)
+};
+
 // Writes token t's K/V at positions[t]. k: bf16 [T][2][256] (ld 512); v: bf16 rows with
 // v + t * v_ld + head * 256 (v_ld = 13312 to read in place from qkv).
 void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
-                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream);
+                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream,
+                   PageTableView pt = {});
 
 // Fused Q/K RMSNorm + RoPE + paged KV append (K8V8 runs in one 20-CTA/token launch without
 // materializing ws.k; K8V4/BF16 fall back to qsa_qk_norm_rope + qsa_kv_append using k_scratch).
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream);
+                                cudaStream_t stream, PageTableView pt = {});
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -123,7 +134,16 @@ size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for c
 // plan's bound of 12 holds. Prefill batches (any T) are always fully committed.
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
-                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream);
+                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
+                     PageTableView pt = {});
+
+// Batched decode indexer prepare for B independent sequence slots (1 token per slot).
+// `ring_base` is [max_parallel][16][128]; token b reads/updates slot `pt.slot_ids[b]`'s ring and
+// writes completed block keys (when (positions[b] & 3) == 3) through `pt`.
+void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
+                             const float* q_norm, const float* k_norm, __nv_bfloat16* ring_base,
+                             __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, PageTableView pt,
+                             cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.
@@ -143,7 +163,7 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks);
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream);
+                        int32_t* counts, cudaStream_t stream, PageTableView pt = {});
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.
@@ -165,6 +185,6 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens, int32_t tp = 1);
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
-                   cudaStream_t stream);
+                   cudaStream_t stream, PageTableView pt = {});
 
 }  // namespace qwengine::kernels

@@ -77,6 +77,29 @@ void launch_decode(const __nv_bfloat16* conv_out, const float* g, const float* b
 }
 
 template <int TP>
+void launch_decode_batched(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                           const GdnStatePool& pool, std::int32_t layer,
+                           const std::int32_t* slot_ids, std::int32_t tokens, __nv_bfloat16* core,
+                           cudaStream_t stream) {
+    using D = gdn_dims::Sharded<TP>;
+    StagedParams p{};
+    p.q         = conv_out;
+    p.k         = conv_out + D::kKeyDim;
+    p.v         = conv_out + 2 * D::kKeyDim;
+    p.qkv_ld    = D::kConvChannels;
+    p.g         = g;
+    p.beta      = beta;
+    p.recurrent = pool.recurrent;
+    p.slot_ids  = slot_ids;
+    p.out       = core;
+    p.layer     = layer;
+    p.width     = tokens;
+    const dim3 grid(D::kValueHeads, static_cast<unsigned>(tokens), gdn::kStateTiles);
+    CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::BatchedDecode, TP>, grid, kBlock, 0,
+                          stream, p));
+}
+
+template <int TP>
 void launch_record(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                    const GdnStatePool& pool, std::int32_t layer, const GdnStepControl* control,
                    const GdnRecords& records, std::int32_t tokens, __nv_bfloat16* core,
@@ -126,6 +149,25 @@ void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const f
         launch_decode<1>(conv_out, g, beta, pool, layer, control, core, stream);
     } else {
         launch_decode<2>(conv_out, g, beta, pool, layer, control, core, stream);
+    }
+}
+
+void gdn_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                                  const GdnStatePool& pool, std::int32_t layer,
+                                  const std::int32_t* slot_ids, std::int32_t tokens,
+                                  __nv_bfloat16* core, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_recurrent_decode_batched";
+    if (tokens <= 0) return;
+    require(pool.tp == 1 || pool.tp == 2, kOp, "tp must be 1 or 2");
+    require(aligned(pool.recurrent, 16) && pool.slots > 0, kOp, "invalid state pool");
+    require(layer >= 0 && layer < gdn_dims::kLayers, kOp, "layer out of range");
+    require(slot_ids != nullptr, kOp, "invalid slot_ids pointer");
+    require(aligned(conv_out, 16) && aligned(g, 4) && aligned(beta, 4) && aligned(core, 2), kOp,
+            "invalid tensor pointer");
+    if (pool.tp == 1) {
+        launch_decode_batched<1>(conv_out, g, beta, pool, layer, slot_ids, tokens, core, stream);
+    } else {
+        launch_decode_batched<2>(conv_out, g, beta, pool, layer, slot_ids, tokens, core, stream);
     }
 }
 

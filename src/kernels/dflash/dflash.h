@@ -72,7 +72,17 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                              const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
                              std::int32_t T, std::int32_t pos0_host, std::int32_t ring_cap,
                              float eps, __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
-                             cudaStream_t stream);
+                             cudaStream_t stream, const std::int32_t* single_slot = nullptr,
+                             std::size_t slot_stride_elems = 0);
+
+// Batched decode counterpart: writes B independent tokens into their respective slot rings at
+// positions[b] & (ring_cap - 1), keeping every slot's DFlash2 sliding-window KV ring hot.
+void dflash_context_kv_write_batched(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
+                                     const std::int32_t* positions, const std::int32_t* slot_ids,
+                                     std::int32_t B, std::int32_t ring_cap,
+                                     std::size_t slot_stride_elems, float eps,
+                                     __nv_bfloat16* k_ring_base, __nv_bfloat16* v_ring_base,
+                                     cudaStream_t stream);
 
 // Builds block embeddings BF16 [B][2048]: row 0 = embed[*anchor_dev], rows 1..B-1 = embed[mask_id],
 // and computes layer-0 plain RMSNorm into `norm0_out` BF16 [B][2048].
@@ -116,7 +126,8 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                           const __nv_bfloat16* v_ring, const std::int32_t* frontier_dev,
                           std::int32_t B, std::int32_t sliding_window, std::int32_t ring_cap,
                           bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
-                          cudaStream_t stream);
+                          cudaStream_t stream, const std::int32_t* single_slot = nullptr,
+                          std::size_t slot_stride_elems = 0);
 
 // Scores up to kDflashMaxSupplement (512) out-of-draft-vocab token rows from full FP8 lm_head
 // against BF16 x [rows][2048] -> FP32 supp_logits [rows][kDflashMaxSupplement].

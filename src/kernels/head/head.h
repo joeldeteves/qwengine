@@ -79,6 +79,13 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
+// Batched decode sampling: column b < B reads its own SamplingConfig from `configs[slot_ids[b]]`
+// (including per-slot temperature, top_k/top_p/min_p, seed, penalties, and token_counts).
+void sample_batched(const float* logits, std::int32_t B, std::int32_t token_domain,
+                    const SamplingConfig* configs, const std::int32_t* slot_ids,
+                    const std::int32_t* positions, std::int32_t purpose, std::int32_t* out,
+                    void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
 // The truncated distribution a draft token was drawn from (token ids, descending probability).
 // n == 0: the draft is a fixed choice (an argmax or a looked-up token), a one-hot proposal.
 inline constexpr std::int32_t kDraftSupport = 20;

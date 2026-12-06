@@ -3,6 +3,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/speculation.cmake)
 
 add_library(qwengine_engine STATIC
   engine.cpp
+  page_pool.cpp
   session.cpp
 )
 qwengine_internal_includes(qwengine_engine)

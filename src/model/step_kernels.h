@@ -24,8 +24,27 @@ struct alignas(16) StepInDev {
   int32_t k;                          // drafts in this step (T = k + 1)
   int32_t length;                     // committed length (RNG position base)
   uint32_t seq;                       // exchange sequence number
-  int32_t draft_kind;                 // 1: drafts are the previous step's MTP drafts d1..dk
+  int32_t draft_kind;                 // 1: drafts are the previous step's MTP/DFlash2 drafts d1..dk
+  int32_t slot;                       // sequence slot index (0..max_parallel-1)
+  int32_t _pad[3];
 };
+static_assert(sizeof(StepInDev) % 16 == 0, "StepInDev must be 16-byte aligned");
+
+// Device-resident batched decode inputs (B independent sequence slots, 1 token per slot).
+struct alignas(16) BatchedStepInDev {
+  int32_t tokens[kStepMaxTokens];     // [B]
+  int32_t positions[kStepMaxTokens];  // [B]
+  int32_t slot_ids[kStepMaxTokens];   // [B]
+  int32_t _pad[4];
+};
+static_assert(sizeof(BatchedStepInDev) % 16 == 0, "BatchedStepInDev must be 16-byte aligned");
+
+// Device-resident batched decode outputs (one sampled token per active slot).
+struct alignas(16) BatchedStepOutDev {
+  int32_t sampled[kStepMaxTokens];    // [B]
+  int32_t _pad[4];
+};
+static_assert(sizeof(BatchedStepOutDev) % 16 == 0, "BatchedStepOutDev must be 16-byte aligned");
 
 // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.
 struct alignas(16) StepOutDev {
@@ -63,6 +82,20 @@ struct alignas(16) StepDraftDists {
 // device-mapped host memory. A kernel moves them, not a memcpy: copy engines serve the expert-swap
 // transfers, behind which a small upload waits 30-50 µs.
 void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s);
+
+// Prepares a single-slot step (T = 1..8) for slot `in->slot`: sets GDN control source/destination
+// slots, and on rank 0 (when configs_array != nullptr) copies configs_array[slot] -> active_config
+// and (when slot_dists != nullptr) copies slot_dists[slot].next -> active_dists->next.
+void step_prepare_single_slot(const StepInDev* in, kernels::GdnStepControl* gdn_control,
+                              const kernels::SamplingConfig* configs_array,
+                              kernels::SamplingConfig* active_config,
+                              const StepDraftDists* slot_dists, StepDraftDists* active_dists,
+                              cudaStream_t s);
+
+// Saves active_dists->next -> slot_dists[in->slot].next after drafting so interleaved multi-slot
+// speculative decoding preserves per-slot draft distributions.
+void step_save_slot_dists(const StepInDev* in, const StepDraftDists* active_dists,
+                          StepDraftDists* slot_dists, cudaStream_t s);
 
 // T = 1 bookkeeping after sample(): licensed = {sampled}, count 1, accepted 0, anchor = sampled,
 // length += 1.

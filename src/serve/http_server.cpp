@@ -27,8 +27,10 @@ void write_internal_error(httplib::Response& res, const std::string& message) {
 
 HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> logger)
     : options_(std::move(options)), logger_(std::move(logger)) {
-    // One active request plus the FIFO; one extra worker answers health/models while busy.
-    const std::size_t queued_requests = 1U + options_.engine.max_pending_requests;
+    // Active parallel slots plus the FIFO; one extra worker answers health/models while busy.
+    const std::size_t queued_requests =
+        static_cast<std::size_t>(options_.engine.max_parallel) +
+        options_.engine.max_pending_requests;
     const std::size_t worker_count    = queued_requests + 1;
     server_.new_task_queue            = [queued_requests, worker_count] {
         return new httplib::ThreadPool(worker_count, worker_count, queued_requests);
@@ -85,9 +87,10 @@ void HttpServer::run_stats_reporter() {
         const auto prefill   = current.computed_prefill_tokens - previous.computed_prefill_tokens;
         const auto decode    = current.committed_decode_tokens - previous.committed_decode_tokens;
         if ((prefill != 0 || decode != 0) && seconds > 0.0) {
-            logger_->info("stats prefill {:.1f} tok/s decode {:.1f} tok/s ple-lookups {} waiting {}",
-                          prefill / seconds, decode / seconds, current.ple_lookups,
-                          current.waiting_requests);
+            logger_->info(
+                "stats prefill {:.1f} tok/s decode {:.1f} tok/s active {} waiting {} ple-lookups {}",
+                prefill / seconds, decode / seconds, current.active_requests,
+                current.waiting_requests, current.ple_lookups);
         }
         previous      = current;
         previous_time = now;

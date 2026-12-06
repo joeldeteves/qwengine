@@ -143,6 +143,7 @@ __device__ __forceinline__ KeyList make_key_list(std::int32_t p, std::int32_t co
 // the probabilities). Ends with the data visible to the CTA.
 template <QsaKvFormat Format, int TP>
 __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, const int* pos,
+                                           const std::int32_t* pt_row,
                                            typename Elem<Format>::type* sk,
                                            typename Elem<Format>::type* sv, float* kscale,
                                            float* vscale, int thread) {
@@ -158,7 +159,10 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
             const int part = idx % kParts;
             const int p    = pos[key];
             const std::int64_t off =
-                p >= 0 ? paged_kv_position_offset<kD, Geometry::KVHeads>(kv_head, p, part * 8) : 0;
+                p >= 0 ? paged_kv_element_offset<kD, Geometry::KVHeads>(
+                             paged_kv_resolve_row(pt_row, p >> kPagedKVPageShift), kv_head,
+                             p & kPagedKVPageMask, part * 8)
+                       : 0;
             cp_async_zfill<16, Cache::cg>(sk + key * kStride + part * 8, k + off, p >= 0 ? 16 : 0);
             cp_async_zfill<16, Cache::cg>(sv + key * kStride + part * 8, v + off, p >= 0 ? 16 : 0);
         }
@@ -177,7 +181,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         if (thread < kChunkKeys) {
             const int p = pos[thread];
             if (p >= 0) {
-                const int page       = paged_kv_physical_page(p);
+                const int page       = paged_kv_resolve_row(pt_row, p >> kPagedKVPageShift);
                 const int off        = p & kPagedKVPageMask;
                 const std::int64_t si = kv_cache_fp8_scale_index<Geometry>(page, kv_head, off);
                 kscale[thread]       = __half2float(planes_scales[0][si]);
@@ -196,7 +200,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
                 const int part = idx % kParts;
                 const int p    = pos[key];
                 if (p >= 0) {
-                    const int page = paged_kv_physical_page(p);
+                    const int page = paged_kv_resolve_row(pt_row, p >> kPagedKVPageShift);
                     const int off  = p & kPagedKVPageMask;
                     codes[operand][j]  = load_vec<int4>(planes_codes[operand] +
                                                         kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off));
@@ -239,7 +243,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         if (thread < kChunkKeys) {
             const int p = pos[thread];
             if (p >= 0) {
-                const int page = paged_kv_physical_page(p);
+                const int page = paged_kv_resolve_row(pt_row, p >> kPagedKVPageShift);
                 const int off  = p & kPagedKVPageMask;
                 kscale[thread] = __half2float(k_scales[kv_cache_fp8_scale_index<Geometry>(page, kv_head, off)]);
             } else {
@@ -253,7 +257,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
             const int part = idx % kKParts;
             const int p    = pos[key];
             if (p >= 0) {
-                const int page = paged_kv_physical_page(p);
+                const int page = paged_kv_resolve_row(pt_row, p >> kPagedKVPageShift);
                 const int off  = p & kPagedKVPageMask;
                 kc[j] = load_vec<int4>(k_codes + kv_cache_fp8_code_index<Geometry>(page, kv_head,
                                                                                    part * 16, off));
@@ -268,7 +272,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
             const int part = idx % kVParts;
             const int p    = pos[key];
             if (p >= 0) {
-                const int page = paged_kv_physical_page(p);
+                const int page = paged_kv_resolve_row(pt_row, p >> kPagedKVPageShift);
                 const int off  = p & kPagedKVPageMask;
                 vc[j] = load_vec<int4>(v_codes + kv_cache_nvfp4_code_index<Geometry>(
                                                      page, kv_head, part * 32, off));
@@ -336,7 +340,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
     const std::int32_t* __restrict__ counts, std::int32_t splits, float* __restrict__ part_o,
-    float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out) {
+    float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out, PageTableView pt) {
     using G = qsa::KvGeometry<TP>;
     using E = Elem<Format>;
     using T = typename E::type;
@@ -370,6 +374,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     const int g       = lane >> 2;
     const int c       = lane & 3;
 
+    const std::int32_t* pt_row = paged_kv_slot_row(pt, token);
     const KeyList list = make_key_list(positions[token], counts[token]);
     const std::int32_t* sel = selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks;
     const int chunks        = (list.keys + kChunkKeys - 1) / kChunkKeys;
@@ -449,7 +454,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         __syncthreads();  // previous chunk's PV reads of sv/sp are done
         if (thread < kChunkKeys) spos[thread] = thread < valid ? list.position(sel, key_base + thread) : -1;
         __syncthreads();
-        load_chunk<Format, TP>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
+        load_chunk<Format, TP>(cache, kv_head, spos, pt_row, sk, sv, skscale, svscale, thread);
 
         // S = Q K^T for this warp's 8 keys (one n-tile; one x4 ldmatrix covers two k-steps).
         {
@@ -773,21 +778,21 @@ template <QsaKvFormat Format, int TP>
 void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
             const int32_t* positions, const int32_t* selected, const int32_t* counts,
             int32_t tokens, int32_t splits, float* part_o, float* part_ml, __nv_bfloat16* out,
-            cudaStream_t stream) {
+            cudaStream_t stream, PageTableView pt) {
     using G = qsa::KvGeometry<TP>;
     const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
     const dim3 grid(static_cast<unsigned>(splits), G::KVHeads, static_cast<unsigned>(tokens));
     if (splits > 1) {
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, true, TP>, grid, dim3(kThreads),
                               SharedLayout::bytes, stream, planes, q, qkv, positions, selected, counts,
-                              splits, part_o, part_ml, out));
+                              splits, part_o, part_ml, out, pt));
         CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format, TP>, dim3(tokens * G::Heads),
                               dim3(kMergeThreads), 0, stream, static_cast<const float*>(part_o),
                               static_cast<const float*>(part_ml), splits, qkv, out));
     } else {
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false, TP>, grid, dim3(kThreads),
                               SharedLayout::bytes, stream, planes, q, qkv, positions, selected, counts,
-                              1, static_cast<float*>(nullptr), static_cast<float*>(nullptr), out));
+                              1, static_cast<float*>(nullptr), static_cast<float*>(nullptr), out, pt));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -796,16 +801,16 @@ template <int TP>
 void dispatch_format(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                      const int32_t* positions, const int32_t* selected, const int32_t* counts,
                      int32_t tokens, int32_t splits, float* part_o, float* part_ml,
-                     __nv_bfloat16* out, cudaStream_t stream) {
+                     __nv_bfloat16* out, cudaStream_t stream, PageTableView pt) {
     if (cache.format == QsaKvFormat::K8V4) {
         launch<QsaKvFormat::K8V4, TP>(cache, q, qkv, positions, selected, counts, tokens, splits,
-                                      part_o, part_ml, out, stream);
+                                      part_o, part_ml, out, stream, pt);
     } else if (cache.format == QsaKvFormat::K8V8) {
         launch<QsaKvFormat::K8V8, TP>(cache, q, qkv, positions, selected, counts, tokens, splits,
-                                      part_o, part_ml, out, stream);
+                                      part_o, part_ml, out, stream, pt);
     } else {
         launch<QsaKvFormat::BF16, TP>(cache, q, qkv, positions, selected, counts, tokens, splits,
-                                      part_o, part_ml, out, stream);
+                                      part_o, part_ml, out, stream, pt);
     }
 }
 
@@ -836,7 +841,7 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens, int32_t tp) {
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, PageTableView pt) {
     if (cache.tp != 1 && cache.tp != 2) {
         throw std::invalid_argument("qsa_attention: tp must be 1 or 2");
     }
@@ -856,10 +861,10 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
     }
     if (cache.tp == 1) {
         dispatch_format<1>(cache, q, qkv, positions, selected, counts, tokens, splits, part_o,
-                           part_ml, out, stream);
+                           part_ml, out, stream, pt);
     } else {
         dispatch_format<2>(cache, q, qkv, positions, selected, counts, tokens, splits, part_o,
-                           part_ml, out, stream);
+                           part_ml, out, stream, pt);
     }
 }
 

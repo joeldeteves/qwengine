@@ -95,6 +95,10 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dflash_use_draft_head = false;
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
+    } else if (arg == "--parallel") {
+        options.max_parallel = parse_u32(value("--parallel"), "parallel");
+    } else if (arg == "--batch-min") {
+        options.batch_min = parse_u32(value("--batch-min"), "batch-min");
     } else if (arg == "--prefill-chunk") {
         options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
     } else if (arg == "--spec") {
@@ -162,6 +166,12 @@ bool parse_sampling_flag(std::string_view arg, const RequireValue& value,
 void validate_engine_options(const EngineOptions& options) {
     if (options.model_dir.empty()) throw std::invalid_argument("--model-dir is required");
     if (options.max_context == 0) throw std::invalid_argument("--ctx must be positive");
+    if (options.max_parallel < 1 || options.max_parallel > 8) {
+        throw std::invalid_argument("--parallel must be in [1,8]");
+    }
+    if (options.batch_min != 0 && (options.batch_min < 2 || options.batch_min > 8)) {
+        throw std::invalid_argument("--batch-min must be 0 (auto) or in [2,8]");
+    }
     if (options.prefill_chunk == 0 || options.prefill_chunk % 8 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 8");
     }
@@ -182,6 +192,8 @@ std::string engine_flags_usage() {
            "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
            "  --ctx N                   max context tokens (default 131072)\n"
+           "  --parallel N              concurrent sequence slots, 1..8 (default 1)\n"
+           "  --batch-min N             min decoding slots for batched decode, 0=auto or 2..8 (default 0)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
            "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"

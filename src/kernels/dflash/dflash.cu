@@ -134,9 +134,16 @@ __global__ void dflash_context_kv_write_kernel(const __nv_bfloat16* __restrict__
                                                const std::int32_t* __restrict__ valid_count_dev,
                                                std::int32_t pos0_host, std::int32_t ring_mask,
                                                float eps, __nv_bfloat16* __restrict__ k_ring,
-                                               __nv_bfloat16* __restrict__ v_ring) {
+                                               __nv_bfloat16* __restrict__ v_ring,
+                                               const std::int32_t* __restrict__ single_slot,
+                                               std::int64_t slot_stride_elems) {
     const int t = static_cast<int>(blockIdx.x);
     if (valid_count_dev && t >= *valid_count_dev) return;
+
+    const std::int64_t slot_off =
+        single_slot ? static_cast<std::int64_t>(*single_slot) * slot_stride_elems : 0;
+    k_ring += slot_off;
+    v_ring += slot_off;
 
     const std::int32_t pos  = (pos0_dev ? *pos0_dev : pos0_host) + t;
     const std::int32_t slot = pos & ring_mask;
@@ -172,6 +179,54 @@ __global__ void dflash_context_kv_write_kernel(const __nv_bfloat16* __restrict__
     rope_sincos(pos, tid, s, c);
 
     __nv_bfloat16* dst = k_ring + static_cast<std::int64_t>(slot) * kDflashKvDim +
+                         head * kDflashHeadDim;
+    dst[tid]      = __float2bfloat16(n0 * c - n1 * s);
+    dst[tid + 64] = __float2bfloat16(n1 * c + n0 * s);
+}
+
+__global__ void dflash_context_kv_write_batched_kernel(
+    const __nv_bfloat16* __restrict__ kv_raw, const __nv_bfloat16* __restrict__ k_norm_w,
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ slot_ids,
+    std::int32_t ring_mask, std::int64_t slot_stride_elems, float eps,
+    __nv_bfloat16* __restrict__ k_ring_base, __nv_bfloat16* __restrict__ v_ring_base) {
+    const int b                 = static_cast<int>(blockIdx.x);
+    const std::int32_t pos      = positions[b];
+    const std::int64_t slot_off = static_cast<std::int64_t>(slot_ids[b]) * slot_stride_elems;
+    const std::int32_t ring_pos = pos & ring_mask;
+    const int head              = static_cast<int>(blockIdx.y);
+    const int tid               = static_cast<int>(threadIdx.x);
+
+    const __nv_bfloat16* row = kv_raw + static_cast<std::int64_t>(b) * (2 * kDflashKvDim);
+    if (head >= kDflashKvHeads) {
+        const int vh             = head - kDflashKvHeads;
+        const __nv_bfloat16* src = row + kDflashKvDim + vh * kDflashHeadDim;
+        __nv_bfloat16* dst = v_ring_base + slot_off +
+                             static_cast<std::int64_t>(ring_pos) * kDflashKvDim +
+                             vh * kDflashHeadDim;
+        dst[tid]      = src[tid];
+        dst[tid + 64] = src[tid + 64];
+        return;
+    }
+
+    __shared__ float warp_ss[2];
+    const __nv_bfloat16* src = row + head * kDflashHeadDim;
+    const float x0           = __bfloat162float(src[tid]);
+    const float x1           = __bfloat162float(src[tid + 64]);
+    float ss                 = warp_sum(x0 * x0 + x1 * x1);
+    const int lane           = tid & 31;
+    const int warp           = tid >> 5;
+    if (lane == 0) warp_ss[warp] = ss;
+    __syncthreads();
+    const float total_ss = warp_ss[0] + warp_ss[1];
+    const float rstd     = rsqrtf(total_ss * (1.0f / float(kDflashHeadDim)) + eps);
+
+    const float n0 = x0 * rstd * __bfloat162float(k_norm_w[tid]);
+    const float n1 = x1 * rstd * __bfloat162float(k_norm_w[tid + 64]);
+    float s, c;
+    rope_sincos(pos, tid, s, c);
+
+    __nv_bfloat16* dst = k_ring_base + slot_off +
+                         static_cast<std::int64_t>(ring_pos) * kDflashKvDim +
                          head * kDflashHeadDim;
     dst[tid]      = __float2bfloat16(n0 * c - n1 * s);
     dst[tid + 64] = __float2bfloat16(n1 * c + n0 * s);
@@ -399,7 +454,13 @@ __launch_bounds__(256) __global__
                                  const __nv_bfloat16* __restrict__ v_ring,
                                  const std::int32_t* __restrict__ frontier_dev, std::int32_t B,
                                  std::int32_t sliding_window, std::int32_t ring_mask,
-                                 bool is_causal, float* __restrict__ split_ws) {
+                                 bool is_causal, float* __restrict__ split_ws,
+                                 const std::int32_t* __restrict__ single_slot,
+                                 std::int64_t slot_stride_elems) {
+    const std::int64_t slot_off =
+        single_slot ? static_cast<std::int64_t>(*single_slot) * slot_stride_elems : 0;
+    k_ring += slot_off;
+    v_ring += slot_off;
     const int split_id = static_cast<int>(blockIdx.x);        // 0..kDflashAttnSplits-1
     const int kv_h     = static_cast<int>(blockIdx.y);        // 0..1
     const int q_pair   = static_cast<int>(blockIdx.z);        // 0..3 (2 GQA heads per CTA)
@@ -1012,13 +1073,31 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                              const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
                              std::int32_t T, std::int32_t pos0_host, std::int32_t ring_cap,
                              float eps, __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, const std::int32_t* single_slot,
+                             std::size_t slot_stride_elems) {
     if (T <= 0) return;
     if ((ring_cap & (ring_cap - 1)) != 0) {
         throw std::invalid_argument("dflash_context_kv_write: ring_cap must be power of 2");
     }
     dflash_context_kv_write_kernel<<<dim3(unsigned(T), 2 * kDflashKvHeads), 64, 0, stream>>>(
-        kv_raw, k_norm_w, pos0_dev, valid_count_dev, pos0_host, ring_cap - 1, eps, k_ring, v_ring);
+        kv_raw, k_norm_w, pos0_dev, valid_count_dev, pos0_host, ring_cap - 1, eps, k_ring, v_ring,
+        single_slot, static_cast<std::int64_t>(slot_stride_elems));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_context_kv_write_batched(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
+                                     const std::int32_t* positions, const std::int32_t* slot_ids,
+                                     std::int32_t B, std::int32_t ring_cap,
+                                     std::size_t slot_stride_elems, float eps,
+                                     __nv_bfloat16* k_ring_base, __nv_bfloat16* v_ring_base,
+                                     cudaStream_t stream) {
+    if (B <= 0) return;
+    if ((ring_cap & (ring_cap - 1)) != 0) {
+        throw std::invalid_argument("dflash_context_kv_write_batched: ring_cap must be power of 2");
+    }
+    dflash_context_kv_write_batched_kernel<<<dim3(unsigned(B), 2 * kDflashKvHeads), 64, 0, stream>>>(
+        kv_raw, k_norm_w, positions, slot_ids, ring_cap - 1,
+        static_cast<std::int64_t>(slot_stride_elems), eps, k_ring_base, v_ring_base);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1066,13 +1145,14 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                           const __nv_bfloat16* v_ring, const std::int32_t* frontier_dev,
                           std::int32_t B, std::int32_t sliding_window, std::int32_t ring_cap,
                           bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, const std::int32_t* single_slot,
+                          std::size_t slot_stride_elems) {
     if ((ring_cap & (ring_cap - 1)) != 0) {
         throw std::invalid_argument("dflash_swa_attention: ring_cap must be power of 2");
     }
     dflash_swa_split_kernel<<<dim3(kDflashAttnSplits, kDflashKvHeads, 4), 256, 0, stream>>>(
         q, k_block, v_block, k_ring, v_ring, frontier_dev, B, sliding_window, ring_cap - 1,
-        is_causal, split_ws);
+        is_causal, split_ws, single_slot, static_cast<std::int64_t>(slot_stride_elems));
     CUDA_CHECK(cudaGetLastError());
     dflash_swa_merge_kernel<<<dim3(kDflashQHeads, unsigned(B)), 32, 0, stream>>>(split_ws,
                                                                                  attn_out);

@@ -37,15 +37,21 @@ struct RuntimeAblation {
     uint64_t mlp_mask      = ~uint64_t(0);
 };
 
-enum class Pass : uint8_t { Prefill, Decode, Verify };
+enum class Pass : uint8_t { Prefill, Decode, Verify, BatchedDecode };
 
 struct StepIo {
-    int32_t T                = 0;
-    const int32_t* tokens    = nullptr;  // device [T]
-    const int32_t* positions = nullptr;  // device [T], consecutive
-    Pass pass                = Pass::Prefill;
-    // Prefill only: host copy of positions[T-1] (sizes the indexer score grid).
-    int32_t last_position    = 0;
+    int32_t T                  = 0;
+    const int32_t* tokens      = nullptr;  // device [T]
+    const int32_t* positions   = nullptr;  // device [T] (consecutive except BatchedDecode)
+    Pass pass                  = Pass::Prefill;
+    // Prefill only: host copy of positions[T-1] (sizes the indexer score grid) and host slot id.
+    int32_t last_position      = 0;
+    int32_t slot               = 0;
+    // Device slot routing for CUDA-graph-capturable single-slot (Decode/Verify) or BatchedDecode.
+    const int32_t* single_slot = nullptr;  // device [1]; nullptr => host `slot`
+    const int32_t* slot_ids    = nullptr;  // device [T] for BatchedDecode
+    // Paged QSA page table (tables == nullptr => identity mapping).
+    kernels::PageTableView page_table{};
 };
 
 struct ForwardContext {
@@ -103,13 +109,18 @@ public:
     // valid_count guard so only committed rows enter the sliding-window ring).
     void dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
                                     const int32_t* valid_count_dev, int32_t pos0_host,
-                                    cudaStream_t s);
+                                    cudaStream_t s, int32_t slot = 0,
+                                    const int32_t* single_slot = nullptr);
+    // Batched decode DFlash2 context KV materialization (B independent slots) so every slot's
+    // sliding-window KV ring stays exact across BatchedDecode -> B=1 DFlash2 transitions.
+    void dflash_context_materialize_batched(int32_t B, const int32_t* positions_dev,
+                                            const int32_t* slot_ids_dev, cudaStream_t s);
     // DFlash2 5-layer block-diffusion draft + candidate selector (writes 7 drafts + distributions).
     void dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_dev,
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
-                            cudaStream_t s);
+                            cudaStream_t s, const int32_t* single_slot = nullptr);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
     cudaStream_t fork_background(cudaStream_t s);

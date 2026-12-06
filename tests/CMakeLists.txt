@@ -45,3 +45,16 @@ target_link_libraries(test_tp2 PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME tp2 COMMAND test_tp2)
+
+add_executable(test_paged_parallel test_paged_parallel.cu)
+qwengine_internal_includes(test_paged_parallel)
+target_link_libraries(test_paged_parallel PRIVATE
+  qwengine_engine
+  qwengine_kernels_qsa
+  qwengine_kernels_gdn
+  qwengine_kernels_ple
+  qwengine_kernels_dflash
+  qwengine_kernels_head
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME paged_parallel COMMAND test_paged_parallel)

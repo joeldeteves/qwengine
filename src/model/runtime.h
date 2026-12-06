@@ -45,6 +45,7 @@ struct RuntimeOptions {
     int read_threads                 = 8;
     int tp_size                      = 1;
     std::array<int, 2> devices       = {0, 1};
+    int32_t max_parallel             = 1;
 };
 
 struct PrefillHooks {
@@ -68,6 +69,10 @@ public:
     [[nodiscard]] const RuntimeOptions& options() const noexcept { return options_; }
     [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
     [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
+    [[nodiscard]] int32_t max_parallel() const noexcept { return options_.max_parallel; }
+    [[nodiscard]] bool paged_mode() const noexcept { return paged_mode_; }
+    void set_paged_mode(bool enabled) noexcept { paged_mode_ = enabled; }
+    void set_slot_page_table(int32_t slot, std::span<const int32_t> pages);
     [[nodiscard]] int device(int rank = 0) const noexcept { return devices_[std::size_t(rank)]; }
     [[nodiscard]] kernels::P2pComm* comm() const noexcept { return comm_.get(); }
 
@@ -102,38 +107,61 @@ public:
         return ple_buf_.size() + (input_staging_ ? input_staging_->size() : 0);
     }
 
-    // New sequence: zero all state, position 0, n-gram history at sequence start.
+    // New sequence: zero all state across all slots, position 0, n-gram history at sequence start.
     void reset_sequence();
-    [[nodiscard]] int32_t position() const noexcept { return position_; }
-    [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
+    // Reset one slot's recurrent/ring state (GDN, PLE, QSA rings, DFlash2 ring), position, history.
+    void reset_slot(int32_t slot);
+    [[nodiscard]] int32_t position(int32_t slot = 0) const noexcept {
+        return position_[std::size_t(slot)];
+    }
+    [[nodiscard]] const io::NgramHistory& ngram_history(int32_t slot = 0) const noexcept {
+        return history_[std::size_t(slot)];
+    }
 
-    // Eager prefill of `tokens` at the current position (chunks of prefill_chunk). When MTP is
-    // enabled, the MTP layer runs over every prompt position whose next token is known.
+    // Eager prefill of `tokens` at the slot's current position (chunks of prefill_chunk). When MTP
+    // is enabled, the MTP layer runs over every prompt position whose next token is known.
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,
-                 std::optional<int32_t> next_token = std::nullopt);
-    [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
+                 std::optional<int32_t> next_token = std::nullopt, int32_t slot = 0);
+    // Run a single eager prefill chunk (size <= prefill_chunk) on `slot` for chunked prefill.
+    void prefill_one_chunk(std::span<const int32_t> tokens,
+                           std::optional<int32_t> next_token = std::nullopt,
+                           const PrefillHooks* hooks = nullptr, int32_t slot = 0);
+    [[nodiscard]] int32_t last_rows(int32_t slot = 0) const noexcept {
+        return last_rows_[std::size_t(slot)];
+    }
 
     // Next nonzero step sequence number (used by draft RNG).
     uint32_t next_seq();
 
     // Advance position/history after tokens were committed by a decode/verify step.
-    void commit(std::span<const int32_t> tokens);
+    void commit(std::span<const int32_t> tokens, int32_t slot = 0);
 
     // DFlash2 per-sequence recently-used out-of-draft-vocab token supplement (<= 512 ids).
-    void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {});
-    void note_dflash_tokens(std::span<const int32_t> tokens);
-    void sync_dflash_supplement(cudaStream_t s);
+    void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {}, int32_t slot = 0);
+    void note_dflash_tokens(std::span<const int32_t> tokens, int32_t slot = 0);
+    void sync_dflash_supplement(cudaStream_t s, int32_t slot = 0);
 
-    // Session snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings).
+    // Session/prefix snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings, DFlash2).
     [[nodiscard]] std::size_t snapshot_bytes() const;
-    void snapshot_to(void* host) const;
-    void restore_from(const void* host, int32_t position, const io::NgramHistory& history);
+    void snapshot_to(void* host, int32_t slot = 0) const;
+    void restore_from(const void* host, int32_t position, const io::NgramHistory& history,
+                      int32_t slot = 0);
 
     [[nodiscard]] std::string summary() const;
 
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                       const PrefillHooks* hooks);
+                       const PrefillHooks* hooks, int32_t slot);
+    void check_slot(int32_t slot) const;
+
+    struct DFlashSlotSupp {
+        std::vector<uint32_t> stamp;
+        uint32_t epoch = 1;
+        std::array<int32_t, kernels::kDflashMaxSupplement> ids{};
+        int32_t count     = 0;
+        int32_t write_pos = 0;
+        bool dirty        = true;
+    };
 
     RuntimeOptions options_;
     int tp_size_ = 1;
@@ -152,19 +180,16 @@ private:
     MappedHostBuffer ple_buf_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::array<std::unique_ptr<Forward>, 2> forward_{};
-    io::NgramHistory history_{};
-    int32_t position_  = 0;
-    int32_t last_rows_ = 0;
-    uint32_t seq_      = 0;
+    std::array<io::NgramHistory, dims::kMaxStepTokens> history_{};
+    std::array<int32_t, dims::kMaxStepTokens> position_{};
+    std::array<int32_t, dims::kMaxStepTokens> last_rows_{};
+    bool paged_mode_ = false;
+    uint32_t seq_    = 0;
 
-    // Host tracking for DFlash2 per-sequence supplement (only active when draft_head is built).
+    // Host tracking for DFlash2 per-slot supplement (only active when draft_head is built).
     std::vector<uint8_t> dflash_in_draft_vocab_;
-    std::vector<uint32_t> dflash_supp_stamp_;
-    uint32_t dflash_supp_epoch_ = 1;
-    std::array<int32_t, kernels::kDflashMaxSupplement> dflash_supp_ids_{};
-    int32_t dflash_supp_count_     = 0;
-    int32_t dflash_supp_write_pos_ = 0;
-    bool dflash_supp_dirty_        = true;
+    std::vector<DFlashSlotSupp> dflash_supp_;
+    int32_t dflash_supp_synced_slot_ = -1;
     std::unique_ptr<PinnedHostBuffer> dflash_supp_stage_;
 };
 

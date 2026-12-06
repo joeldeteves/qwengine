@@ -73,6 +73,36 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
     history[2 * kConvC + c] = x0;
 }
 
+// Batched decode (B independent slots, 1 token per slot): grid = (kConvChannels/64, B).
+template <int TP>
+__global__ void conv_decode_batched_kernel(const __nv_bfloat16* __restrict__ x,
+                                           const float* __restrict__ weight,
+                                           __nv_bfloat16* __restrict__ conv_states,
+                                           std::int32_t layer,
+                                           const std::int32_t* __restrict__ slot_ids,
+                                           __nv_bfloat16* __restrict__ out) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr std::int64_t kConvC = D::kConvChannels;
+    constexpr std::int64_t kXLd   = D::kQkvzLd;
+    pdl_trigger();
+    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    if (c >= kConvC) { return; }
+    const int token        = static_cast<int>(blockIdx.y);
+    const float4 w         = conv_weight(weight, c);
+    const std::int32_t sl  = pdl_load_settled(&slot_ids[token]);
+    __nv_bfloat16* history = conv_states + conv_history_offset<TP>(sl, layer);
+    const __nv_bfloat16 s0 = ld_bf16_cg(history + c);
+    const __nv_bfloat16 s1 = ld_bf16_cg(history + kConvC + c);
+    const __nv_bfloat16 s2 = ld_bf16_cg(history + 2 * kConvC + c);
+    pdl_wait();
+    const __nv_bfloat16 x0 = pdl_coherent(x)[static_cast<std::int64_t>(token) * kXLd + c];
+    out[static_cast<std::int64_t>(token) * kConvC + c] =
+        __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x0));
+    history[c]              = s1;
+    history[kConvC + c]     = s2;
+    history[2 * kConvC + c] = x0;
+}
+
 // T <= 16 verify columns from the selected slot's history; no state write. Zero-smem, zero-barrier
 // 1-thread-per-channel form: loads conv weight and 3 history taps once before pdl_wait(), then
 // streams T tokens through registers (4x less weight traffic, 2.5x fewer x loads vs 2D CTA).

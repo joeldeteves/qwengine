@@ -142,6 +142,13 @@ void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
                      std::int32_t layer, const GdnStepControl* control, __nv_bfloat16* conv_out,
                      cudaStream_t stream);
 
+// Batched decode (B independent slots, 1 token per slot): token b updates (slot_ids[b], layer) in
+// place. Bit-exact with B sequential gdn_conv_decode calls.
+void gdn_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnStatePool& pool, std::int32_t layer,
+                             const std::int32_t* slot_ids, std::int32_t tokens,
+                             __nv_bfloat16* conv_out, cudaStream_t stream);
+
 // T = 1..16 verify columns starting from (control->source_slot, layer); no state write. Writes
 // conv_out and the layer's conv record columns 0..T-1.
 void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
@@ -168,6 +175,13 @@ void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const f
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, __nv_bfloat16* core,
                           cudaStream_t stream);
+
+// Batched decode (B independent slots, 1 token per slot): token b updates (slot_ids[b], layer) in
+// place. Bit-exact with B sequential gdn_recurrent_decode calls.
+void gdn_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                                  const GdnStatePool& pool, std::int32_t layer,
+                                  const std::int32_t* slot_ids, std::int32_t tokens,
+                                  __nv_bfloat16* core, cudaStream_t stream);
 
 // T = 1..16 verify columns from (control->source_slot, layer); no state write. Column t's output
 // is bit-identical to t+1 sequential gdn_recurrent_decode steps. Writes the layer's key/value/

@@ -165,7 +165,7 @@ __device__ __forceinline__ std::int64_t record_column(std::int32_t layer, std::i
 // Staged form (decode T=1, verify record T<=16, fold). One CTA owns one value head and a 16-row
 // state tile (4 warps x 4 rows, each lane 4 key columns).
 
-enum class StagedMode { Decode, Record, Fold };
+enum class StagedMode { Decode, BatchedDecode, Record, Fold };
 
 struct StagedParams {
     // Decode/Record sources: q/k/v views with a shared row stride, g/beta [T][32/TP].
@@ -184,6 +184,7 @@ struct StagedParams {
     float* recurrent;
     __nv_bfloat16* conv_state;
     const GdnStepControl* control;
+    const std::int32_t* slot_ids;
     __nv_bfloat16* out;
     std::int32_t layer; // Decode/Record
     std::int32_t width;
@@ -293,6 +294,79 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
     const float attn_val = gdn_row_sums(partial, lane);
     if ((lane & 7) == 0) {
         p.out[static_cast<std::int64_t>(value_head) * kStateDim + dv_base + owned_row] =
+            __float2bfloat16(attn_val * kOutputScale);
+    }
+    store_state_tile(state, state_ptr, dv_base, dqk_base);
+}
+
+// Batched decode (B independent slots, 1 token per slot): grid = (kValueHeads, B, kStateTiles).
+// Arithmetic is identical to staged_decode_fast.
+template <int TP>
+__device__ __forceinline__ void staged_batched_decode_fast(const StagedParams& p, int tile,
+                                                           int token) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr int kVHeads          = D::kValueHeads;
+    const int lane                 = static_cast<int>(threadIdx.x);
+    const int warp                 = static_cast<int>(threadIdx.y);
+    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kVHeads);
+    const std::int32_t state_tile  = tile / kVHeads;
+    const std::uint32_t qk_head    = value_head / kGroup;
+    const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
+    const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
+    const std::uint32_t dqk_base   = static_cast<std::uint32_t>(lane * kQkPerLane);
+    const std::int64_t head_offset =
+        static_cast<std::int64_t>(value_head) * kStateDim * kStateDim;
+
+    pdl_trigger();
+    const std::int32_t src_slot = pdl_load_settled(&p.slot_ids[token]);
+    float* const state_ptr =
+        p.recurrent + state_layer_offset<TP>(src_slot, p.layer) + head_offset;
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile_cg(state, state_ptr, dv_base, dqk_base);
+    pdl_wait();
+
+    const std::int64_t qkv_off = static_cast<std::int64_t>(token) * p.qkv_ld;
+    const __nv_bfloat16* const k_ptr =
+        pdl_coherent(p.k) + qkv_off + static_cast<std::int64_t>(qk_head) * kStateDim;
+    const __nv_bfloat16* const q_ptr =
+        pdl_coherent(p.q) + qkv_off + static_cast<std::int64_t>(qk_head) * kStateDim;
+    const __nv_bfloat16* const v_ptr =
+        pdl_coherent(p.v) + qkv_off + static_cast<std::int64_t>(value_head) * kStateDim;
+    const RawQkLane key_lane   = load_raw_qk_lane(k_ptr, dqk_base);
+    const float key_factor     = head_l2_scale(lane_sumsq(key_lane.value), lane);
+    const RawQkLane query_lane = load_raw_qk_lane(q_ptr, dqk_base);
+    const float query_factor   = head_l2_scale(lane_sumsq(query_lane.value), lane);
+    const std::int64_t g_off   = static_cast<std::int64_t>(token) * kVHeads + value_head;
+    const float alpha          = expf(pdl_coherent(p.g)[g_off]);
+    const float beta           = pdl_coherent(p.beta)[g_off];
+
+    float key[kQkPerLane];
+#pragma unroll
+    for (int c = 0; c < kQkPerLane; ++c) { key[c] = key_lane.value[c] * key_factor; }
+
+    const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
+    float partial[kDvPerWarp];
+    row_partials(state, key, partial);
+    const float projection  = gdn_row_sums(partial, lane);
+    const float v_r         = __bfloat162float(v_ptr[dv_base + owned_row]);
+    const float owned_delta = gdn_delta(beta, v_r, alpha, projection);
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        const float delta = __shfl_sync(kFullWarpMask, owned_delta, r * 8);
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) {
+            state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
+        }
+    }
+
+    float query[kQkPerLane];
+#pragma unroll
+    for (int c = 0; c < kQkPerLane; ++c) { query[c] = query_lane.value[c] * query_factor; }
+    row_partials(state, query, partial);
+    const float attn_val = gdn_row_sums(partial, lane);
+    if ((lane & 7) == 0) {
+        p.out[static_cast<std::int64_t>(token) * D::kValueDim +
+              static_cast<std::int64_t>(value_head) * kStateDim + dv_base + owned_row] =
             __float2bfloat16(attn_val * kOutputScale);
     }
     store_state_tile(state, state_ptr, dv_base, dqk_base);
@@ -531,6 +605,11 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
     if constexpr (Mode == StagedMode::Decode) {
         const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
         staged_decode_fast<TP>(p, tile);
+        return;
+    }
+    if constexpr (Mode == StagedMode::BatchedDecode) {
+        const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
+        staged_batched_decode_fast<TP>(p, tile, static_cast<int>(blockIdx.y));
         return;
     }
     if constexpr (Mode == StagedMode::Record) {

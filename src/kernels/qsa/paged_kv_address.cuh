@@ -5,6 +5,8 @@
 // page p >> 6 at page offset p & 63. The PageMajor plane layout [page][head][64][Leading] is kept
 // so a real block table could be reintroduced by changing paged_kv_physical_page only.
 
+#include "kernels/qsa/qsa.h"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -19,6 +21,26 @@ static_assert(kPagedKVPageSize == (1 << kPagedKVPageShift));
 
 __device__ __forceinline__ std::int32_t paged_kv_physical_page(std::int32_t position) {
     return position >> kPagedKVPageShift;
+}
+
+__device__ __forceinline__ std::int32_t paged_kv_slot(PageTableView pt, int token) {
+    return pt.slot_ids ? pt.slot_ids[token] : (pt.single_slot ? *pt.single_slot : 0);
+}
+
+__device__ __forceinline__ const std::int32_t* paged_kv_slot_row(PageTableView pt, int token) {
+    if (!pt.tables) return nullptr;
+    const int slot = paged_kv_slot(pt, token);
+    return pt.tables + static_cast<std::int64_t>(slot) * pt.stride;
+}
+
+__device__ __forceinline__ std::int32_t paged_kv_resolve_row(const std::int32_t* pt_row,
+                                                             std::int32_t logical_page) {
+    return pt_row ? pt_row[logical_page] : logical_page;
+}
+
+__device__ __forceinline__ std::int32_t paged_kv_resolve(PageTableView pt, int token,
+                                                         std::int32_t logical_page) {
+    return paged_kv_resolve_row(paged_kv_slot_row(pt, token), logical_page);
 }
 
 template <int LeadingExtent, int HeadExtent>

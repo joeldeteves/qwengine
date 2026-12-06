@@ -90,7 +90,8 @@ __launch_bounds__(kWarps * 32) __global__
                                    std::uint8_t* __restrict__ cache_k,
                                    std::uint8_t* __restrict__ cache_v,
                                    __half* __restrict__ scale_k,
-                                   std::uint8_t* __restrict__ scale_v, std::int32_t tokens) {
+                                   std::uint8_t* __restrict__ scale_v, std::int32_t tokens,
+                                   PageTableView pt) {
     using G = qsa::KvGeometry<TP>;
     __shared__ float scratch[kWarps][qsa::kHeadDim];
     pdl_trigger();
@@ -101,13 +102,14 @@ __launch_bounds__(kWarps * 32) __global__
     const int kv_head  = unit % G::KVHeads;
     const int token    = unit / G::KVHeads;
     const int position = positions[token];
+    const int page     = paged_kv_resolve(pt, token, position >> kPagedKVPageShift);
     pdl_wait();
     append_k8v4_row<TP>(
         pdl_coherent(k) +
             (static_cast<std::int64_t>(token) * G::KVHeads + kv_head) * qsa::kHeadDim,
         pdl_coherent(v) + static_cast<std::int64_t>(token) * v_ld + kv_head * qsa::kHeadDim,
-        cache_k, cache_v, scale_k, scale_v, kv_head, paged_kv_physical_page(position),
-        position & kPagedKVPageMask, lane, scratch[warp]);
+        cache_k, cache_v, scale_k, scale_v, kv_head, page, position & kPagedKVPageMask, lane,
+        scratch[warp]);
 }
 
 template <int TP>
@@ -118,7 +120,7 @@ __launch_bounds__(kWarps * 32) __global__
                                    std::uint8_t* __restrict__ cache_k,
                                    std::uint8_t* __restrict__ cache_v,
                                    __half* __restrict__ scale_k, __half* __restrict__ scale_v,
-                                   std::int32_t tokens) {
+                                   std::int32_t tokens, PageTableView pt) {
     using G = qsa::KvGeometry<TP>;
     pdl_trigger();
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -128,7 +130,7 @@ __launch_bounds__(kWarps * 32) __global__
     const int kv_head  = unit % G::KVHeads;
     const int token    = unit / G::KVHeads;
     const int position = positions[token];
-    const int page     = paged_kv_physical_page(position);
+    const int page     = paged_kv_resolve(pt, token, position >> kPagedKVPageShift);
     const int offset   = position & kPagedKVPageMask;
     pdl_wait();
     append_fp8_row<TP>(
@@ -146,7 +148,8 @@ __launch_bounds__(kWarps * 32) __global__
                                    const __nv_bfloat16* __restrict__ v, std::int64_t v_ld,
                                    const std::int32_t* __restrict__ positions,
                                    __nv_bfloat16* __restrict__ cache_k,
-                                   __nv_bfloat16* __restrict__ cache_v, std::int32_t tokens) {
+                                   __nv_bfloat16* __restrict__ cache_v, std::int32_t tokens,
+                                   PageTableView pt) {
     using G = qsa::KvGeometry<TP>;
     pdl_trigger();
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -156,8 +159,9 @@ __launch_bounds__(kWarps * 32) __global__
     const int kv_head  = unit % G::KVHeads;
     const int token    = unit / G::KVHeads;
     const int position = positions[token];
-    const std::int64_t dst =
-        paged_kv_position_offset<qsa::kHeadDim, G::KVHeads>(kv_head, position, lane * 8);
+    const int page     = paged_kv_resolve(pt, token, position >> kPagedKVPageShift);
+    const std::int64_t dst = paged_kv_element_offset<qsa::kHeadDim, G::KVHeads>(
+        page, kv_head, position & kPagedKVPageMask, lane * 8);
     pdl_wait();
     const __nv_bfloat16* k_row =
         pdl_coherent(k) + (static_cast<std::int64_t>(token) * G::KVHeads + kv_head) * qsa::kHeadDim;
@@ -176,7 +180,7 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
     __nv_bfloat162* __restrict__ q_out, std::uint8_t* __restrict__ cache_k,
     std::uint8_t* __restrict__ cache_v, __half* __restrict__ scale_k,
-    __half* __restrict__ scale_v) {
+    __half* __restrict__ scale_v, PageTableView pt) {
     using G                           = qsa::KvGeometry<TP>;
     constexpr int kFusedUnitsPerToken = G::Heads + 2 * G::KVHeads;  // 20 (TP1) / 10 (TP2)
     __shared__ __nv_bfloat162 s_k[kFusedHeadPairs];
@@ -189,7 +193,7 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     if (sub >= G::Heads + G::KVHeads) {
         const int kv_head  = sub - (G::Heads + G::KVHeads);
         const int position = pdl_load_settled(&positions[token]);
-        const int page     = paged_kv_physical_page(position);
+        const int page     = paged_kv_resolve(pt, token, position >> kPagedKVPageShift);
         const int offset   = position & kPagedKVPageMask;
         pdl_wait();
         const __nv_bfloat16* v_row = pdl_coherent(qkv) +
@@ -253,8 +257,9 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
 #pragma unroll
         for (int step = 0; step < 4; ++step) s_k[lane + step * kWarpSize] = out[step];
         __syncwarp();
+        const int page = paged_kv_resolve(pt, token, position >> kPagedKVPageShift);
         append_fp8_row<TP>(reinterpret_cast<const __nv_bfloat16*>(s_k), cache_k, scale_k, kv_head,
-                           paged_kv_physical_page(position), position & kPagedKVPageMask, lane);
+                           page, position & kPagedKVPageMask, lane);
     }
 }
 
@@ -265,7 +270,8 @@ std::size_t pages_for(std::int32_t capacity_tokens) {
 
 template <int TP>
 void launch_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
-                      int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream) {
+                      int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream,
+                      PageTableView pt) {
     using G         = qsa::KvGeometry<TP>;
     const int units = tokens * G::KVHeads;
     const int grid  = (units + kWarps - 1) / kWarps;
@@ -274,17 +280,17 @@ void launch_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __n
                               stream, k, v, v_ld, positions, static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v),
                               static_cast<__half*>(cache.k_scale),
-                              static_cast<std::uint8_t*>(cache.v_scale), tokens));
+                              static_cast<std::uint8_t*>(cache.v_scale), tokens, pt));
     } else if (cache.format == QsaKvFormat::K8V8) {
         CUDA_CHECK(pdl_launch(qsa_kv_append_k8v8_kernel<TP>, dim3(grid), dim3(kWarps * 32), 0,
                               stream, k, v, v_ld, positions, static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v),
                               static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale), tokens));
+                              static_cast<__half*>(cache.v_scale), tokens, pt));
     } else {
         CUDA_CHECK(pdl_launch(qsa_kv_append_bf16_kernel<TP>, dim3(grid), dim3(kWarps * 32), 0,
                               stream, k, v, v_ld, positions, static_cast<__nv_bfloat16*>(cache.k),
-                              static_cast<__nv_bfloat16*>(cache.v), tokens));
+                              static_cast<__nv_bfloat16*>(cache.v), tokens, pt));
     }
 }
 
@@ -292,7 +298,7 @@ template <int TP>
 void launch_fused_qk_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                const float* q_norm, const float* k_norm, const int32_t* positions,
                                int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, PageTableView pt) {
     using G = qsa::KvGeometry<TP>;
     if (cache.format == QsaKvFormat::K8V8) {
         constexpr int kFusedUnitsPerToken = G::Heads + 2 * G::KVHeads;
@@ -303,11 +309,11 @@ void launch_fused_qk_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv
                               static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v),
                               static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale)));
+                              static_cast<__half*>(cache.v_scale), pt));
         return;
     }
     qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream, TP);
-    qsa_kv_append(cache, k_scratch, qkv + G::ValueCol, G::QkvLd, positions, tokens, stream);
+    qsa_kv_append(cache, k_scratch, qkv + G::ValueCol, G::QkvLd, positions, tokens, stream, pt);
 }
 
 }  // namespace
@@ -365,28 +371,29 @@ QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_to
 }
 
 void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
-                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream) {
+                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream,
+                   PageTableView pt) {
     require_tp(cache.tp);
     if (tokens <= 0) return;
     if (cache.tp == 1) {
-        launch_kv_append<1>(cache, k, v, v_ld, positions, tokens, stream);
+        launch_kv_append<1>(cache, k, v, v_ld, positions, tokens, stream, pt);
     } else {
-        launch_kv_append<2>(cache, k, v, v_ld, positions, tokens, stream);
+        launch_kv_append<2>(cache, k, v, v_ld, positions, tokens, stream, pt);
     }
 }
 
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, PageTableView pt) {
     require_tp(cache.tp);
     if (tokens <= 0) return;
     if (cache.tp == 1) {
         launch_fused_qk_kv_append<1>(cache, qkv, q_norm, k_norm, positions, tokens, q_out,
-                                     k_scratch, stream);
+                                     k_scratch, stream, pt);
     } else {
         launch_fused_qk_kv_append<2>(cache, qkv, q_norm, k_norm, positions, tokens, q_out,
-                                     k_scratch, stream);
+                                     k_scratch, stream, pt);
     }
 }
 

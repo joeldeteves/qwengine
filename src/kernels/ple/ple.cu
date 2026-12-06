@@ -162,11 +162,15 @@ __device__ __forceinline__ void bf16x8_to_float(const uint4& packed, float (&out
     }
 }
 
+inline constexpr std::int64_t kPleSlotElems =
+    static_cast<std::int64_t>(kPleConvState) * kStreamHidden;
+
 // Phase 2, one thread per (token, 8 channels): GV + silu(dilated conv over c), added to X.
 __launch_bounds__(kConvThreads) __global__
     void ple_conv_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
                          const __nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
-                         const float* gate_sig, std::int32_t T) {
+                         const float* gate_sig, std::int32_t T,
+                         const std::int32_t* single_slot) {
     pdl_wait();
     pdl_trigger();
     V        = pdl_coherent(V);
@@ -180,6 +184,9 @@ __launch_bounds__(kConvThreads) __global__
     const int s     = ch0 / kHidden;
     const int d0    = ch0 - s * kHidden;
 
+    const __nv_bfloat16* state_row =
+        conv_state + (single_slot ? static_cast<std::int64_t>(*single_slot) * kPleSlotElems : 0);
+
     const float sig = gate_sig[t * dims::kStreams + s];
     float v[8];
     bf16x8_to_float(*reinterpret_cast<const uint4*>(V + static_cast<std::int64_t>(t) * kHidden + d0),
@@ -191,7 +198,7 @@ __launch_bounds__(kConvThreads) __global__
         const int p              = t - kPleConvState + j * dims::kPleConvDilation;
         const __nv_bfloat16* src = p >= 0
                                        ? c_record + static_cast<std::int64_t>(p) * kStreamHidden
-                                       : conv_state + (kPleConvState + p) * kStreamHidden;
+                                       : state_row + (kPleConvState + p) * kStreamHidden;
         bf16x8_to_float(*reinterpret_cast<const uint4*>(src + ch0), taps[j]);
     }
 
@@ -211,10 +218,72 @@ __launch_bounds__(kConvThreads) __global__
     }
 }
 
+// Batched decode Phase 2 + in-place state shift for B independent sequence slots.
+__launch_bounds__(kConvThreads) __global__
+    void ple_conv_batched_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
+                                 __nv_bfloat16* conv_states, const std::int32_t* slot_ids,
+                                 const __nv_bfloat16* c_record, const float* gate_sig,
+                                 std::int32_t B) {
+    pdl_wait();
+    pdl_trigger();
+    V        = pdl_coherent(V);
+    c_record = pdl_coherent(c_record);
+    gate_sig = pdl_coherent(gate_sig);
+    const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<std::int64_t>(B) * kChunksPerToken) { return; }
+    const int b     = static_cast<int>(idx / kChunksPerToken);
+    const int chunk = static_cast<int>(idx - static_cast<std::int64_t>(b) * kChunksPerToken);
+    const int ch0   = chunk * 8;
+    const int s     = ch0 / kHidden;
+    const int d0    = ch0 - s * kHidden;
+
+    const std::int32_t slot  = slot_ids[b];
+    __nv_bfloat16* state_row = conv_states + static_cast<std::int64_t>(slot) * kPleSlotElems;
+    const uint4 c_cur =
+        *reinterpret_cast<const uint4*>(c_record + static_cast<std::int64_t>(b) * kStreamHidden + ch0);
+
+    const float sig = gate_sig[b * dims::kStreams + s];
+    float v[8];
+    bf16x8_to_float(*reinterpret_cast<const uint4*>(V + static_cast<std::int64_t>(b) * kHidden + d0),
+                    v);
+
+    float taps[dims::kPleConvTaps][8];
+#pragma unroll
+    for (int j = 0; j < dims::kPleConvTaps - 1; ++j) {
+        const uint4 raw =
+            *reinterpret_cast<const uint4*>(state_row + (j * dims::kPleConvDilation) * kStreamHidden + ch0);
+        bf16x8_to_float(raw, taps[j]);
+    }
+    bf16x8_to_float(c_cur, taps[dims::kPleConvTaps - 1]);
+
+    float* x         = X + static_cast<std::int64_t>(b) * kStreamHidden + ch0;
+    const float4* wv = reinterpret_cast<const float4*>(conv_weight) + ch0;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float4 wt = wv[e];
+        float acc       = 0.0f;
+        acc             = fmaf(wt.x, taps[0][e], acc);
+        acc             = fmaf(wt.y, taps[1][e], acc);
+        acc             = fmaf(wt.z, taps[2][e], acc);
+        acc             = fmaf(wt.w, taps[3][e], acc);
+        const float gv  = round_bf16(sig * v[e]);
+        const float act = acc / (1.0f + expf(-acc));
+        x[e] += gv + act;
+    }
+
+#pragma unroll
+    for (int i = 0; i < kPleConvState - 1; ++i) {
+        const uint4 nxt =
+            *reinterpret_cast<const uint4*>(state_row + (i + 1) * kStreamHidden + ch0);
+        *reinterpret_cast<uint4*>(state_row + i * kStreamHidden + ch0) = nxt;
+    }
+    *reinterpret_cast<uint4*>(state_row + (kPleConvState - 1) * kStreamHidden + ch0) = c_cur;
+}
+
 template <bool kDeviceCount>
 __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                                 const std::int32_t* n_commit, std::int32_t n_scalar,
-                                std::int32_t max_commit) {
+                                std::int32_t max_commit, const std::int32_t* single_slot) {
     pdl_wait();
     pdl_trigger();
     c_record = pdl_coherent(c_record);
@@ -224,17 +293,19 @@ __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* 
     int n = kDeviceCount ? *n_commit : n_scalar;
     n     = n < 0 ? 0 : (n > max_commit ? max_commit : n);
     if (n == 0) { return; }
+    __nv_bfloat16* state_row =
+        conv_state + (single_slot ? static_cast<std::int64_t>(*single_slot) * kPleSlotElems : 0);
     const int ch0 = chunk * 8;
 #pragma unroll
     for (int i = 0; i < kPleConvState; ++i) {
         const int j     = n + i;
         const uint4 val = j < kPleConvState
-                              ? *reinterpret_cast<const uint4*>(conv_state + j * kStreamHidden + ch0)
+                              ? *reinterpret_cast<const uint4*>(state_row + j * kStreamHidden + ch0)
                               : *reinterpret_cast<const uint4*>(
                                     c_record + static_cast<std::int64_t>(j - kPleConvState) *
                                                    kStreamHidden +
                                     ch0);
-        *reinterpret_cast<uint4*>(conv_state + i * kStreamHidden + ch0) = val;
+        *reinterpret_cast<uint4*>(state_row + i * kStreamHidden + ch0) = val;
     }
 }
 
@@ -261,7 +332,7 @@ std::size_t ple_mix_workspace_bytes(std::int32_t T) {
 void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
              __nv_bfloat16* conv_state, __nv_bfloat16* c_record, std::int32_t T,
              bool commit_state, void* workspace, std::size_t workspace_bytes,
-             cudaStream_t stream) {
+             cudaStream_t stream, const std::int32_t* single_slot) {
     if (T == 0) { return; }
     if (T < 0 || T > 65535) { throw std::invalid_argument("ple_mix: T must be in [0, 65535]"); }
     if (!commit_state && T > dims::kMaxStepTokens) {
@@ -278,21 +349,48 @@ void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const Ple
     CUDA_CHECK(pdl_launch(ple_conv_kernel,
                           dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads))),
                           dim3(kConvThreads), 0, stream, X, V, w.conv_weight, conv_state, c_record,
-                          gate_sig, T));
+                          gate_sig, T, single_slot));
     CUDA_CHECK(cudaGetLastError());
     if (commit_state) {
         CUDA_CHECK(pdl_launch(ple_fold_kernel<false>, dim3(div_up(kChunksPerToken, kFoldThreads)),
                               dim3(kFoldThreads), 0, stream, conv_state, c_record,
-                              static_cast<const std::int32_t*>(nullptr), T, T));
+                              static_cast<const std::int32_t*>(nullptr), T, T, single_slot));
         CUDA_CHECK(cudaGetLastError());
     }
 }
 
+void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                     const PleMixWeights& w, __nv_bfloat16* conv_states,
+                     const std::int32_t* slot_ids, __nv_bfloat16* c_record, std::int32_t B,
+                     void* workspace, std::size_t workspace_bytes, cudaStream_t stream) {
+    if (B == 0) { return; }
+    if (B < 0 || B > dims::kMaxStepTokens) {
+        throw std::invalid_argument("ple_mix_batched: B must be in [0, kMaxStepTokens]");
+    }
+    if (slot_ids == nullptr) {
+        throw std::invalid_argument("ple_mix_batched: slot_ids must be non-null");
+    }
+    if (workspace_bytes < ple_mix_workspace_bytes(B)) {
+        throw std::invalid_argument("ple_mix_batched: workspace too small");
+    }
+    auto* gate_sig = static_cast<float*>(workspace);
+    CUDA_CHECK(pdl_launch(ple_gate_kernel, dim3(dims::kStreams, static_cast<unsigned int>(B)),
+                          dim3(kMixThreads), 0, stream, X, K, V, w, c_record, gate_sig));
+    CUDA_CHECK(cudaGetLastError());
+    const std::int64_t items = static_cast<std::int64_t>(B) * kChunksPerToken;
+    CUDA_CHECK(pdl_launch(ple_conv_batched_kernel,
+                          dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads))),
+                          dim3(kConvThreads), 0, stream, X, V, w.conv_weight, conv_states, slot_ids,
+                          c_record, gate_sig, B));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
-              const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream) {
+              const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream,
+              const std::int32_t* single_slot) {
     CUDA_CHECK(pdl_launch(ple_fold_kernel<true>, dim3(div_up(kChunksPerToken, kFoldThreads)),
                           dim3(kFoldThreads), 0, stream, conv_state, c_record, n_commit, 0,
-                          max_commit));
+                          max_commit, single_slot));
     CUDA_CHECK(cudaGetLastError());
 }
 

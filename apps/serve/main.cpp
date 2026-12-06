@@ -53,10 +53,12 @@ int main(int argc, char** argv) {
         const qwengine::LoadSummary load       = service.load_summary();
         const qwengine::MemorySummary memory   = service.memory_summary();
         constexpr double kGiB = double(1ull << 30);
-        logger->info("engine ready: {} ({:.1f} s), VRAM {:.2f} GiB weights + {:.2f} GiB state/ws",
-                     load.model_name, load.load_seconds,
-                     double(memory.dense_weight_bytes + memory.expert_weight_bytes) / kGiB,
-                     double(memory.state_bytes + memory.workspace_bytes) / kGiB);
+        logger->info(
+            "engine ready: {} ({:.1f} s), tp={} parallel={} ctx={}, VRAM {:.2f} GiB weights + {:.2f} GiB state/ws",
+            load.model_name, load.load_seconds, memory.tp_size, memory.max_parallel,
+            memory.max_context,
+            double(memory.dense_weight_bytes + memory.expert_weight_bytes) / kGiB,
+            double(memory.state_bytes + memory.workspace_bytes) / kGiB);
 
         using Clock          = std::chrono::steady_clock;
         const auto warmup_t0 = Clock::now();

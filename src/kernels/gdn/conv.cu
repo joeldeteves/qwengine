@@ -49,6 +49,18 @@ void launch_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const Gd
 }
 
 template <int TP>
+void launch_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
+                                const GdnStatePool& pool, std::int32_t layer,
+                                const std::int32_t* slot_ids, std::int32_t tokens,
+                                __nv_bfloat16* conv_out, cudaStream_t stream) {
+    using D = gdn_dims::Sharded<TP>;
+    CUDA_CHECK(pdl_launch(gdn::conv_decode_batched_kernel<TP>,
+                          dim3(D::kConvChannels / kDecodeThreads, static_cast<unsigned>(tokens)),
+                          dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer, slot_ids,
+                          conv_out));
+}
+
+template <int TP>
 void launch_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
                         std::int32_t layer, const GdnStepControl* control,
                         const GdnRecords& records, std::int32_t tokens, __nv_bfloat16* conv_out,
@@ -102,6 +114,24 @@ void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
         launch_conv_decode<1>(qkvz, conv_w, pool, layer, control, conv_out, stream);
     } else {
         launch_conv_decode<2>(qkvz, conv_w, pool, layer, control, conv_out, stream);
+    }
+}
+
+void gdn_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnStatePool& pool, std::int32_t layer,
+                             const std::int32_t* slot_ids, std::int32_t tokens,
+                             __nv_bfloat16* conv_out, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_conv_decode_batched";
+    if (tokens <= 0) return;
+    require_common(qkvz, conv_w, conv_out, kOp);
+    require(pool.tp == 1 || pool.tp == 2, kOp, "tp must be 1 or 2");
+    require(aligned(pool.conv, 4) && pool.slots > 0, kOp, "invalid state pool");
+    require(layer >= 0 && layer < gdn_dims::kLayers, kOp, "layer out of range");
+    require(slot_ids != nullptr, kOp, "invalid slot_ids pointer");
+    if (pool.tp == 1) {
+        launch_conv_decode_batched<1>(qkvz, conv_w, pool, layer, slot_ids, tokens, conv_out, stream);
+    } else {
+        launch_conv_decode_batched<2>(qkvz, conv_w, pool, layer, slot_ids, tokens, conv_out, stream);
     }
 }
 

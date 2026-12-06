@@ -31,11 +31,12 @@ struct DraftArgs {
 
 __launch_bounds__(kSamplerBlock) __global__
     void sampling_partial_topk_kernel(const float* logits, const SamplingConfig* cfg_ptr,
-                                      std::int32_t token_domain, std::int32_t physical_rows,
-                                      SamplingWorkspace workspace, DraftArgs draft) {
+                                      const std::int32_t* slot_ids, std::int32_t token_domain,
+                                      std::int32_t physical_rows, SamplingWorkspace workspace,
+                                      DraftArgs draft) {
     const int col            = static_cast<int>(blockIdx.y);
     const int partial        = static_cast<int>(blockIdx.x);
-    const SamplingConfig cfg = *cfg_ptr;
+    const SamplingConfig cfg = slot_ids ? cfg_ptr[slot_ids[col]] : *cfg_ptr;
     if (partial == 0 && threadIdx.x == 0) { workspace.group_done[col] = 0; }
 
     __shared__ typename SamplingPartialSort::TempStorage sort_storage;
@@ -86,13 +87,14 @@ __launch_bounds__(kSamplerBlock) __global__
 }
 
 __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sample_kernel(
-    std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* logical_positions,
-    std::int32_t purpose, std::int32_t token_domain, std::int32_t partial_blocks,
-    std::int32_t group_count, SamplingWorkspace workspace, DraftArgs draft) {
+    std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* slot_ids,
+    const std::int32_t* logical_positions, std::int32_t purpose, std::int32_t token_domain,
+    std::int32_t partial_blocks, std::int32_t group_count, SamplingWorkspace workspace,
+    DraftArgs draft) {
     const int group          = static_cast<int>(blockIdx.x);
     const int col            = static_cast<int>(blockIdx.y);
     const int tid            = threadIdx.x;
-    const SamplingConfig cfg = *cfg_ptr;
+    const SamplingConfig cfg = slot_ids ? cfg_ptr[slot_ids[col]] : *cfg_ptr;
     __shared__ typename SamplingGroupSort::TempStorage sort_storage;
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
@@ -267,9 +269,10 @@ namespace {
 
 void launch_sample(const float* logits, std::int32_t T, std::int32_t token_domain,
                    std::int32_t row_stride, const SamplingConfig* config,
-                   const std::int32_t* positions, std::int32_t purpose, std::int32_t* out,
-                   const DraftArgs& draft, void* workspace, std::size_t workspace_bytes,
-                   cudaStream_t stream, const char* what) {
+                   const std::int32_t* slot_ids, const std::int32_t* positions,
+                   std::int32_t purpose, std::int32_t* out, const DraftArgs& draft,
+                   void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
+                   const char* what) {
     check_route(token_domain, T, what);
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, T);
     if (workspace_bytes < layout.bytes) {
@@ -281,11 +284,12 @@ void launch_sample(const float* logits, std::int32_t T, std::int32_t token_domai
     const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
                             static_cast<unsigned int>(T));
     sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
-        logits, config, token_domain, row_stride, scratch, draft);
+        logits, config, slot_ids, token_domain, row_stride, scratch, draft);
     CUDA_CHECK(cudaGetLastError());
     const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(T));
     sampling_group_finalize_sample_kernel<<<group_grid, kSamplerGroupBlock, 0, stream>>>(
-        out, config, positions, purpose, token_domain, partial_blocks, groups, scratch, draft);
+        out, config, slot_ids, positions, purpose, token_domain, partial_blocks, groups, scratch,
+        draft);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -296,8 +300,20 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes,
             cudaStream_t stream) {
     if (T == 0) { return; }
-    launch_sample(logits, T, token_domain, dims::kVocab, config, positions, purpose, out, DraftArgs{},
-                  workspace, workspace_bytes, stream, "sample");
+    launch_sample(logits, T, token_domain, dims::kVocab, config, nullptr, positions, purpose, out,
+                  DraftArgs{}, workspace, workspace_bytes, stream, "sample");
+}
+
+void sample_batched(const float* logits, std::int32_t B, std::int32_t token_domain,
+                    const SamplingConfig* configs, const std::int32_t* slot_ids,
+                    const std::int32_t* positions, std::int32_t purpose, std::int32_t* out,
+                    void* workspace, std::size_t workspace_bytes, cudaStream_t stream) {
+    if (B == 0) { return; }
+    if (slot_ids == nullptr) {
+        throw std::invalid_argument("sample_batched: slot_ids must be non-null");
+    }
+    launch_sample(logits, B, token_domain, dims::kVocab, configs, slot_ids, positions, purpose, out,
+                  DraftArgs{}, workspace, workspace_bytes, stream, "sample_batched");
 }
 
 void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_domain,
@@ -318,8 +334,9 @@ void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_do
     draft.draw            = draw;
     draft.dist            = dist;
     draft.count_tokens    = 0;
-    launch_sample(logits, rows, token_domain, row_stride, config, positions, kSamplePurposeDraft, out,
-                  draft, workspace, workspace_bytes, stream, "sample_drafts");
+    launch_sample(logits, rows, token_domain, row_stride, config, nullptr, positions,
+                  kSamplePurposeDraft, out, draft, workspace, workspace_bytes, stream,
+                  "sample_drafts");
 }
 
 void increment_token_counts(const std::int32_t* token_ids, std::int32_t count,

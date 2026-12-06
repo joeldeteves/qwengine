@@ -84,6 +84,9 @@ struct EngineOptions {
     int tp_size                        = 1;
     std::array<int, 2> devices         = {0, 1};
     std::uint32_t max_context          = 131072;
+    std::uint32_t max_parallel         = 1;  // concurrent sequence slots (1..8)
+    // Minimum concurrent decoding slots to enter batched decode (0 = auto: 2; or 2..8).
+    std::uint32_t batch_min            = 0;
     std::uint32_t max_pending_requests = 8;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 4096;
@@ -482,7 +485,10 @@ struct GenerationResult {
 struct MemorySummary {
     int device                       = 0;
     int tp_size                      = 1;
+    std::uint32_t max_parallel       = 1;
     std::uint32_t max_context        = 0;
+    std::uint32_t kv_pages_total     = 0;
+    std::uint32_t kv_pages_active    = 0;
     KvCacheStorage kv_cache          = KvCacheStorage::K8V8;
     std::size_t device_total_bytes   = 0;
     std::size_t device_free_at_start = 0;
@@ -518,10 +524,13 @@ struct RuntimeStats {
     double accepted_tokens_per_round_mtp     = 0.0;
     double accepted_tokens_per_round_lookup  = 0.0;
     // PLE n-gram table lookups served from host RAM/mmap.
-    std::uint64_t ple_lookups       = 0;
-    std::uint64_t snapshot_restores = 0;
-    std::uint32_t waiting_requests  = 0;
-    bool active_request             = false;
+    std::uint64_t ple_lookups          = 0;
+    std::uint64_t snapshot_restores    = 0;
+    std::uint64_t batched_decode_steps = 0;
+    std::uint64_t prefix_cache_hits    = 0;
+    std::uint32_t waiting_requests     = 0;
+    std::uint32_t active_requests      = 0;
+    bool active_request                = false;
 };
 
 // Engine construction failure caused by machine resources (VRAM, pinned/host RAM, files).
