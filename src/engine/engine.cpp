@@ -789,7 +789,7 @@ void Engine::Impl::publish_slot_output(ActiveSlot& s, text::PublishedOutput outp
 }
 
 void Engine::Impl::push_slot_timing(ActiveSlot& s) {
-    if (!s.rq->streaming() || !s.rq->observation.live_timings) return;
+    if (!s.rq->streaming() || !s.rq->observation.live_timings || s.generated.empty()) return;
     Event e;
     e.kind   = Event::Kind::Timing;
     e.timing = GenerationTimingObservation{static_cast<std::uint32_t>(s.generated.size()),
@@ -801,10 +801,10 @@ void Engine::Impl::push_slot_timing(ActiveSlot& s) {
 text::OutputDecision Engine::Impl::feed_slot(ActiveSlot& s, std::span<const TokenId> tokens) {
     const auto remaining          = static_cast<std::uint32_t>(s.effective - s.generated.size());
     text::OutputDecision decision = s.session.preview_model(tokens, remaining, s.limit_reason);
-    publish_slot_output(s, s.session.commit_preview());
     s.generated.insert(s.generated.end(), tokens.begin(),
                        tokens.begin() + static_cast<std::ptrdiff_t>(decision.accepted_tokens));
     push_slot_timing(s);
+    publish_slot_output(s, s.session.commit_preview());
     return decision;
 }
 
@@ -1163,9 +1163,9 @@ void Engine::Impl::apply_slot_control(ActiveSlot& s) {
         register_completed_pages(s, rt_->position(s.slot_id));
         const auto remaining = static_cast<std::uint32_t>(s.effective - s.generated.size());
         s.decision           = s.session.preview_control(control, remaining);
-        publish_slot_output(s, s.session.commit_preview());
         s.generated.insert(s.generated.end(), control.begin(), control.end());
         push_slot_timing(s);
+        publish_slot_output(s, s.session.commit_preview());
         s.anchor        = control.back();
         s.mtp_available = 0;
         if (s.decision.finished()) finalize_slot(s);
@@ -1610,7 +1610,7 @@ void Engine::Impl::process(RequestState& rq) {
     };
     Clock::time_point t_first{};
     const auto push_timing = [&] {
-        if (!rq.streaming() || !rq.observation.live_timings) return;
+        if (!rq.streaming() || !rq.observation.live_timings || generated.empty()) return;
         Event e;
         e.kind   = Event::Kind::Timing;
         e.timing = GenerationTimingObservation{static_cast<std::uint32_t>(generated.size()),
@@ -1621,10 +1621,10 @@ void Engine::Impl::process(RequestState& rq) {
     const auto feed = [&](std::span<const TokenId> tokens) {
         const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
         text::OutputDecision decision = session.preview_model(tokens, remaining, limit_reason);
-        publish(session.commit_preview());
         generated.insert(generated.end(), tokens.begin(),
                          tokens.begin() + static_cast<std::ptrdiff_t>(decision.accepted_tokens));
         push_timing();
+        publish(session.commit_preview());
         return decision;
     };
 
@@ -1741,9 +1741,9 @@ void Engine::Impl::process(RequestState& rq) {
                 push_decode_tag(control.size());
                 const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
                 decision             = session.preview_control(control, remaining);
-                publish(session.commit_preview());
                 generated.insert(generated.end(), control.begin(), control.end());
                 push_timing();
+                publish(session.commit_preview());
                 anchor        = control.back();
                 mtp_available = 0;
                 continue;
