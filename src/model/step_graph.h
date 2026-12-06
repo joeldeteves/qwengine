@@ -72,7 +72,7 @@ class StepRunner {
   void check_slot(int32_t slot) const;
   void ensure_paged_mode_graphs();
   void enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool raw_greedy);
-  void enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft);
+  void enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool raw_greedy);
   void enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy);
   void enqueue_batched_rank0(int32_t B, cudaStream_t s);
   void enqueue_batched_rank1(int32_t B, cudaStream_t s);
@@ -104,9 +104,9 @@ class StepRunner {
   std::array<StepScratch*, 2> scratch_{nullptr, nullptr};
   StepDraftDists* dists_ = nullptr;
   StepDraftDists* slot_dists_ = nullptr;
-  kernels::SamplingConfig* config_dev_ = nullptr;
-  kernels::SamplingConfig* configs_dev_ = nullptr;
-  int32_t* token_counts_ = nullptr;
+  std::array<kernels::SamplingConfig*, 2> config_dev_{nullptr, nullptr};
+  std::array<kernels::SamplingConfig*, 2> configs_dev_{nullptr, nullptr};
+  std::array<int32_t*, 2> token_counts_{nullptr, nullptr};
   std::array<float*, 2> x_ar_{nullptr, nullptr};
   StepInDev* in_host_ = nullptr;
   StepOutDev* out_host_ = nullptr;

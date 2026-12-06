@@ -73,6 +73,21 @@ public:
     // Lightweight 1-CTA P2P barrier between rank 0 and rank 1 on `slot`.
     void barrier(int rank, int slot, cudaStream_t stream) const;
 
+    // Distributed TP2 logit argmax / top-20 reduction buffers (peer-accessible [16][20] u64 keys
+    // plus dedicated single-CTA release/acquire flag and sequence counters).
+    static constexpr int kLogitTopK    = 20;
+    static constexpr int kLogitMaxCols = 16;
+    [[nodiscard]] unsigned long long* logit_topk_recv(int rank) const noexcept {
+        return topk_recv_[rank];
+    }
+    [[nodiscard]] std::uint32_t* logit_topk_flag(int rank) const noexcept {
+        return topk_flag_[rank];
+    }
+    [[nodiscard]] std::uint32_t* logit_topk_seq(int rank) const noexcept {
+        return topk_seq_[rank];
+    }
+    void wait_logit_topk_rank0(cudaStream_t stream) const;
+
     // Returns total bytes allocated per GPU for planning / reporting.
     static std::size_t estimate_per_gpu_bytes(std::int32_t max_tokens) noexcept;
 
@@ -89,6 +104,9 @@ private:
     std::uint32_t* logit_seq_[2]     = {nullptr, nullptr};
     std::uint32_t* ctrl_flag_[2]     = {nullptr, nullptr};
     std::uint32_t* ctrl_seq_[2]      = {nullptr, nullptr};
+    unsigned long long* topk_recv_[2] = {nullptr, nullptr};
+    std::uint32_t* topk_flag_[2]      = {nullptr, nullptr};
+    std::uint32_t* topk_seq_[2]       = {nullptr, nullptr};
 };
 
 }  // namespace qwengine::kernels

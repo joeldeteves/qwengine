@@ -250,8 +250,11 @@ std::size_t P2pComm::estimate_per_gpu_bytes(std::int32_t max_tokens) noexcept {
     const std::size_t partial_bytes =
         align_up(static_cast<std::size_t>(max_tokens) * dims::kHidden * sizeof(float));
     const std::size_t ctrl_bytes = align_up(sizeof(std::uint32_t) * kMaxCtas);
+    const std::size_t topk_bytes =
+        align_up(sizeof(unsigned long long) * kLogitMaxCols * kLogitTopK);
     // 2 partial slots + 2 flag arrays + 2 seq arrays + logit_flag/seq + ctrl_flag/seq
-    return kSlots * partial_bytes + (2 * kSlots + 4) * ctrl_bytes;
+    // + topk_recv + topk_flag/seq
+    return kSlots * partial_bytes + (2 * kSlots + 6) * ctrl_bytes + topk_bytes;
 }
 
 P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
@@ -312,6 +315,12 @@ P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
         ctrl_flag_[r] = reinterpret_cast<std::uint32_t*>(p);
         p += ctrl_bytes;
         ctrl_seq_[r] = reinterpret_cast<std::uint32_t*>(p);
+        p += ctrl_bytes;
+        topk_recv_[r] = reinterpret_cast<unsigned long long*>(p);
+        p += align_up(sizeof(unsigned long long) * kLogitMaxCols * kLogitTopK);
+        topk_flag_[r] = reinterpret_cast<std::uint32_t*>(p);
+        p += ctrl_bytes;
+        topk_seq_[r] = reinterpret_cast<std::uint32_t*>(p);
         p += ctrl_bytes;
     }
 
@@ -397,6 +406,11 @@ void P2pComm::barrier(int rank, int slot, cudaStream_t stream) const {
     const int peer = 1 - rank;
     p2p_barrier_kernel<<<1, 32, 0, stream>>>(flags_[rank][slot], flags_[peer][slot],
                                              seq_[rank][slot]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void P2pComm::wait_logit_topk_rank0(cudaStream_t stream) const {
+    p2p_wait_bytes_rank1_kernel<<<1, 32, 0, stream>>>(topk_flag_[0], topk_seq_[0]);
     CUDA_CHECK(cudaGetLastError());
 }
 

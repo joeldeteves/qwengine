@@ -121,6 +121,38 @@ void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_do
                    std::int32_t overlay_len, std::int32_t* out, DraftDistribution* dist,
                    void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
+// Distributed TP2 logit reduction: rank 1 extracts exact penalty-adjusted top-20 (or argmax for
+// greedy slots) per column over its local shard [cols][shard_vocab] (global ids offset by
+// `vocab_offset`), posted-writes the <= 20 uint64_t order keys per column directly into
+// `peer_topk_dst`, and signals `peer_flag` using `local_seq`.
+void sample_shard_topk_push(const float* logits_shard, std::int32_t cols,
+                            std::int32_t shard_vocab, std::int32_t vocab_offset,
+                            std::int32_t full_vocab, const SamplingConfig* configs,
+                            const std::int32_t* slot_ids, const std::int32_t* drafts_overlay,
+                            const std::int32_t* current_extent, std::int32_t max_extent,
+                            void* workspace, std::size_t workspace_bytes,
+                            unsigned long long* peer_topk_dst, std::uint32_t* peer_flag,
+                            std::uint32_t* local_seq, cudaStream_t stream);
+
+// Distributed TP2 single-config sampling on rank 0: scans rank 0's shard [T][shard_vocab]
+// (vocab ids [0, shard_vocab)), waits for rank 1's posted top-20 keys in `peer_topk_src`,
+// merges to the exact global top-20, and draws identically to sample().
+void sample_tp2(const float* logits_shard, std::int32_t T, std::int32_t shard_vocab,
+                std::int32_t full_vocab, const SamplingConfig* config,
+                const std::int32_t* positions, std::int32_t purpose, std::int32_t* out,
+                void* workspace, std::size_t workspace_bytes,
+                const unsigned long long* peer_topk_src, const std::uint32_t* local_flag,
+                std::uint32_t* local_seq, cudaStream_t stream);
+
+// Distributed TP2 batched sampling on rank 0 (per-column config via configs[slot_ids[b]]).
+void sample_batched_tp2(const float* logits_shard, std::int32_t B, std::int32_t shard_vocab,
+                        std::int32_t full_vocab, const SamplingConfig* configs,
+                        const std::int32_t* slot_ids, const std::int32_t* positions,
+                        std::int32_t purpose, std::int32_t* out, void* workspace,
+                        std::size_t workspace_bytes, const unsigned long long* peer_topk_src,
+                        const std::uint32_t* local_flag, std::uint32_t* local_seq,
+                        cudaStream_t stream);
+
 // token_counts[token_ids[i]] += 1 for i < count (device arrays).
 void increment_token_counts(const std::int32_t* token_ids, std::int32_t count,
                             std::int32_t* token_counts, cudaStream_t stream);
@@ -174,6 +206,20 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         std::int32_t* accepted, void* workspace, std::size_t workspace_bytes,
                         cudaStream_t stream, const DraftDistribution* draft_dist = nullptr,
                         const std::int32_t* draft_kind = nullptr);
+
+// Distributed TP2 speculative_accept on rank 0: scans rank 0's [k+1][shard_vocab] logits,
+// waits for rank 1's posted top-20 keys in `peer_topk_src`, merges to exact global top-20,
+// and executes exact greedy (penalized or raw) or stochastic speculative acceptance.
+void speculative_accept_tp2(const float* logits_shard, const std::int32_t* drafts,
+                            const std::int32_t* current_extent, std::int32_t k,
+                            std::int32_t shard_vocab, std::int32_t full_vocab,
+                            const SamplingConfig* config, std::int32_t* length,
+                            std::int32_t* anchor, std::int32_t* licensed_tokens,
+                            std::int32_t* licensed_count, std::int32_t* accepted, void* workspace,
+                            std::size_t workspace_bytes, const unsigned long long* peer_topk_src,
+                            const std::uint32_t* local_flag, std::uint32_t* local_seq,
+                            cudaStream_t stream, const DraftDistribution* draft_dist = nullptr,
+                            const std::int32_t* draft_kind = nullptr);
 
 /**
  * MTP round transition after acceptance (k = verify width - 1, A = clamp(*accepted, 0, k)):

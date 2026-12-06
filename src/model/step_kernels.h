@@ -69,6 +69,7 @@ struct alignas(16) StepScratch {
   int32_t accept_done;                    // fused greedy verify column barrier (reset to 0)
   int32_t argmax_done[kStepMaxTokens];    // fused greedy argmax CTA barrier (reset to 0)
   unsigned long long argmax_key[kStepMaxTokens];  // fused greedy argmax winning key (reset to 0)
+  unsigned long long local_key[kStepMaxTokens];   // TP2 rank-0 local shard winning key per col
 };
 
 // Device-resident distributions the MTP drafts were drawn from. next[i] belongs to
@@ -140,6 +141,40 @@ void step_greedy_verify_accept(const float* logits, int32_t T, int32_t vocab, co
                                kernels::GdnStepControl* gdn_control,
                                const kernels::SamplingConfig* config, bool do_mtp_transition,
                                cudaStream_t s);
+
+// Distributed TP2 raw-greedy shard argmax on rank 1: scans [T][shard_vocab] with global id offset
+// `vocab_offset`, posted-writes T winning uint64_t order keys to `peer_recv[0..T)`, and signals
+// `peer_flag` via `local_seq`.
+void step_greedy_shard_argmax_push(const float* logits_shard, int32_t T, int32_t shard_vocab,
+                                   int32_t vocab_offset, StepScratch* scratch,
+                                   unsigned long long* peer_recv, uint32_t* peer_flag,
+                                   uint32_t* local_seq, cudaStream_t s);
+
+// Distributed TP2 raw-greedy T=1 decode on rank 0: scans rank 0's [shard_vocab], waits for rank 1's
+// posted winning key in `peer_recv[0]`, merges, and finishes identically to step_greedy_decode_1.
+void step_greedy_decode_1_tp2(const float* logits_shard, int32_t shard_vocab, const StepInDev* in,
+                              StepOutDev* out, StepScratch* scratch,
+                              const kernels::SamplingConfig* config, bool do_mtp_transition,
+                              const unsigned long long* peer_recv, const uint32_t* local_flag,
+                              uint32_t* local_seq, cudaStream_t s);
+
+// Distributed TP2 raw-greedy T=2..8 verify+accept on rank 0: scans rank 0's [T][shard_vocab],
+// waits for rank 1's posted winning keys in `peer_recv[0..T)`, merges, and finishes identically
+// to step_greedy_verify_accept.
+void step_greedy_verify_accept_tp2(const float* logits_shard, int32_t T, int32_t shard_vocab,
+                                   const StepInDev* in, StepOutDev* out, StepScratch* scratch,
+                                   kernels::GdnStepControl* gdn_control,
+                                   const kernels::SamplingConfig* config, bool do_mtp_transition,
+                                   const unsigned long long* peer_recv, const uint32_t* local_flag,
+                                   uint32_t* local_seq, cudaStream_t s);
+
+// Mirrors emitted token_counts updates onto rank 1 so TP2 distributed top-K sampling sees exact
+// presence/frequency penalties on both shards.
+void step_sync_token_counts(const StepOutDev* out, const kernels::SamplingConfig* config,
+                            cudaStream_t s);
+void step_batched_sync_token_counts(const BatchedStepInDev* in, const BatchedStepOutDev* out,
+                                    int32_t B, const kernels::SamplingConfig* configs,
+                                    cudaStream_t s);
 
 // Fused raw-greedy draft argmax + optional hidden copy (src -> dst) + ar_advance in one launch
 // (replaces 2-launch sample_drafts + step_ar_advance).

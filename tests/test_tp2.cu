@@ -4,8 +4,10 @@
 #include "core/model_dims.h"
 #include "kernels/comm/p2p_comm.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/head/head.h"
 #include "kernels/moe/moe.h"
 #include "kernels/qsa/qsa.h"
+#include "model/step_kernels.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -750,12 +752,349 @@ void test_qsa_tp2_parity() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// 5. Distributed TP2 logit argmax & top-20 sampling/speculative parity against full-vocab reference
+void test_tp2_distributed_logits() {
+    using namespace qwengine::model;
+    constexpr int kHalf = dims::kVocab / 2;
+    constexpr int kV    = dims::kVocab;
+    constexpr int kT    = 8;
+
+    P2pComm comm({0, 1}, 64);
+    cudaStream_t s0 = nullptr, s1 = nullptr;
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> fdist(-8.0f, 8.0f);
+    std::vector<float> h_full(std::size_t(kT) * kV);
+    for (float& v : h_full) v = fdist(rng);
+
+    // Plant tricky peaks across both shards and an exact tie across the shard boundary!
+    h_full[0 * kV + (kHalf - 1)] = 15.0f;  // exact tie with kHalf -> lower id (kHalf - 1) must win
+    h_full[0 * kV + kHalf]       = 15.0f;
+    h_full[1 * kV + (kHalf + 7)] = 16.5f;  // clear upper-shard winner
+    h_full[2 * kV + 1234]        = 14.25f; // clear lower-shard winner
+    h_full[3 * kV + (kV - 1)]    = 17.0f;  // last vocab id winner
+    // Also plant close top-20 cluster split across both shards for every row
+    for (int r = 0; r < kT; ++r) {
+        for (int j = 0; j < 12; ++j) {
+            h_full[std::size_t(r) * kV + 100 + j * 13]        = 10.0f + float(j) * 0.25f;
+            h_full[std::size_t(r) * kV + kHalf + 200 + j * 17] = 10.1f + float(j) * 0.25f;
+        }
+    }
+
+    std::vector<float> h_lo(std::size_t(kT) * kHalf), h_hi(std::size_t(kT) * kHalf);
+    for (int r = 0; r < kT; ++r) {
+        std::memcpy(&h_lo[std::size_t(r) * kHalf], &h_full[std::size_t(r) * kV],
+                    std::size_t(kHalf) * sizeof(float));
+        std::memcpy(&h_hi[std::size_t(r) * kHalf], &h_full[std::size_t(r) * kV + kHalf],
+                    std::size_t(kHalf) * sizeof(float));
+    }
+
+    float *d_full0 = nullptr, *d_lo0 = nullptr, *d_hi1 = nullptr;
+    void *d_sws0 = nullptr, *d_aws0 = nullptr, *d_sws1 = nullptr, *d_aws1 = nullptr;
+    const std::size_t sws_bytes = sampling_workspace_bytes(kV, kT);
+    const std::size_t aws_bytes = speculative_accept_workspace_bytes(kV, kT - 1);
+
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMalloc(&d_full0, h_full.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_lo0, h_lo.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sws0, sws_bytes));
+    CUDA_CHECK(cudaMalloc(&d_aws0, aws_bytes));
+    CUDA_CHECK(cudaMemcpy(d_full0, h_full.data(), h_full.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_lo0, h_lo.data(), h_lo.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaMalloc(&d_hi1, h_hi.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sws1, sws_bytes));
+    CUDA_CHECK(cudaMalloc(&d_aws1, aws_bytes));
+    CUDA_CHECK(cudaMemcpy(d_hi1, h_hi.data(), h_hi.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    // --- 5a. Raw greedy T=1 & T=8 (+ 20x dual CUDA Graph replay) ---
+    StepInDev h_in{};
+    h_in.k      = kT - 1;
+    h_in.length = 100;
+    for (int i = 0; i < kT; ++i) h_in.positions[i] = 100 + i;
+    h_in.drafts[0] = kHalf - 1; // matches row 0 exact tie winner
+    h_in.drafts[1] = kHalf + 7; // matches row 1 upper-shard winner
+    h_in.drafts[2] = 99999;     // mismatch at row 2 -> accepted = 2, terminal = 1234
+
+    StepInDev* d_in0 = nullptr;
+    StepOutDev *d_out_ref = nullptr, *d_out_tp2 = nullptr;
+    StepScratch *d_scr0 = nullptr, *d_scr1 = nullptr;
+    GdnStepControl *d_gdn_ref = nullptr, *d_gdn_tp2 = nullptr;
+    SamplingConfig* d_cfg_raw = nullptr;
+
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMalloc(&d_in0, sizeof(StepInDev)));
+    CUDA_CHECK(cudaMalloc(&d_out_ref, sizeof(StepOutDev)));
+    CUDA_CHECK(cudaMalloc(&d_out_tp2, sizeof(StepOutDev)));
+    CUDA_CHECK(cudaMalloc(&d_scr0, sizeof(StepScratch)));
+    CUDA_CHECK(cudaMalloc(&d_gdn_ref, sizeof(GdnStepControl)));
+    CUDA_CHECK(cudaMalloc(&d_gdn_tp2, sizeof(GdnStepControl)));
+    CUDA_CHECK(cudaMalloc(&d_cfg_raw, sizeof(SamplingConfig)));
+    CUDA_CHECK(cudaMemcpy(d_in0, &h_in, sizeof(StepInDev), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_out_ref, 0, sizeof(StepOutDev)));
+    CUDA_CHECK(cudaMemset(d_out_tp2, 0, sizeof(StepOutDev)));
+    CUDA_CHECK(cudaMemset(d_scr0, 0, sizeof(StepScratch)));
+    CUDA_CHECK(cudaMemset(d_gdn_ref, 0, sizeof(GdnStepControl)));
+    CUDA_CHECK(cudaMemset(d_gdn_tp2, 0, sizeof(GdnStepControl)));
+    SamplingConfig raw_cfg{};
+    CUDA_CHECK(cudaMemcpy(d_cfg_raw, &raw_cfg, sizeof(SamplingConfig), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaMalloc(&d_scr1, sizeof(StepScratch)));
+    CUDA_CHECK(cudaMemset(d_scr1, 0, sizeof(StepScratch)));
+
+    // T=1 raw greedy
+    CUDA_CHECK(cudaSetDevice(0));
+    step_greedy_decode_1(d_full0, kV, d_in0, d_out_ref, d_scr0, d_cfg_raw, false, s0);
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+    CUDA_CHECK(cudaSetDevice(1));
+    step_greedy_shard_argmax_push(d_hi1, 1, kHalf, kHalf, d_scr1, comm.logit_topk_recv(0),
+                                  comm.logit_topk_flag(0), comm.logit_topk_seq(1), s1);
+    CUDA_CHECK(cudaSetDevice(0));
+    step_greedy_decode_1_tp2(d_lo0, kHalf, d_in0, d_out_tp2, d_scr0, d_cfg_raw, false,
+                             comm.logit_topk_recv(0), comm.logit_topk_flag(0),
+                             comm.logit_topk_seq(0), s0);
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaStreamSynchronize(s1));
+
+    StepOutDev h_out_ref{}, h_out_tp2{};
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMemcpy(&h_out_ref, d_out_ref, sizeof(StepOutDev), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&h_out_tp2, d_out_tp2, sizeof(StepOutDev), cudaMemcpyDeviceToHost));
+    require(h_out_ref.licensed[0] == kHalf - 1, "T=1 tie-break expected kHalf - 1");
+    require(std::memcmp(&h_out_ref, &h_out_tp2, sizeof(StepOutDev)) == 0,
+            "TP2 greedy_decode_1 mismatch vs full-vocab reference");
+
+    // T=8 raw greedy verify + 20x dual CUDA Graph replay
+    step_greedy_verify_accept(d_full0, kT, kV, d_in0, d_out_ref, d_scr0, d_gdn_ref, d_cfg_raw,
+                              false, s0);
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+
+    cudaGraph_t g0 = nullptr, g1 = nullptr;
+    cudaGraphExec_t ge0 = nullptr, ge1 = nullptr;
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaStreamBeginCapture(s0, cudaStreamCaptureModeRelaxed));
+    step_greedy_verify_accept_tp2(d_lo0, kT, kHalf, d_in0, d_out_tp2, d_scr0, d_gdn_tp2, d_cfg_raw,
+                                  false, comm.logit_topk_recv(0), comm.logit_topk_flag(0),
+                                  comm.logit_topk_seq(0), s0);
+    CUDA_CHECK(cudaStreamEndCapture(s0, &g0));
+    CUDA_CHECK(cudaGraphInstantiate(&ge0, g0, nullptr, nullptr, 0));
+
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaStreamBeginCapture(s1, cudaStreamCaptureModeRelaxed));
+    step_greedy_shard_argmax_push(d_hi1, kT, kHalf, kHalf, d_scr1, comm.logit_topk_recv(0),
+                                  comm.logit_topk_flag(0), comm.logit_topk_seq(1), s1);
+    CUDA_CHECK(cudaStreamEndCapture(s1, &g1));
+    CUDA_CHECK(cudaGraphInstantiate(&ge1, g1, nullptr, nullptr, 0));
+
+    for (int it = 0; it < 20; ++it) {
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaGraphLaunch(ge0, s0));
+        CUDA_CHECK(cudaSetDevice(1));
+        CUDA_CHECK(cudaGraphLaunch(ge1, s1));
+    }
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaStreamSynchronize(s1));
+
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMemcpy(&h_out_ref, d_out_ref, sizeof(StepOutDev), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&h_out_tp2, d_out_tp2, sizeof(StepOutDev), cudaMemcpyDeviceToHost));
+    require(h_out_ref.accepted == 2 && h_out_ref.anchor == 1234,
+            "T=8 greedy verify expected accepted=2 anchor=1234");
+    require(std::memcmp(&h_out_ref, &h_out_tp2, sizeof(StepOutDev)) == 0,
+            "TP2 greedy_verify_accept (CUDA Graph x20) mismatch vs full-vocab reference");
+    cudaGraphExecDestroy(ge0); cudaGraphDestroy(g0);
+    CUDA_CHECK(cudaSetDevice(1));
+    cudaGraphExecDestroy(ge1); cudaGraphDestroy(g1);
+
+    // --- 5b. Sampled + penalized heterogeneous sample_batched (B=4) & speculative_accept (T=8) ---
+    constexpr int kB = 4;
+    std::vector<int32_t> h_counts(std::size_t(kB) * kV, 0);
+    h_counts[1 * kV + (kHalf + 7)] = 3; // penalize upper-shard winner on slot 1
+    h_counts[2 * kV + 1234]        = 4; // penalize lower-shard winner on slot 2
+    h_counts[2 * kV + (kHalf + 200 + 11 * 17)] = 2;
+
+    int32_t *d_cnt_ref = nullptr, *d_cnt0 = nullptr, *d_cnt1 = nullptr;
+    SamplingConfig *d_cfgs_ref = nullptr, *d_cfgs0 = nullptr, *d_cfgs1 = nullptr;
+    int32_t *d_slots0 = nullptr, *d_slots1 = nullptr, *d_pos0 = nullptr;
+    int32_t *d_out_bref = nullptr, *d_out_btp2 = nullptr;
+
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMalloc(&d_cnt_ref, h_counts.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_cnt0, h_counts.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_cfgs_ref, kB * sizeof(SamplingConfig)));
+    CUDA_CHECK(cudaMalloc(&d_cfgs0, kB * sizeof(SamplingConfig)));
+    CUDA_CHECK(cudaMalloc(&d_slots0, kB * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_pos0, kB * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_out_bref, kB * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_out_btp2, kB * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_cnt_ref, h_counts.data(), h_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cnt0, h_counts.data(), h_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaMalloc(&d_cnt1, h_counts.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_cfgs1, kB * sizeof(SamplingConfig)));
+    CUDA_CHECK(cudaMalloc(&d_slots1, kB * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_cnt1, h_counts.data(), h_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    std::array<SamplingConfig, kB> cfgs_ref{}, cfgs0{}, cfgs1{};
+    // slot 0: raw greedy; slot 1: penalized greedy; slot 2: stochastic + penalties; slot 3: stochastic top_k=5
+    cfgs_ref[0] = {0.0f, 20, 1.0f, 0.0f, 0.0f, 0.0f, 11ull, d_cnt_ref + 0 * kV};
+    cfgs_ref[1] = {0.0f, 20, 1.0f, 0.0f, 2.0f, 1.5f, 22ull, d_cnt_ref + 1 * kV};
+    cfgs_ref[2] = {0.8f, 20, 0.9f, 0.05f, 1.0f, 0.5f, 33ull, d_cnt_ref + 2 * kV};
+    cfgs_ref[3] = {1.1f, 5, 0.95f, 0.0f, 0.0f, 0.0f, 44ull, d_cnt_ref + 3 * kV};
+    for (int i = 0; i < kB; ++i) {
+        cfgs0[i] = cfgs_ref[i]; cfgs0[i].token_counts = d_cnt0 + i * kV;
+        cfgs1[i] = cfgs_ref[i]; cfgs1[i].token_counts = d_cnt1 + i * kV;
+    }
+    int32_t h_slots[kB] = {0, 1, 2, 3};
+    int32_t h_pos[kB]   = {50, 60, 70, 80};
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMemcpy(d_cfgs_ref, cfgs_ref.data(), kB * sizeof(SamplingConfig), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cfgs0, cfgs0.data(), kB * sizeof(SamplingConfig), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_slots0, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos0, h_pos, sizeof(h_pos), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaMemcpy(d_cfgs1, cfgs1.data(), kB * sizeof(SamplingConfig), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_slots1, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK(cudaSetDevice(0));
+    sample_batched(d_full0, kB, kV, d_cfgs_ref, d_slots0, d_pos0, kSamplePurposeDecode,
+                   d_out_bref, d_sws0, sws_bytes, s0);
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+
+    CUDA_CHECK(cudaSetDevice(1));
+    sample_shard_topk_push(d_hi1, kB, kHalf, kHalf, kV, d_cfgs1, d_slots1, nullptr, nullptr, 0,
+                           d_sws1, sws_bytes, comm.logit_topk_recv(0), comm.logit_topk_flag(0),
+                           comm.logit_topk_seq(1), s1);
+    CUDA_CHECK(cudaSetDevice(0));
+    sample_batched_tp2(d_lo0, kB, kHalf, kV, d_cfgs0, d_slots0, d_pos0, kSamplePurposeDecode,
+                       d_out_btp2, d_sws0, sws_bytes, comm.logit_topk_recv(0),
+                       comm.logit_topk_flag(0), comm.logit_topk_seq(0), s0);
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaStreamSynchronize(s1));
+
+    int32_t got_bref[kB]{}, got_btp2[kB]{};
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMemcpy(got_bref, d_out_bref, sizeof(got_bref), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_btp2, d_out_btp2, sizeof(got_btp2), cudaMemcpyDeviceToHost));
+    for (int b = 0; b < kB; ++b) {
+        require(got_bref[b] == got_btp2[b], "TP2 sample_batched_tp2 mismatch vs full-vocab reference");
+    }
+
+    // --- 5c. Stochastic + penalized speculative_accept (T=8) ---
+    int32_t *d_drafts0 = nullptr, *d_drafts1 = nullptr, *d_ext0 = nullptr, *d_ext1 = nullptr;
+    int32_t *d_len_ref = nullptr, *d_len_tp2 = nullptr, *d_anc_ref = nullptr, *d_anc_tp2 = nullptr;
+    int32_t *d_lic_ref = nullptr, *d_lic_tp2 = nullptr, *d_cnt_lic_ref = nullptr, *d_cnt_lic_tp2 = nullptr;
+    int32_t *d_acc_ref = nullptr, *d_acc_tp2 = nullptr, *d_tgt_ref = nullptr;
+    int32_t h_drafts[kT - 1] = {kHalf - 1, kHalf + 7, 1234, kV - 1, 100 + 11 * 13, kHalf + 200 + 11 * 17, 42};
+    int32_t h_ext = kT - 1, h_len = 250;
+
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMalloc(&d_drafts0, sizeof(h_drafts)));
+    CUDA_CHECK(cudaMalloc(&d_ext0, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_len_ref, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_len_tp2, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_anc_ref, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_anc_tp2, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_lic_ref, kT * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_lic_tp2, kT * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_cnt_lic_ref, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_cnt_lic_tp2, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_acc_ref, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_acc_tp2, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_tgt_ref, kT * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_drafts0, h_drafts, sizeof(h_drafts), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ext0, &h_ext, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_len_ref, &h_len, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_len_tp2, &h_len, sizeof(int32_t), cudaMemcpyHostToDevice));
+    // Reset slot-2 counts identically on ref, rank0, rank1 before speculative_accept
+    CUDA_CHECK(cudaMemcpy(d_cnt_ref, h_counts.data(), h_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cnt0, h_counts.data(), h_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaMalloc(&d_drafts1, sizeof(h_drafts)));
+    CUDA_CHECK(cudaMalloc(&d_ext1, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_drafts1, h_drafts, sizeof(h_drafts), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ext1, &h_ext, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cnt1, h_counts.data(), h_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK(cudaSetDevice(0));
+    speculative_accept(d_tgt_ref, d_full0, d_drafts0, d_ext0, kT - 1, kV, d_cfgs_ref + 2,
+                       d_len_ref, d_anc_ref, d_lic_ref, d_cnt_lic_ref, d_acc_ref, d_aws0, aws_bytes,
+                       s0);
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+
+    CUDA_CHECK(cudaSetDevice(1));
+    sample_shard_topk_push(d_hi1, kT, kHalf, kHalf, kV, d_cfgs1 + 2, nullptr, d_drafts1, d_ext1,
+                           kT - 1, d_aws1, aws_bytes, comm.logit_topk_recv(0),
+                           comm.logit_topk_flag(0), comm.logit_topk_seq(1), s1);
+    CUDA_CHECK(cudaSetDevice(0));
+    speculative_accept_tp2(d_lo0, d_drafts0, d_ext0, kT - 1, kHalf, kV, d_cfgs0 + 2, d_len_tp2,
+                           d_anc_tp2, d_lic_tp2, d_cnt_lic_tp2, d_acc_tp2, d_aws0, aws_bytes,
+                           comm.logit_topk_recv(0), comm.logit_topk_flag(0),
+                           comm.logit_topk_seq(0), s0);
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+    CUDA_CHECK(cudaSetDevice(1));
+    CUDA_CHECK(cudaStreamSynchronize(s1));
+
+    int32_t len_r = 0, len_t = 0, anc_r = 0, anc_t = 0, n_r = 0, n_t = 0, acc_r = 0, acc_t = 0;
+    int32_t lic_r[kT]{}, lic_t[kT]{};
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMemcpy(&len_r, d_len_ref, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&len_t, d_len_tp2, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&anc_r, d_anc_ref, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&anc_t, d_anc_tp2, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&n_r, d_cnt_lic_ref, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&n_t, d_cnt_lic_tp2, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&acc_r, d_acc_ref, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&acc_t, d_acc_tp2, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(lic_r, d_lic_ref, sizeof(lic_r), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(lic_t, d_lic_tp2, sizeof(lic_t), cudaMemcpyDeviceToHost));
+    require(len_r == len_t && anc_r == anc_t && n_r == n_t && acc_r == acc_t &&
+                std::memcmp(lic_r, lic_t, sizeof(lic_r)) == 0,
+            "TP2 speculative_accept_tp2 mismatch vs full-vocab reference");
+
+    // Cleanup
+    CUDA_CHECK(cudaSetDevice(0));
+    cudaFree(d_full0); cudaFree(d_lo0); cudaFree(d_sws0); cudaFree(d_aws0);
+    cudaFree(d_in0); cudaFree(d_out_ref); cudaFree(d_out_tp2); cudaFree(d_scr0);
+    cudaFree(d_gdn_ref); cudaFree(d_gdn_tp2); cudaFree(d_cfg_raw);
+    cudaFree(d_cnt_ref); cudaFree(d_cnt0); cudaFree(d_cfgs_ref); cudaFree(d_cfgs0);
+    cudaFree(d_slots0); cudaFree(d_pos0); cudaFree(d_out_bref); cudaFree(d_out_btp2);
+    cudaFree(d_drafts0); cudaFree(d_ext0); cudaFree(d_len_ref); cudaFree(d_len_tp2);
+    cudaFree(d_anc_ref); cudaFree(d_anc_tp2); cudaFree(d_lic_ref); cudaFree(d_lic_tp2);
+    cudaFree(d_cnt_lic_ref); cudaFree(d_cnt_lic_tp2); cudaFree(d_acc_ref); cudaFree(d_acc_tp2);
+    cudaFree(d_tgt_ref);
+    cudaStreamDestroy(s0);
+
+    CUDA_CHECK(cudaSetDevice(1));
+    cudaFree(d_hi1); cudaFree(d_sws1); cudaFree(d_aws1); cudaFree(d_scr1);
+    cudaFree(d_cnt1); cudaFree(d_cfgs1); cudaFree(d_slots1);
+    cudaFree(d_drafts1); cudaFree(d_ext1);
+    cudaStreamDestroy(s1);
+    CUDA_CHECK(cudaSetDevice(0));
+
+    std::cout << "  TP2 distributed logits (greedy T=1/T=8 Graph x20 + batched B=4 + speculative T=8) bit-exact ok\n";
+}
+
 int main() {
     std::cout << "Running TP2 kernel & P2P tests...\n";
     if (has_two_p2p_gpus()) {
         test_p2p_comm();
+        test_tp2_distributed_logits();
     } else {
-        std::cout << "  [skip] P2pComm test requires >= 2 peer-accessible GPUs\n";
+        std::cout << "  [skip] P2pComm & distributed logit tests require >= 2 peer-accessible GPUs\n";
     }
     test_moe_tp2_parity();
     test_gdn_tp2_parity();

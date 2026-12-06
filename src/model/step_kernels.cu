@@ -180,9 +180,20 @@ __device__ __forceinline__ unsigned long long block_max_key_256(unsigned long lo
   return key;
 }
 
+__device__ __forceinline__ void step_st_release_sys(uint32_t* p, uint32_t v) {
+  asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ uint32_t step_ld_acquire_sys(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
 __device__ __forceinline__ unsigned long long scan_row_argmax_key(const float* row, int32_t vocab,
                                                                   int32_t block_idx,
-                                                                  int32_t num_blocks) {
+                                                                  int32_t num_blocks,
+                                                                  int32_t vocab_offset = 0) {
   unsigned long long best = 0ull;
   const int32_t vec_n = vocab >> 2;
   const float4* row4 = reinterpret_cast<const float4*>(row);
@@ -190,7 +201,7 @@ __device__ __forceinline__ unsigned long long scan_row_argmax_key(const float* r
   const int32_t stride = num_blocks * int32_t(blockDim.x);
   for (int32_t i = tid; i < vec_n; i += stride) {
     const float4 v = row4[i];
-    const int32_t base = i << 2;
+    const int32_t base = vocab_offset + (i << 2);
     const unsigned long long k0 = kernels::score_id_order_key(v.x, base);
     const unsigned long long k1 = kernels::score_id_order_key(v.y, base + 1);
     const unsigned long long k2 = kernels::score_id_order_key(v.z, base + 2);
@@ -203,7 +214,7 @@ __device__ __forceinline__ unsigned long long scan_row_argmax_key(const float* r
   if (block_idx == 0) {
     const int32_t tail = (vec_n << 2) + int32_t(threadIdx.x);
     if (tail < vocab) {
-      const unsigned long long kt = kernels::score_id_order_key(row[tail], tail);
+      const unsigned long long kt = kernels::score_id_order_key(row[tail], vocab_offset + tail);
       if (kt > best) best = kt;
     }
   }
@@ -299,6 +310,182 @@ __launch_bounds__(256) __global__
 #pragma unroll
         for (int32_t j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + a + 1 + j;
       }
+    }
+  }
+}
+
+__launch_bounds__(256) __global__
+    void greedy_shard_argmax_push_kernel(const float* __restrict__ logits_shard, int32_t T,
+                                         int32_t shard_vocab, int32_t vocab_offset,
+                                         StepScratch* __restrict__ scratch,
+                                         unsigned long long* __restrict__ peer_recv,
+                                         uint32_t* __restrict__ peer_flag,
+                                         uint32_t* __restrict__ local_seq) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
+  logits_shard = kernels::pdl_coherent(logits_shard);
+  const int32_t col = int32_t(blockIdx.y);
+  const float* row = logits_shard + std::size_t(col) * shard_vocab;
+  const unsigned long long best =
+      scan_row_argmax_key(row, shard_vocab, int32_t(blockIdx.x), int32_t(gridDim.x), vocab_offset);
+  if (threadIdx.x != 0) return;
+  atomicMax(&scratch->argmax_key[col], best);
+  __threadfence();
+  if (atomicAdd(&scratch->argmax_done[col], 1) + 1 == int32_t(gridDim.x)) {
+    const unsigned long long win = atomicExch(&scratch->argmax_key[col], 0ull);
+    scratch->argmax_done[col] = 0;
+    peer_recv[col] = win;
+    // Flush this CTA's peer write to system scope before advancing accept_done.
+    __threadfence_system();
+    if (atomicAdd(&scratch->accept_done, 1) + 1 == T) {
+      scratch->accept_done = 0;
+      __threadfence_system();
+      const uint32_t seq = local_seq[0] + 1u;
+      local_seq[0] = seq;
+      step_st_release_sys(peer_flag, seq);
+    }
+  }
+}
+
+__launch_bounds__(256) __global__
+    void greedy_decode_1_tp2_kernel(const float* __restrict__ logits_shard, int32_t shard_vocab,
+                                    const StepInDev* __restrict__ in, StepOutDev* __restrict__ out,
+                                    StepScratch* __restrict__ scratch,
+                                    const kernels::SamplingConfig* __restrict__ config,
+                                    int32_t do_mtp_transition,
+                                    const unsigned long long* __restrict__ peer_recv,
+                                    const uint32_t* __restrict__ local_flag,
+                                    uint32_t* __restrict__ local_seq) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
+  logits_shard = kernels::pdl_coherent(logits_shard);
+  in           = kernels::pdl_coherent(in);
+  const unsigned long long best =
+      scan_row_argmax_key(logits_shard, shard_vocab, int32_t(blockIdx.x), int32_t(gridDim.x), 0);
+  if (threadIdx.x != 0) return;
+  atomicMax(&scratch->argmax_key[0], best);
+  __threadfence();
+  if (atomicAdd(&scratch->argmax_done[0], 1) + 1 == int32_t(gridDim.x)) {
+    unsigned long long win = atomicExch(&scratch->argmax_key[0], 0ull);
+    scratch->argmax_done[0] = 0;
+    const uint32_t seq = local_seq[0] + 1u;
+    local_seq[0] = seq;
+    while (step_ld_acquire_sys(local_flag) < seq) {
+    }
+    const unsigned long long peer_win = peer_recv[0];
+    if (peer_win > win) win = peer_win;
+    const int32_t picked = kernels::id_from_order_key(win);
+    out->licensed[0] = picked;
+    out->licensed_count = 1;
+    out->accepted = 0;
+    out->anchor = picked;
+    out->length = in->length + 1;
+    if (config->token_counts != nullptr) atomicAdd(&config->token_counts[picked], 1);
+    if (do_mtp_transition) {
+      const int32_t p0 = in->positions[0];
+      scratch->alignment_ids[0] = picked;
+      scratch->bridge_pos = p0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + 1 + j;
+    }
+  }
+}
+
+__launch_bounds__(256) __global__
+    void greedy_verify_accept_tp2_kernel(const float* __restrict__ logits_shard, int32_t T,
+                                         int32_t shard_vocab, const StepInDev* __restrict__ in,
+                                         StepOutDev* __restrict__ out,
+                                         StepScratch* __restrict__ scratch,
+                                         kernels::GdnStepControl* __restrict__ gdn_control,
+                                         const kernels::SamplingConfig* __restrict__ config,
+                                         int32_t do_mtp_transition,
+                                         const unsigned long long* __restrict__ peer_recv,
+                                         const uint32_t* __restrict__ local_flag,
+                                         uint32_t* __restrict__ local_seq) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
+  logits_shard = kernels::pdl_coherent(logits_shard);
+  in           = kernels::pdl_coherent(in);
+  const int32_t col = int32_t(blockIdx.y);
+  const float* row = logits_shard + std::size_t(col) * shard_vocab;
+  const unsigned long long best =
+      scan_row_argmax_key(row, shard_vocab, int32_t(blockIdx.x), int32_t(gridDim.x), 0);
+  if (threadIdx.x != 0) return;
+  atomicMax(&scratch->argmax_key[col], best);
+  __threadfence();
+  if (atomicAdd(&scratch->argmax_done[col], 1) + 1 == int32_t(gridDim.x)) {
+    const unsigned long long win = atomicExch(&scratch->argmax_key[col], 0ull);
+    scratch->argmax_done[col] = 0;
+    scratch->local_key[col] = win;
+    __threadfence();
+    if (atomicAdd(&scratch->accept_done, 1) + 1 == T) {
+      __threadfence();
+      scratch->accept_done = 0;
+      const uint32_t seq = local_seq[0] + 1u;
+      local_seq[0] = seq;
+      while (step_ld_acquire_sys(local_flag) < seq) {
+      }
+      int32_t targets[kStepMaxTokens];
+      for (int32_t c = 0; c < T; ++c) {
+        const unsigned long long lo_k = __ldcg(&scratch->local_key[c]);
+        const unsigned long long hi_k = peer_recv[c];
+        const unsigned long long w_k  = hi_k > lo_k ? hi_k : lo_k;
+        const int32_t tid             = kernels::id_from_order_key(w_k);
+        targets[c]                    = tid;
+        out->target[c]                = tid;
+      }
+      const int32_t k = T - 1;
+      int32_t extent = in->k;
+      if (extent < 0) extent = 0;
+      if (extent > k) extent = k;
+      int32_t a = 0;
+      while (a < extent && targets[a] == in->drafts[a]) ++a;
+      const int32_t terminal = targets[a];
+      for (int32_t i = 0; i <= k; ++i) out->licensed[i] = 0;
+      for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
+      out->licensed[a] = terminal;
+      const int32_t produced = a + 1;
+      out->licensed_count = produced;
+      out->accepted = a;
+      out->anchor = terminal;
+      out->length = in->length + produced;
+      if (config->token_counts != nullptr) {
+        for (int32_t i = 0; i < produced; ++i) atomicAdd(&config->token_counts[out->licensed[i]], 1);
+      }
+      gdn_control->commit = produced;
+      if (do_mtp_transition) {
+        const int32_t p0 = in->positions[0];
+        for (int32_t j = 0; j < T; ++j) {
+          scratch->alignment_ids[j] = j < a ? in->tokens[j + 1] : terminal;
+        }
+        scratch->bridge_pos = p0 + a;
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + a + 1 + j;
+      }
+    }
+  }
+}
+
+__global__ void sync_token_counts_kernel(const StepOutDev* __restrict__ out,
+                                         const kernels::SamplingConfig* __restrict__ config) {
+  int32_t* counts = config->token_counts;
+  if (counts == nullptr) return;
+  const int32_t n = out->licensed_count;
+  const int32_t i = int32_t(threadIdx.x);
+  if (i < n) {
+    atomicAdd(&counts[out->licensed[i]], 1);
+  }
+}
+
+__global__ void batched_sync_token_counts_kernel(const BatchedStepInDev* __restrict__ in,
+                                                 const BatchedStepOutDev* __restrict__ out,
+                                                 int32_t B,
+                                                 const kernels::SamplingConfig* __restrict__ configs) {
+  const int32_t b = int32_t(threadIdx.x);
+  if (b < B) {
+    int32_t* counts = configs[in->slot_ids[b]].token_counts;
+    if (counts != nullptr) {
+      atomicAdd(&counts[out->sampled[b]], 1);
     }
   }
 }
@@ -604,6 +791,57 @@ void step_greedy_verify_accept(const float* logits, int32_t T, int32_t vocab, co
   CUDA_CHECK(kernels::pdl_launch(greedy_verify_accept_kernel, grid, dim3(256), 0, s, logits, T,
                                  vocab, in, out, scratch, gdn_control, config,
                                  do_mtp_transition ? 1 : 0));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_greedy_shard_argmax_push(const float* logits_shard, int32_t T, int32_t shard_vocab,
+                                   int32_t vocab_offset, StepScratch* scratch,
+                                   unsigned long long* peer_recv, uint32_t* peer_flag,
+                                   uint32_t* local_seq, cudaStream_t s) {
+  const int blocks = (T <= 1) ? 64 : (T <= 4 ? 32 : 16);
+  const dim3 grid(static_cast<unsigned int>(blocks), static_cast<unsigned int>(T));
+  CUDA_CHECK(kernels::pdl_launch(greedy_shard_argmax_push_kernel, grid, dim3(256), 0, s,
+                                 logits_shard, T, shard_vocab, vocab_offset, scratch, peer_recv,
+                                 peer_flag, local_seq));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_greedy_decode_1_tp2(const float* logits_shard, int32_t shard_vocab, const StepInDev* in,
+                              StepOutDev* out, StepScratch* scratch,
+                              const kernels::SamplingConfig* config, bool do_mtp_transition,
+                              const unsigned long long* peer_recv, const uint32_t* local_flag,
+                              uint32_t* local_seq, cudaStream_t s) {
+  CUDA_CHECK(kernels::pdl_launch(greedy_decode_1_tp2_kernel, dim3(64), dim3(256), 0, s,
+                                 logits_shard, shard_vocab, in, out, scratch, config,
+                                 do_mtp_transition ? 1 : 0, peer_recv, local_flag, local_seq));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_greedy_verify_accept_tp2(const float* logits_shard, int32_t T, int32_t shard_vocab,
+                                   const StepInDev* in, StepOutDev* out, StepScratch* scratch,
+                                   kernels::GdnStepControl* gdn_control,
+                                   const kernels::SamplingConfig* config, bool do_mtp_transition,
+                                   const unsigned long long* peer_recv, const uint32_t* local_flag,
+                                   uint32_t* local_seq, cudaStream_t s) {
+  const int blocks = (T <= 4) ? 32 : 16;
+  const dim3 grid(static_cast<unsigned int>(blocks), static_cast<unsigned int>(T));
+  CUDA_CHECK(kernels::pdl_launch(greedy_verify_accept_tp2_kernel, grid, dim3(256), 0, s,
+                                 logits_shard, T, shard_vocab, in, out, scratch, gdn_control,
+                                 config, do_mtp_transition ? 1 : 0, peer_recv, local_flag,
+                                 local_seq));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_sync_token_counts(const StepOutDev* out, const kernels::SamplingConfig* config,
+                            cudaStream_t s) {
+  sync_token_counts_kernel<<<1, 32, 0, s>>>(out, config);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batched_sync_token_counts(const BatchedStepInDev* in, const BatchedStepOutDev* out,
+                                    int32_t B, const kernels::SamplingConfig* configs,
+                                    cudaStream_t s) {
+  batched_sync_token_counts_kernel<<<1, 32, 0, s>>>(in, out, B, configs);
   CUDA_CHECK(cudaGetLastError());
 }
 

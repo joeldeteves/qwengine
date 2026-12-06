@@ -270,4 +270,73 @@ __device__ __forceinline__ int sampling_pick_residual(const int* cand_idx, const
     return picked;
 }
 
+// Fast exact descending 32-lane bitonic warp sort and top-20 merge (zero CUB overhead).
+__device__ __forceinline__ unsigned long long spec_warp_sort32_desc(unsigned long long v,
+                                                                    int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool asc = ((lane & size) != 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const unsigned long long o = __shfl_xor_sync(0xffffffffu, v, stride);
+            const bool lo_lane         = ((lane & stride) == 0);
+            const bool take_max        = (lo_lane != asc);
+            v                          = take_max ? (v > o ? v : o) : (v < o ? v : o);
+        }
+    }
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long
+spec_warp_merge_top20_from32(unsigned long long top20, unsigned long long in_key, int cap,
+                             int lane) {
+    const unsigned long long thresh = __shfl_sync(0xffffffffu, top20, cap - 1);
+    const unsigned int mask         = __ballot_sync(0xffffffffu, in_key > thresh);
+    if (mask == 0u) return top20;
+    if (mask & 0x00000FFFu) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 20) : 0);
+        top20 = spec_warp_sort32_desc((lane < 20) ? top20 : s, lane);
+    }
+    if (mask & 0x00FFF000u) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 8) : 0);
+        top20 = spec_warp_sort32_desc((lane < 20) ? top20 : s, lane);
+    }
+    if (mask & 0xFF000000u) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20 && lane < 28) ? (lane + 4) : 0);
+        top20 = spec_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? s : 0ull), lane);
+    }
+    return top20;
+}
+
+__device__ __forceinline__ unsigned long long spec_warp_merge_top20(unsigned long long top20,
+                                                                    unsigned long long cand20,
+                                                                    int lane) {
+    const unsigned long long lo12 =
+        __shfl_sync(0xffffffffu, cand20, (lane >= 20) ? (lane - 20) : 0);
+    top20 = spec_warp_sort32_desc((lane < 20) ? top20 : lo12, lane);
+    const unsigned long long hi8 =
+        __shfl_sync(0xffffffffu, cand20, (lane >= 20 && lane < 28) ? (lane - 8) : 0);
+    top20 = spec_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? hi8 : 0ull), lane);
+    return top20;
+}
+
+__device__ __forceinline__ void sampling_st_release_sys(std::uint32_t* p, std::uint32_t v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ std::uint32_t sampling_ld_acquire_sys(const std::uint32_t* p) {
+    std::uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+inline std::int32_t shard_topk_num_tiles(std::int32_t shard_vocab, std::int32_t cols) {
+    const std::int32_t max_tiles = sampler_partial_blocks(shard_vocab);
+    const std::int32_t target    = (cols <= 1) ? 64 : (cols <= 4 ? 32 : 16);
+    return max_tiles < target ? max_tiles : target;
+}
+
 } // namespace qwengine::kernels

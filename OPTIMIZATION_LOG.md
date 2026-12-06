@@ -87,3 +87,29 @@
 8. **Iter 8:** Adaptive DFlash2 Verification Width / Speculation Cost-Model Tuning (fix low-acceptance sampled regression)
 9. **Iter 9:** High-Precision Parity (`--dense bf16` DFlash2 fix + BF16 Tensor Core small-T + `--kv bf16` long-context audit)
 10. **Iter 10:** Continuous Batching (`B=2..8`) Optimization + Full Edge-Case & Stability Verification
+
+---
+
+## Iteration 1 — Distributed TP=2 Logit Argmax & Top-20 Reduction
+
+### Hypothesis & Design
+In TP=2 decode, verify, and batched decode (`logit_diagnostics == false`), `lm_head` is row-sharded `[0, 124160)` on GPU 0 and `[124160, 248320)` on GPU 1. Previously, `P2pComm::gather_logits_hi_f32` copied up to `8 × 124,160 × 4 B = 3.97 MB` across PCIe Gen3 + UPI (`536 us` at `T=8`, `263 us` at `T=4`) and scattered GPU 0's local shard into a full `[T][248320]` tensor solely to run argmax or top-20 (`kSamplerCandidateCap = 20`) sampling.
+
+Since both argmax and exact top-20 sampling are associative reductions over `score_id_order_key(adjusted_score, global_id)`:
+- **Raw greedy (`step_kernels.{h,cu}`):** GPU 1 computes per-column winning `uint64_t` order keys over `[124160, 248320)` and posted-writes `8 * T` bytes (`8..64 B`) directly to GPU 0's `P2pComm::logit_topk_recv(0)` with `__threadfence_system()` + single `st.release.sys` flag. GPU 0 scans `[0, 124160)` in parallel, merges `max(local_key, peer_key)` per column, and runs greedy decode/verify+accept directly.
+- **Sampled / penalized & batched (`sampling.{cu}`, `speculative_round.cu`):** Mirrored `token_counts` and `SamplingConfig` on GPU 1 (`~1 MB/slot`) keep presence/frequency penalties exact on both shards. GPU 1 extracts exact warp-bitonic top-20 keys (`160 * T` bytes = `160..1,280 B`), posted-writes them to GPU 0, and GPU 0 merges `(local_top20, peer_top20)` via `spec_warp_merge_top20` before normalizing and drawing.
+- **Diagnostics & prefill hooks:** `logit_diagnostics_` and `PrefillHooks::on_logits` retain `gather_logits_hi_f32` untouched.
+
+### Verification & Results
+- **Unit tests (`ctest`):** **7/7 passed**, including new `test_tp2` checks verifying **100% bit-exact parity** vs full-vocab reference across greedy `T=1` (with shard-boundary tie `124159 == 124160`), greedy `T=8` (20× dual-stream CUDA Graph replay), heterogeneous batched `B=4` (mixed greedy/penalized/stochastic), and stochastic penalized `speculative_accept` `T=8`.
+- **CUDA-Graph Step Latency (`qwengine-profile --tp 2 --pos 1024 --ctx 32768 --kv k8v8`):**
+  - `T=1`: `6,241.0` → **`6,214.5 us`** (`-26.5 us`)
+  - `T=4`: `7,810.1` → **`7,677.1 us`** (`-133.0 us`)
+  - `T=5`: `8,993.3` → **`8,826.8 us`** (`-166.5 us`)
+  - `T=8`: `9,949.8` → **`9,589.5 us`** (`-360.3 us`)
+- **End-to-End `qwengine-bench` (`--tp 2 --ctx 32768 --prefill-chunk 4096 --kv k8v8`):**
+  - `pp1024+tg256` (`spec=none`): `187.01` → **`188.66 ± 0.16 tok/s`** (`+0.9%`)
+  - `coding-turn1` greedy (DFlash2): `439.55` → **`462.49 ± 0.33 tok/s`** (`+5.2%`, exact `3.57 a/r`)
+  - `coding-turn2` greedy (DFlash2): `328.30` → **`345.64 ± 0.24 tok/s`** (`+5.3%`, exact `2.46 a/r`)
+  - `coding-turn1` sampled (DFlash2): `402.85` → **`442.30 ± 36.00 tok/s`** (`+9.8%`, `3.60 a/r`)
+  - `coding-turn2` sampled (DFlash2): `253.66` → **`279.14 ± 34.09 tok/s`** (`+10.0%`, `1.86 DF / 4.33 lkp`)
