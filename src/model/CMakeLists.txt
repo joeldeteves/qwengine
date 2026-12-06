@@ -8,6 +8,8 @@ set(QWENGINE_MODEL_SOURCES
   state.cpp
   step_graph.cpp
   step_kernels.cu
+  vision_encoder.cpp
+  vision_weights.cpp
   weights.cpp
   workspace.cpp
 )

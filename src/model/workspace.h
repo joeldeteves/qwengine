@@ -28,9 +28,12 @@ struct Workspace {
   WorkspaceOptions options;
 
   // Inputs (device).
-  int32_t* tokens = nullptr;     // [max_tokens + 1], next prompt token for MTP
-  int32_t* positions = nullptr;  // [max_tokens]
-  uint32_t* seq = nullptr;       // [1]
+  int32_t* tokens = nullptr;           // [max_tokens + 1], next prompt token for MTP
+  int32_t* positions = nullptr;        // [max_tokens]
+  int3* mrope_positions = nullptr;     // [max_tokens], 3D M-RoPE positions for multimodal prefill
+  int32_t* vis_rows = nullptr;         // [max_tokens], row indices of visual pad tokens in chunk
+  __nv_bfloat16* vis_embeds = nullptr; // [max_tokens][2048] (aliases Xn during embed())
+  uint32_t* seq = nullptr;             // [1]
 
   // Residual streams and GR.
   float* X = nullptr;            // [T][4][2560]

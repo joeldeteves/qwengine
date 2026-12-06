@@ -108,6 +108,9 @@ void Forward::dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
 void Forward::embed(const StepIo& io, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
     k::embed_gather(ctx_.weights->embedding().device, io.tokens, io.T, ws.X, nullptr, s);
+    if (io.vis_count > 0 && io.vis_rows != nullptr && io.vis_embeds != nullptr) {
+        k::embed_scatter_visual(io.vis_embeds, io.vis_rows, io.vis_count, ws.X, s);
+    }
 }
 
 void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
@@ -269,13 +272,18 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     } else {
         ring = ctx_.state->qsa_ring(cache, io.slot);
     }
+    k::QsaRopeView rope = io.rope;
+    if (rope.mrope_positions != nullptr && rope.mrope_ring == nullptr) {
+        rope.mrope_ring = ctx_.state->mrope_ring_base();
+    }
     auto run_indexer = [&](cudaStream_t st_s) {
         if (io.pass == Pass::BatchedDecode) {
             k::indexer_prepare_batched(ws.idx, io.positions, T, w.idx_q_norm.data,
-                                       w.idx_k_norm.data, ring, st.block_keys, ws.q_idx, pt, st_s);
+                                       w.idx_k_norm.data, ring, st.block_keys, ws.q_idx, pt, st_s,
+                                       rope);
         } else {
             k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, ring,
-                               st.block_keys, ws.q_idx, st_s, pt);
+                               st.block_keys, ws.q_idx, st_s, pt, rope);
         }
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
                               ws.score_ws_bytes, ws.selected, ws.counts, st_s, pt);
@@ -288,7 +296,7 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s, pt);
+                                  ws.k, s, pt, rope);
     if (aux) {
         join_aux(s);
     } else {
@@ -456,13 +464,18 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     } else {
         ring = ctx_.state->qsa_ring(kMtpCache, io.slot);
     }
+    k::QsaRopeView rope = io.rope;
+    if (rope.mrope_positions != nullptr && rope.mrope_ring == nullptr) {
+        rope.mrope_ring = ctx_.state->mrope_ring_base();
+    }
     auto run_idx_prep = [&](cudaStream_t st_s) {
         if (io.pass == Pass::BatchedDecode) {
             k::indexer_prepare_batched(ws.idx, io.positions, T, w.idx_q_norm.data,
-                                       w.idx_k_norm.data, ring, st.block_keys, ws.q_idx, pt, st_s);
+                                       w.idx_k_norm.data, ring, st.block_keys, ws.q_idx, pt, st_s,
+                                       rope);
         } else {
             k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, ring,
-                               st.block_keys, ws.q_idx, st_s, pt);
+                               st.block_keys, ws.q_idx, st_s, pt, rope);
         }
     };
     const cudaStream_t aux2 = fork_aux(io, s);
@@ -473,7 +486,7 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux2) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s, pt);
+                                  ws.k, s, pt, rope);
     if (aux2) {
         join_aux(s);
     } else {
@@ -553,11 +566,15 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     const QsaWeights& w = m.attn;
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    k::QsaRopeView rope = io.rope;
+    if (rope.mrope_positions != nullptr && rope.mrope_ring == nullptr) {
+        rope.mrope_ring = ctx_.state->mrope_ring_base();
+    }
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s, io.page_table);
+                                  ws.k, s, io.page_table, rope);
     k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data,
                        ctx_.state->qsa_ring(kMtpCache, io.slot), st.block_keys, ws.q_idx, s,
-                       io.page_table);
+                       io.page_table, rope);
 }
 
 void Forward::dflash_context_materialize(int32_t T, const int32_t* pos0_dev,

@@ -81,6 +81,8 @@ class ModelState {
 
   [[nodiscard]] const QsaLayerState& qsa(int32_t cache) const { return qsa_.at(std::size_t(cache)); }
   [[nodiscard]] __nv_bfloat16* qsa_ring(int32_t cache, int32_t slot = 0) const;
+  [[nodiscard]] int3* mrope_ring_base() const noexcept { return mrope_ring_; }
+  [[nodiscard]] int3* mrope_ring(int32_t slot = 0) const;
 
   // PLE conv state bf16 [max_parallel][9][8192] (oldest first per slot).
   [[nodiscard]] __nv_bfloat16* ple_conv_state_base() const noexcept { return ple_state_; }
@@ -119,6 +121,7 @@ class ModelState {
   kernels::GdnRecords gdn_records_{};
   kernels::GdnStepControl* gdn_control_ = nullptr;
   std::array<QsaLayerState, kQsaCaches> qsa_{};
+  int3* mrope_ring_ = nullptr;
   __nv_bfloat16* ple_state_ = nullptr;
   int32_t* page_table_ = nullptr;
   std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_k_{};

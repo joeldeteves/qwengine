@@ -31,18 +31,21 @@ namespace qwengine::engine {
 
 inline constexpr std::int32_t kPageTokens = kernels::kQsaKvPageTokens;  // 64
 
-// Rolling 64-bit hash of one complete 64-token page chained with parent_hash.
+// Rolling 64-bit hash of one complete 64-token page chained with parent_hash and an optional
+// multimodal page salt (0 for pure-text standard-1D pages).
 [[nodiscard]] std::uint64_t hash_page_tokens(std::uint64_t parent_hash,
-                                             std::span<const std::int32_t> tokens) noexcept;
+                                             std::span<const std::int32_t> tokens,
+                                             std::uint64_t salt = 0) noexcept;
 
 class PagePool {
 public:
     struct Checkpoint {
-        std::uint64_t page_hash = 0;
-        std::int32_t position   = 0;       // multiple of kPageTokens (> 0)
-        std::int32_t next_token = -1;      // token at `position` (validated only in MTP mode)
+        std::uint64_t page_hash      = 0;
+        std::int32_t position        = 0;   // multiple of kPageTokens (> 0)
+        std::int32_t next_token      = -1;  // token at `position` (validated only in MTP mode)
+        std::int32_t mrope_pos_delta = 0;   // multimodal M-RoPE position delta at checkpoint
         io::NgramHistory history{};
-        std::vector<std::int32_t> pages;   // physical pages [0 .. position/64)
+        std::vector<std::int32_t> pages;    // physical pages [0 .. position/64)
         std::uint64_t last_use = 0;
         std::unique_ptr<PinnedHostBuffer> buffer;
     };
@@ -80,8 +83,10 @@ public:
     // Finds the longest cached prefix of `tokens` that has a valid live Checkpoint at page boundary
     // p = k * 64 < tokens.size() (strictly below tokens.size() so at least 1 token is prefilled).
     // When `mtp_mode` is true, also requires checkpoint.next_token == tokens[p].
-    [[nodiscard]] PrefixMatch match_prefix(std::span<const std::int32_t> tokens,
-                                           bool mtp_mode) const;
+    // `page_salts` optionally supplies a per-page multimodal content+M-RoPE salt (0 if omitted).
+    [[nodiscard]] PrefixMatch match_prefix(
+        std::span<const std::int32_t> tokens, bool mtp_mode,
+        std::span<const std::uint64_t> page_salts = {}) const;
 
     // Allocates one fresh private page (refcount = 1), evicting an LRU cached page if needed.
     // Returns -1 if no page is available.
@@ -99,14 +104,16 @@ public:
     // Otherwise caches `phys_page` and returns `phys_page`.
     std::int32_t register_complete_page(std::uint64_t parent_hash,
                                         std::span<const std::int32_t> page_tokens,
-                                        std::int32_t phys_page, std::uint64_t* out_hash);
+                                        std::int32_t phys_page, std::uint64_t* out_hash,
+                                        std::uint64_t salt = 0);
 
     // Stores or refreshes a pinned-RAM recurrent checkpoint at `position` (= prefix_pages.size()*64).
     // `copy_fn(host_ptr)` copies the device snapshot regions into `host_ptr`.
     bool store_checkpoint(std::uint64_t page_hash, std::int32_t position, std::int32_t next_token,
                           const io::NgramHistory& history,
                           std::span<const std::int32_t> prefix_pages,
-                          const std::function<void(void*)>& copy_fn, std::size_t bytes);
+                          const std::function<void(void*)>& copy_fn, std::size_t bytes,
+                          std::int32_t mrope_pos_delta = 0);
 
     void note_prefix_hit(std::int32_t tokens) noexcept {
         if (tokens > 0) {
@@ -124,6 +131,7 @@ private:
         bool cached           = false;
         std::uint64_t hash    = 0;
         std::uint64_t parent  = 0;
+        std::uint64_t salt    = 0;
         std::array<std::int32_t, kPageTokens> tokens{};
         std::list<std::int32_t>::iterator lru_it;
         bool in_lru = false;

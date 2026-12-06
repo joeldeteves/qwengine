@@ -1,5 +1,6 @@
 // Number parsing adapted from cinference:src/serve/serve_options.cpp @ 383e5db. See NOTICE.
 #include "serve/cli_common.h"
+#include "vision/media_acquire.h"
 
 #include <cerrno>
 #include <cstdlib>
@@ -131,6 +132,32 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.device     = options.devices[0];
     } else if (arg == "--chat-template") {
         options.chat_template_path = value("--chat-template");
+    } else if (arg == "--no-vision") {
+        options.vision.enabled = false;
+    } else if (arg == "--vision-min-pixels") {
+        options.vision.min_pixels =
+            static_cast<std::int64_t>(parse_u64(value("--vision-min-pixels"), "vision-min-pixels"));
+    } else if (arg == "--vision-max-pixels") {
+        options.vision.max_pixels =
+            static_cast<std::int64_t>(parse_u64(value("--vision-max-pixels"), "vision-max-pixels"));
+    } else if (arg == "--vision-video-max-pixels") {
+        options.vision.video_max_pixels = static_cast<std::int64_t>(
+            parse_u64(value("--vision-video-max-pixels"), "vision-video-max-pixels"));
+    } else if (arg == "--vision-video-fps") {
+        options.vision.video_fps =
+            static_cast<double>(parse_float_in(value("--vision-video-fps"), "vision-video-fps",
+                                               0.05F, 60.0F));
+    } else if (arg == "--vision-max-frames") {
+        options.vision.max_frames =
+            parse_nonnegative_int(value("--vision-max-frames"), "vision-max-frames");
+    } else if (arg == "--vision-max-media-bytes") {
+        options.vision.max_media_bytes =
+            static_cast<std::size_t>(parse_u64(value("--vision-max-media-bytes"),
+                                               "vision-max-media-bytes"));
+    } else if (arg == "--allow-remote-media") {
+        options.vision.allow_remote_media = true;
+    } else if (arg == "--allow-private-media-urls") {
+        options.vision.allow_private_media_urls = true;
     } else {
         return false;
     }
@@ -185,6 +212,21 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.tp_size == 2 && options.devices[0] == options.devices[1]) {
         throw std::invalid_argument("--tp 2 requires two distinct CUDA devices (--devices D0,D1)");
     }
+    if (options.vision.min_pixels < 1024 || options.vision.max_pixels < options.vision.min_pixels) {
+        throw std::invalid_argument("--vision-max-pixels must be >= --vision-min-pixels (>= 1024)");
+    }
+    if (options.vision.video_max_pixels < 1024) {
+        throw std::invalid_argument("--vision-video-max-pixels must be >= 1024");
+    }
+    if (options.vision.max_frames < 1 || options.vision.max_frames > 1024) {
+        throw std::invalid_argument("--vision-max-frames must be in [1,1024]");
+    }
+    if (options.vision.max_media_bytes == 0) {
+        throw std::invalid_argument("--vision-max-media-bytes must be positive");
+    }
+    if (options.vision.allow_remote_media && !vision::have_curl_support()) {
+        throw std::invalid_argument("--allow-remote-media requires libcurl support in this build");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -204,7 +246,15 @@ std::string engine_flags_usage() {
            "  --device N                CUDA device for TP1 (default 0)\n"
            "  --tp 1|2                  tensor parallelism degree (default 1)\n"
            "  --devices D0,D1           CUDA device pair for --tp 2 (default 0,1)\n"
-           "  --chat-template FILE      override <model-dir>/tokenizer-compat/chat_template.jinja\n";
+           "  --chat-template FILE      override <model-dir>/tokenizer-compat/chat_template.jinja\n"
+           "  --no-vision               disable loading vision encoder weights\n"
+           "  --vision-max-pixels N     max resized image pixels (default 1048576)\n"
+           "  --vision-video-max-pixels N  max resized pixels per video frame (default 262144)\n"
+           "  --vision-video-fps F      target video sampling FPS (default 2.0)\n"
+           "  --vision-max-frames N     max sampled video frames (default 64)\n"
+           "  --vision-max-media-bytes N  max bytes per media attachment (default 67108864)\n"
+           "  --allow-remote-media      allow fetching http(s):// image/video URLs (SSRF-guarded)\n"
+           "  --allow-private-media-urls  allow private/loopback IPs with --allow-remote-media\n";
 }
 
 std::string sampling_flags_usage() {

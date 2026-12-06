@@ -107,6 +107,17 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 DFlashWeights::load(options_.dflash_dir, stream_[0], options_.dense_bf16);
         }
 
+        if (options_.load_vision && config_.vision.present &&
+            VisionWeights::has_vision_tensors(sf)) {
+            vision_rank_   = (tp_size_ == 2) ? 1 : 0;
+            vision_device_ = devices_[std::size_t(vision_rank_)];
+            CUDA_CHECK(cudaSetDevice(vision_device_));
+            vision_weights_ = VisionWeights::load(
+                sf, config_.vision, vision_device_, stream_[std::size_t(vision_rank_)]);
+            vision_encoder_ = std::make_unique<VisionEncoder>(vision_weights_);
+            CUDA_CHECK(cudaSetDevice(devices_[0]));
+        }
+
         if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
@@ -230,6 +241,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
 }
 
 ModelRuntime::~ModelRuntime() {
+    if (vision_encoder_) {
+        cudaSetDevice(vision_device_);
+        if (stream_[std::size_t(vision_rank_)]) {
+            cudaStreamSynchronize(stream_[std::size_t(vision_rank_)]);
+        }
+        vision_encoder_.reset();
+    }
     for (int r = tp_size_ - 1; r >= 0; --r) {
         const std::size_t idx = std::size_t(r);
         if (stream_[idx]) {
@@ -284,9 +302,10 @@ void ModelRuntime::reset_sequence() {
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
     for (int32_t s = 0; s < options_.max_parallel; ++s) {
-        history_[std::size_t(s)]   = io::NgramHistory::start(eos);
-        position_[std::size_t(s)]  = 0;
-        last_rows_[std::size_t(s)] = 0;
+        history_[std::size_t(s)]         = io::NgramHistory::start(eos);
+        position_[std::size_t(s)]        = 0;
+        mrope_pos_delta_[std::size_t(s)] = 0;
+        last_rows_[std::size_t(s)]       = 0;
         reset_dflash_supplement({}, s);
     }
     dflash_supp_synced_slot_ = -1;
@@ -304,9 +323,10 @@ void ModelRuntime::reset_slot(int32_t slot) {
     CUDA_CHECK(cudaSetDevice(devices_[0]));
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_[std::size_t(slot)]   = io::NgramHistory::start(eos);
-    position_[std::size_t(slot)]  = 0;
-    last_rows_[std::size_t(slot)] = 0;
+    history_[std::size_t(slot)]         = io::NgramHistory::start(eos);
+    position_[std::size_t(slot)]        = 0;
+    mrope_pos_delta_[std::size_t(slot)] = 0;
+    last_rows_[std::size_t(slot)]       = 0;
     reset_dflash_supplement({}, slot);
 }
 
@@ -383,7 +403,8 @@ void ModelRuntime::commit(std::span<const int32_t> tokens, int32_t slot) {
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
-                           std::optional<int32_t> next_token, int32_t slot) {
+                           std::optional<int32_t> next_token, int32_t slot,
+                           const ChunkVisionData* vision) {
     check_slot(slot);
     if (tokens.empty()) return;
     if (position_[std::size_t(slot)] + int64_t(tokens.size()) > options_.max_context) {
@@ -391,6 +412,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     }
     note_dflash_tokens(tokens, slot);
     std::size_t done = 0;
+    int32_t vis_cursor = 0;
     while (done < tokens.size()) {
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
@@ -401,14 +423,42 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, slot);
+        ChunkVisionData slice{};
+        std::vector<int32_t> local_rows;
+        const ChunkVisionData* chunk_vis = nullptr;
+        if (vision != nullptr) {
+            if (vision->mrope_positions != nullptr) {
+                slice.mrope_positions = vision->mrope_positions + done;
+            }
+            if (vision->vis_count > 0 && vision->vis_rows != nullptr &&
+                vision->vis_embeds_host != nullptr) {
+                const int32_t chunk_start = int32_t(done);
+                const int32_t chunk_end   = chunk_start + T;
+                while (vis_cursor < vision->vis_count && vision->vis_rows[vis_cursor] < chunk_start) {
+                    ++vis_cursor;
+                }
+                const int32_t first_vis = vis_cursor;
+                while (vis_cursor < vision->vis_count && vision->vis_rows[vis_cursor] < chunk_end) {
+                    local_rows.push_back(vision->vis_rows[vis_cursor] - chunk_start);
+                    ++vis_cursor;
+                }
+                if (!local_rows.empty()) {
+                    slice.vis_count = int32_t(local_rows.size());
+                    slice.vis_rows  = local_rows.data();
+                    slice.vis_embeds_host =
+                        vision->vis_embeds_host + std::size_t(first_vis) * dims::kHidden;
+                }
+            }
+            if (slice.mrope_positions != nullptr || slice.vis_count > 0) chunk_vis = &slice;
+        }
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, slot, chunk_vis);
         done += std::size_t(T);
     }
 }
 
 void ModelRuntime::prefill_one_chunk(std::span<const int32_t> tokens,
                                      std::optional<int32_t> next_token, const PrefillHooks* hooks,
-                                     int32_t slot) {
+                                     int32_t slot, const ChunkVisionData* vision) {
     check_slot(slot);
     if (tokens.empty()) return;
     if (int32_t(tokens.size()) > options_.prefill_chunk) {
@@ -419,11 +469,12 @@ void ModelRuntime::prefill_one_chunk(std::span<const int32_t> tokens,
     }
     note_dflash_tokens(tokens, slot);
     prefill_chunk(tokens.data(), int32_t(tokens.size()), next_token.has_value(),
-                  next_token.value_or(0), hooks, slot);
+                  next_token.value_or(0), hooks, slot, vision);
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks, int32_t slot) {
+                                 const PrefillHooks* hooks, int32_t slot,
+                                 const ChunkVisionData* vision) {
     const int32_t p0 = position_[std::size_t(slot)];
     auto sync_all    = [&] {
         for (int r = 0; r < tp_size_; ++r) {
@@ -460,6 +511,31 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         if (paged_mode_) {
             io[std::size_t(r)].page_table.tables = state_[std::size_t(r)]->page_table_row(slot);
             io[std::size_t(r)].page_table.stride = state_[std::size_t(r)]->num_pages();
+        }
+        if (vision != nullptr) {
+            if (vision->mrope_positions != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(w.mrope_positions, vision->mrope_positions,
+                                           sizeof(int3) * std::size_t(T), cudaMemcpyHostToDevice,
+                                           stream_[std::size_t(r)]));
+                io[std::size_t(r)].rope.mrope_positions = w.mrope_positions;
+                io[std::size_t(r)].rope.mrope_ring      = state_[std::size_t(r)]->mrope_ring_base();
+            }
+            if (vision->vis_count > 0 && vision->vis_rows != nullptr &&
+                vision->vis_embeds_host != nullptr) {
+                if (vision->vis_count > T) {
+                    throw std::invalid_argument("prefill_chunk: vis_count exceeds T");
+                }
+                CUDA_CHECK(cudaMemcpyAsync(w.vis_rows, vision->vis_rows,
+                                           sizeof(int32_t) * std::size_t(vision->vis_count),
+                                           cudaMemcpyHostToDevice, stream_[std::size_t(r)]));
+                CUDA_CHECK(cudaMemcpyAsync(
+                    w.vis_embeds, vision->vis_embeds_host,
+                    sizeof(__nv_bfloat16) * std::size_t(vision->vis_count) * dims::kHidden,
+                    cudaMemcpyHostToDevice, stream_[std::size_t(r)]));
+                io[std::size_t(r)].vis_count  = vision->vis_count;
+                io[std::size_t(r)].vis_rows   = w.vis_rows;
+                io[std::size_t(r)].vis_embeds = w.vis_embeds;
+            }
         }
         forward_[std::size_t(r)]->embed(io[std::size_t(r)], stream_[std::size_t(r)]);
     }
@@ -622,6 +698,10 @@ std::string ModelRuntime::summary() const {
     }
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    if (vision_weights_.loaded()) {
+        o << ", vision " << double(vision_weights_.vram_bytes()) / kGiB << " GiB (gpu "
+          << vision_device_ << ")";
     }
     return o.str();
 }

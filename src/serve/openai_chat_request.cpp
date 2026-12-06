@@ -287,9 +287,96 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
                 bad_request("refusal content part must contain a string refusal", "messages");
             }
             parsed.text = part.at("refusal").get<std::string>();
-        } else if (type == "image_url" || type == "video_url" || type == "input_audio") {
+        } else if (type == "image_url" || type == "image") {
+            if (turn.role == ChatRole::System || turn.role == ChatRole::Developer) {
+                bad_request("system and developer messages may contain only text", "messages");
+            }
+            parsed.kind = ChatContentPartKind::Image;
+            if (type == "image_url") {
+                if (!part.contains("image_url")) {
+                    bad_request("image_url content part must contain image_url", "messages");
+                }
+                const Json& img = part.at("image_url");
+                if (img.is_string()) {
+                    parsed.url = img.get<std::string>();
+                } else if (img.is_object() && img.contains("url") && img.at("url").is_string()) {
+                    parsed.url = img.at("url").get<std::string>();
+                } else {
+                    bad_request("image_url must be a string or object with a string url",
+                                "messages");
+                }
+            } else {
+                if (part.contains("image") && part.at("image").is_string()) {
+                    parsed.url = part.at("image").get<std::string>();
+                } else if (part.contains("url") && part.at("url").is_string()) {
+                    parsed.url = part.at("url").get<std::string>();
+                } else {
+                    bad_request("image content part must contain a string image or url",
+                                "messages");
+                }
+            }
+            if (parsed.url.empty()) {
+                bad_request("image url must not be empty", "messages");
+            }
+        } else if (type == "video_url" || type == "video") {
+            if (turn.role == ChatRole::System || turn.role == ChatRole::Developer) {
+                bad_request("system and developer messages may contain only text", "messages");
+            }
+            parsed.kind = ChatContentPartKind::Video;
+            auto parse_fps = [&](const Json& obj) {
+                if (!obj.is_object() || !obj.contains("fps") || obj.at("fps").is_null()) return;
+                if (!obj.at("fps").is_number()) {
+                    bad_request("video fps must be a positive number", "messages");
+                }
+                const double fps = obj.at("fps").get<double>();
+                if (!std::isfinite(fps) || fps <= 0.0 || fps > 120.0) {
+                    bad_request("video fps must be in (0, 120]", "messages");
+                }
+                parsed.video_fps = fps;
+            };
+            parse_fps(part);
+            if (type == "video_url") {
+                if (!part.contains("video_url")) {
+                    bad_request("video_url content part must contain video_url", "messages");
+                }
+                const Json& vid = part.at("video_url");
+                if (vid.is_string()) {
+                    parsed.url = vid.get<std::string>();
+                } else if (vid.is_object() && vid.contains("url") && vid.at("url").is_string()) {
+                    parsed.url = vid.at("url").get<std::string>();
+                    parse_fps(vid);
+                } else {
+                    bad_request("video_url must be a string or object with a string url",
+                                "messages");
+                }
+                if (parsed.url.empty()) {
+                    bad_request("video_url must not be empty", "messages");
+                }
+            } else {
+                if (!part.contains("video")) {
+                    bad_request("video content part must contain video", "messages");
+                }
+                const Json& vid = part.at("video");
+                if (vid.is_string()) {
+                    parsed.url = vid.get<std::string>();
+                    if (parsed.url.empty()) bad_request("video url must not be empty", "messages");
+                } else if (vid.is_array()) {
+                    if (vid.empty()) bad_request("video frame array must not be empty", "messages");
+                    parsed.video_frames.reserve(vid.size());
+                    for (const Json& f : vid) {
+                        if (!f.is_string() || f.get_ref<const std::string&>().empty()) {
+                            bad_request("video frame entries must be non-empty strings",
+                                        "messages");
+                        }
+                        parsed.video_frames.push_back(f.get<std::string>());
+                    }
+                } else {
+                    bad_request("video must be a URL string or array of frame URLs", "messages");
+                }
+            }
+        } else if (type == "input_audio" || type == "audio_url" || type == "audio") {
             bad_request("content type '" + type +
-                            "' is not supported: qwengine serves Qwen4-35B-A3B text-only",
+                            "' is not supported: audio input is not available",
                         "messages", "modality_not_supported");
         } else {
             bad_request("content type '" + type + "' is not supported", "messages",

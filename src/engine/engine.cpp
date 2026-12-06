@@ -17,7 +17,12 @@
 #include "text/frontend.h"
 #include "text/output_session.h"
 #include "text/prompt_lookup.h"
+#include "vision/image_processor.h"
+#include "vision/media_acquire.h"
+#include "vision/prompt_expander.h"
+#include "vision/video_decoder.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
@@ -100,8 +105,42 @@ std::filesystem::path resolve_tokenizer_dir(const std::filesystem::path& model_d
 // ---------------------------------------------------------------------------------------------
 // Request state shared by the engine thread and the handle.
 
+struct PreparedVisionPayload {
+    bool active = false;
+    std::vector<vision::PreprocessedMedia> media;
+    std::vector<vision::ExpandedMediaSpan> media_spans;
+    std::vector<int3> mrope_positions;
+    std::int32_t mrope_pos_delta = 0;
+    std::vector<std::uint64_t> page_salts;
+    std::vector<std::uint64_t> token_tags;
+};
+
+struct SlotVisionState {
+    bool active                  = false;
+    std::int32_t mrope_pos_delta = 0;
+    std::vector<std::int32_t> vis_token_pos;
+    std::vector<__nv_bfloat16> vis_embeds;
+    std::vector<std::uint64_t> page_salts;
+
+    void clear() {
+        active          = false;
+        mrope_pos_delta = 0;
+        vis_token_pos.clear();
+        vis_embeds.clear();
+        page_salts.clear();
+    }
+
+    void release_embeds() {
+        vis_token_pos.clear();
+        vis_token_pos.shrink_to_fit();
+        vis_embeds.clear();
+        vis_embeds.shrink_to_fit();
+    }
+};
+
 struct RequestState {
     text::PreparedText prompt;
+    PreparedVisionPayload vision;
     PromptSummary summary;
     PromptPreparationStats preparation;
     RequestOptions options;
@@ -154,6 +193,7 @@ struct RequestState {
 class PreparedPrompt::Impl {
 public:
     text::PreparedText text;
+    PreparedVisionPayload vision;
     PromptSummary summary;
 };
 
@@ -190,6 +230,8 @@ public:
 
     EngineOptions options;
     text::Frontend frontend;
+    model::VisionConfig vision_config;
+    bool vision_ready = false;
 
     std::mutex mu;
     std::condition_variable cv;
@@ -233,6 +275,7 @@ private:
         std::vector<std::int32_t> pages;
         std::vector<TokenId> seq;
         std::vector<TokenId> generated;
+        SlotVisionState vis;
         TokenId anchor = 0;
         std::array<std::int32_t, model::kStepMaxTokens> mtp_drafts{};
         int mtp_available = 0;
@@ -258,6 +301,7 @@ private:
             pages.clear();
             seq.clear();
             generated.clear();
+            vis.clear();
             anchor        = 0;
             mtp_drafts    = {};
             mtp_available = 0;
@@ -281,6 +325,8 @@ private:
     void apply_slot_control(ActiveSlot& s);
     void step_decode_batched(std::vector<ActiveSlot*>& ready);
     void step_decode_single(ActiveSlot& s);
+    void encode_uncached_vision(const PreparedVisionPayload& payload, std::int32_t reused,
+                                SlotVisionState& out);
     std::thread worker_;
 
     // Engine-thread state.
@@ -294,6 +340,7 @@ private:
     bool mtp_enabled_    = false;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
+    std::vector<std::uint64_t> seq_tags_;
     RuntimeStats local_;
 };
 
@@ -420,10 +467,13 @@ void Engine::Impl::start_runtime() {
     ro.devices      = options.tp_size == 2 ? options.devices
                                            : std::array<int, 2>{options.device, options.device};
     ro.max_parallel = static_cast<std::int32_t>(options.max_parallel);
+    ro.load_vision  = options.vision.enabled;
 
     dflash_enabled_ = dflash;
     mtp_enabled_    = mtp;
     rt_             = std::make_unique<model::ModelRuntime>(ro);
+    vision_config   = rt_->config().vision;
+    vision_ready    = rt_->has_vision();
     if (options.max_parallel > 1) {
         rt_->set_paged_mode(true);
     }
@@ -472,7 +522,8 @@ void Engine::Impl::start_runtime() {
     memory.device_total_bytes   = total;
     memory.device_free_at_start = free_before;
     memory.dense_weight_bytes   =
-        rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes();
+        rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() +
+        (rt_->has_vision() ? rt_->vision_encoder()->weights().vram_bytes() : 0ULL);
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
     memory.state_bytes          = rt_->state().bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
@@ -600,6 +651,72 @@ bool Engine::Impl::ensure_slot_pages(ActiveSlot& s, std::int32_t needed_pages) {
     return true;
 }
 
+void Engine::Impl::encode_uncached_vision(const PreparedVisionPayload& payload, std::int32_t reused,
+                                          SlotVisionState& out) {
+    out.clear();
+    if (!payload.active) return;
+    out.active          = true;
+    out.mrope_pos_delta = payload.mrope_pos_delta;
+    out.page_salts      = payload.page_salts;
+
+    std::vector<std::size_t> to_encode;
+    std::size_t total_patches = 0;
+    const std::size_t patch_dim =
+        static_cast<std::size_t>(vision_config.in_channels) *
+        static_cast<std::size_t>(vision_config.temporal_patch) *
+        static_cast<std::size_t>(vision_config.patch_size) *
+        static_cast<std::size_t>(vision_config.patch_size);
+    for (std::size_t s_idx = 0; s_idx < payload.media_spans.size(); ++s_idx) {
+        const auto& span = payload.media_spans[s_idx];
+        if (span.vis_token_indices.empty() || span.vis_token_indices.back() < reused) {
+            continue;  // 100% covered by APC prefix hit — skip ViT!
+        }
+        to_encode.push_back(s_idx);
+        total_patches += static_cast<std::size_t>(payload.media[span.media_index].num_patches());
+    }
+    if (to_encode.empty()) {
+        spdlog::debug("vision: all {} media item(s) skipped via prefix cache (reused={})",
+                      payload.media_spans.size(), reused);
+        return;
+    }
+    if (!rt_->has_vision()) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "vision encoder is not loaded on this runtime");
+    }
+
+    std::vector<__nv_bfloat16> packed_patches;
+    packed_patches.reserve(total_patches * patch_dim);
+    std::vector<model::GridThw> grids;
+    grids.reserve(to_encode.size());
+    for (std::size_t s_idx : to_encode) {
+        const auto& m = payload.media[payload.media_spans[s_idx].media_index];
+        grids.push_back(model::GridThw{m.grid_thw[0], m.grid_thw[1], m.grid_thw[2]});
+        const std::size_t prev = packed_patches.size();
+        packed_patches.resize(prev + m.patches_bf16.size());
+        std::memcpy(packed_patches.data() + prev, m.patches_bf16.data(),
+                    m.patches_bf16.size() * sizeof(std::uint16_t));
+    }
+
+    const std::vector<__nv_bfloat16> encoded =
+        rt_->vision_encoder()->encode(packed_patches, grids);
+    const std::size_t hidden = static_cast<std::size_t>(vision_config.out_hidden_size);
+
+    std::size_t row_cursor = 0;
+    for (std::size_t s_idx : to_encode) {
+        const auto& span = payload.media_spans[s_idx];
+        for (std::int32_t tok_pos : span.vis_token_indices) {
+            if (tok_pos >= reused) {
+                out.vis_token_pos.push_back(tok_pos);
+                const std::size_t dst_off = out.vis_embeds.size();
+                out.vis_embeds.resize(dst_off + hidden);
+                std::memcpy(out.vis_embeds.data() + dst_off, encoded.data() + row_cursor * hidden,
+                            hidden * sizeof(__nv_bfloat16));
+            }
+            ++row_cursor;
+        }
+    }
+}
+
 void Engine::Impl::register_completed_pages(ActiveSlot& s, std::int32_t committed_pos) {
     const std::int32_t completed = committed_pos / engine::kPageTokens;
     if (completed <= s.registered_pages) return;
@@ -610,11 +727,20 @@ void Engine::Impl::register_completed_pages(ActiveSlot& s, std::int32_t committe
             lp >= static_cast<std::int32_t>(s.pages.size())) {
             break;
         }
+        std::uint64_t salt = 0ULL;
+        if (s.vis.active) {
+            if (static_cast<std::size_t>(lp) < s.vis.page_salts.size()) {
+                salt = s.vis.page_salts[std::size_t(lp)];
+            } else {
+                salt = vision::compute_decode_page_salt(lp, s.vis.mrope_pos_delta,
+                                                        engine::kPageTokens);
+            }
+        }
         std::uint64_t h = 0;
         const std::int32_t canon = pool_->register_complete_page(
             s.last_page_hash,
             std::span<const std::int32_t>(s.seq).subspan(off, std::size_t(engine::kPageTokens)),
-            s.pages[std::size_t(lp)], &h);
+            s.pages[std::size_t(lp)], &h, salt);
         if (canon != s.pages[std::size_t(lp)]) {
             s.pages[std::size_t(lp)] = canon;
             pt_dirty                 = true;
@@ -633,7 +759,8 @@ void Engine::Impl::maybe_save_checkpoint(ActiveSlot& s, std::int32_t pos, std::i
     pool_->store_checkpoint(
         s.last_page_hash, pos, next_token, rt_->ngram_history(s.slot_id),
         std::span<const std::int32_t>(s.pages).subspan(0, std::size_t(num_p)),
-        [this, slot = s.slot_id](void* dst) { rt_->snapshot_to(dst, slot); }, snap_bytes);
+        [this, slot = s.slot_id](void* dst) { rt_->snapshot_to(dst, slot); }, snap_bytes,
+        s.vis.active ? s.vis.mrope_pos_delta : 0);
 }
 
 void Engine::Impl::push_slot_progress(ActiveSlot& s, std::int32_t position) {
@@ -764,7 +891,7 @@ void Engine::Impl::admit_waiting_slots() {
         engine::PagePool::PrefixMatch match;
         if (n > 0 && n < capacity && front->prompt.allow_prefix_reuse &&
             front->options.execution.allow_prefix_reuse) {
-            match = pool_->match_prefix(prompt, mtp_enabled_);
+            match = pool_->match_prefix(prompt, mtp_enabled_, front->vision.page_salts);
         }
         const std::int32_t total_prompt_pages =
             (n + engine::kPageTokens - 1) / engine::kPageTokens;
@@ -854,6 +981,10 @@ void Engine::Impl::admit_waiting_slots() {
                 s.last_page_hash   = 0;
             }
 
+            encode_uncached_vision(front->vision, s.reused, s.vis);
+            rt_->set_mrope_pos_delta(s.slot_id,
+                                     front->vision.active ? front->vision.mrope_pos_delta : 0);
+
             s.seq.assign(prompt.begin(), prompt.end());
             s.result.reused_prompt_tokens = static_cast<std::uint32_t>(s.reused);
             ++local_.requests;
@@ -904,10 +1035,32 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
             }
             std::optional<std::int32_t> next_tok;
             if (p1 < n) next_tok = prompt[std::size_t(p1)];
+            model::ChunkVisionData cvd{};
+            std::vector<std::int32_t> local_vis_rows;
+            const model::ChunkVisionData* cvd_ptr = nullptr;
+            if (s.rq->vision.active) {
+                cvd.mrope_positions = s.rq->vision.mrope_positions.data() + p0;
+                const auto it0 = std::lower_bound(s.vis.vis_token_pos.begin(),
+                                                  s.vis.vis_token_pos.end(), p0);
+                const auto it1 = std::lower_bound(it0, s.vis.vis_token_pos.end(), p1);
+                if (it1 > it0) {
+                    const auto idx0  = static_cast<std::size_t>(it0 - s.vis.vis_token_pos.begin());
+                    const auto count = static_cast<std::size_t>(it1 - it0);
+                    local_vis_rows.resize(count);
+                    for (std::size_t k = 0; k < count; ++k) {
+                        local_vis_rows[k] = s.vis.vis_token_pos[idx0 + k] - p0;
+                    }
+                    cvd.vis_count       = static_cast<std::int32_t>(count);
+                    cvd.vis_rows        = local_vis_rows.data();
+                    cvd.vis_embeds_host = s.vis.vis_embeds.data() +
+                                          idx0 * static_cast<std::size_t>(vision_config.out_hidden_size);
+                }
+                cvd_ptr = &cvd;
+            }
             rt_->prefill_one_chunk(
                 std::span<const std::int32_t>(prompt).subspan(std::size_t(p0),
                                                               std::size_t(p1 - p0)),
-                next_tok, nullptr, s.slot_id);
+                next_tok, nullptr, s.slot_id, cvd_ptr);
             s.prefill_pos = p1;
             local_.computed_prefill_tokens += std::uint64_t(p1 - p0);
             register_completed_pages(s, p1);
@@ -954,6 +1107,7 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
             maybe_save_checkpoint(s, n, -1);
         }
 
+        s.vis.release_embeds();
         // Prompt complete: sample first token immediately while ws.X holds the last prefilled row.
         model::StepResult step = runner_->first_token(n, s.slot_id);
         s.t_first              = Clock::now();
@@ -1369,12 +1523,22 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.seed              = rq.sampling.seed;
     runner_->set_sampling(sampling);
 
-    // Session reuse.
+    // Session reuse (token + multimodal tag equality so distinct same-size images never collide).
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp = engine::common_prefix(seq_, prompt);
-            reused                = sessions_->restore_best(*rt_, lcp, prompt.size());
+            std::size_t lcp       = engine::common_prefix(seq_, prompt);
+            const auto& p_tags    = rq.vision.token_tags;
+            const std::size_t cap = std::min(lcp, seq_tags_.size());
+            std::size_t v_lcp     = 0;
+            while (v_lcp < cap) {
+                const std::uint64_t p_tag =
+                    v_lcp < p_tags.size() ? p_tags[v_lcp] : 0ULL;
+                if (seq_tags_[v_lcp] != p_tag) break;
+                ++v_lcp;
+            }
+            lcp    = v_lcp;
+            reused = sessions_->restore_best(*rt_, lcp, prompt.size());
         }
         if (reused == 0) {
             rt_->reset_sequence();
@@ -1388,10 +1552,26 @@ void Engine::Impl::process(RequestState& rq) {
         }
     } catch (...) {
         seq_.clear();
+        seq_tags_.clear();
         sessions_->clear();
         throw;
     }
+    SlotVisionState slot_vis;
+    encode_uncached_vision(rq.vision, reused, slot_vis);
+    const std::int32_t mrope_delta = rq.vision.active ? rq.vision.mrope_pos_delta : 0;
+    rt_->set_mrope_pos_delta(0, mrope_delta);
+
     seq_.assign(prompt.begin(), prompt.end());
+    seq_tags_.resize(prompt.size(), 0ULL);
+    for (std::size_t i = 0; i < std::min(prompt.size(), rq.vision.token_tags.size()); ++i) {
+        seq_tags_[i] = rq.vision.token_tags[i];
+    }
+    const auto push_decode_tag = [&](std::size_t count) {
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto idx = static_cast<std::int32_t>(seq_tags_.size());
+            seq_tags_.push_back(vision::compute_text_token_tag(idx, idx + mrope_delta));
+        }
+    };
     result.reused_prompt_tokens = static_cast<std::uint32_t>(reused);
     ++local_.requests;
     local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
@@ -1461,10 +1641,46 @@ void Engine::Impl::process(RequestState& rq) {
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
         try {
-            rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
-                         &hooks);
+            if (!rq.vision.active) {
+                rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
+                             &hooks);
+            } else {
+                const std::int32_t max_ch = rt_->options().prefill_chunk;
+                std::int32_t p0           = reused;
+                while (p0 < n) {
+                    const std::int32_t p1 = std::min(n, p0 + max_ch);
+                    std::optional<std::int32_t> next_tok;
+                    if (p1 < n) next_tok = prompt[std::size_t(p1)];
+                    model::ChunkVisionData cvd{};
+                    cvd.mrope_positions = rq.vision.mrope_positions.data() + p0;
+                    std::vector<std::int32_t> local_vis_rows;
+                    const auto it0 = std::lower_bound(slot_vis.vis_token_pos.begin(),
+                                                      slot_vis.vis_token_pos.end(), p0);
+                    const auto it1 = std::lower_bound(it0, slot_vis.vis_token_pos.end(), p1);
+                    if (it1 > it0) {
+                        const auto idx0 =
+                            static_cast<std::size_t>(it0 - slot_vis.vis_token_pos.begin());
+                        const auto count = static_cast<std::size_t>(it1 - it0);
+                        local_vis_rows.resize(count);
+                        for (std::size_t k = 0; k < count; ++k) {
+                            local_vis_rows[k] = slot_vis.vis_token_pos[idx0 + k] - p0;
+                        }
+                        cvd.vis_count       = static_cast<std::int32_t>(count);
+                        cvd.vis_rows        = local_vis_rows.data();
+                        cvd.vis_embeds_host = slot_vis.vis_embeds.data() +
+                                              idx0 * static_cast<std::size_t>(
+                                                         vision_config.out_hidden_size);
+                    }
+                    rt_->prefill_one_chunk(
+                        std::span<const std::int32_t>(prompt).subspan(std::size_t(p0),
+                                                                      std::size_t(p1 - p0)),
+                        next_tok, &hooks, 0, &cvd);
+                    p0 = p1;
+                }
+            }
         } catch (const PrefillCancelled& cancelled) {
             seq_.resize(std::size_t(cancelled.position) + 1);
+            if (seq_tags_.size() > seq_.size()) seq_tags_.resize(seq_.size());
             sessions_->drop_above(cancelled.position);
             local_.computed_prefill_tokens += std::uint64_t(cancelled.position - reused);
             result.finish_reason           = FinishReason::Cancelled;
@@ -1485,8 +1701,10 @@ void Engine::Impl::process(RequestState& rq) {
             rq.preparation.seconds + seconds_between(rq.submitted, t_first);
         local_.prefill_seconds += result.timings.prefill_seconds;
 
+        slot_vis.release_embeds();
         TokenId anchor = step.licensed[0];
         seq_.push_back(anchor);
+        push_decode_tag(1);
         std::array<std::int32_t, model::kStepMaxTokens> mtp_drafts{};
         std::copy(std::begin(step.mtp_drafts), std::end(step.mtp_drafts), mtp_drafts.begin());
         int mtp_available = step.mtp_count;
@@ -1520,6 +1738,7 @@ void Engine::Impl::process(RequestState& rq) {
                     controller_->record_step(1, r.seconds, 0.0);
                 }
                 seq_.insert(seq_.end(), control.begin(), control.end());
+                push_decode_tag(control.size());
                 const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
                 decision             = session.preview_control(control, remaining);
                 publish(session.commit_preview());
@@ -1604,6 +1823,7 @@ void Engine::Impl::process(RequestState& rq) {
 
             const auto licensed = r.tokens();
             seq_.insert(seq_.end(), licensed.begin(), licensed.end());
+            push_decode_tag(licensed.size());
             anchor = licensed.back();
             std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), mtp_drafts.begin());
             mtp_available = r.mtp_count;
@@ -1618,6 +1838,7 @@ void Engine::Impl::process(RequestState& rq) {
         sessions_->take(*rt_);  // generation end
     } catch (...) {
         seq_.clear();
+        seq_tags_.clear();
         sessions_->clear();
         throw;
     }
@@ -1723,8 +1944,121 @@ Engine::Engine(Engine&&) noexcept            = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
 
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
-    auto impl     = std::make_unique<PreparedPrompt::Impl>();
-    impl->text    = impl_->frontend.prepare(std::move(input), control);
+    auto impl = std::make_unique<PreparedPrompt::Impl>();
+
+    // Collect multimodal parts in reading order before moving PromptInput into text::Frontend.
+    std::vector<ChatContentPart> media_parts;
+    for (const ChatMessage& msg : input.messages) {
+        for (const ChatContentPart& part : msg.parts) {
+            if (part.kind != ChatContentPartKind::Text) {
+                media_parts.push_back(part);
+            }
+        }
+    }
+
+    const auto t_prep0 = Clock::now();
+    impl->text         = impl_->frontend.prepare(std::move(input), control);
+
+    if (!media_parts.empty()) {
+        if (!impl_->vision_ready) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "vision input is disabled or unavailable for this model");
+        }
+        const auto check_ctrl = [&](std::string_view stage) {
+            if (control.cancellation.requested()) {
+                throw RequestError(RequestErrorKind::Cancelled,
+                                   "inference request was cancelled during " + std::string(stage));
+            }
+            if (control.deadline != std::chrono::steady_clock::time_point{} &&
+                std::chrono::steady_clock::now() >= control.deadline) {
+                throw RequestError(RequestErrorKind::QueueTimeout,
+                                   "inference request expired during " + std::string(stage));
+            }
+        };
+
+        const auto& vopt = impl_->options.vision;
+        const auto& vcfg = impl_->vision_config;
+
+        vision::MediaAcquireConfig acq;
+        acq.allow_remote_media       = vopt.allow_remote_media;
+        acq.allow_private_media_urls = vopt.allow_private_media_urls;
+        acq.max_media_bytes          = vopt.max_media_bytes;
+
+        vision::ImagePreprocessConfig img_cfg;
+        img_cfg.patch_size          = vcfg.patch_size;
+        img_cfg.temporal_patch_size = vcfg.temporal_patch;
+        img_cfg.spatial_merge_size  = vcfg.spatial_merge;
+        img_cfg.min_pixels          = vopt.min_pixels;
+        img_cfg.max_pixels          = vopt.max_pixels;
+        img_cfg.mean                = vcfg.image_mean;
+        img_cfg.std_dev             = vcfg.image_std;
+
+        vision::VideoDecodeConfig vid_cfg;
+        vid_cfg.target_fps          = vopt.video_fps;
+        vid_cfg.min_frames          = vopt.min_frames;
+        vid_cfg.max_frames          = vopt.max_frames;
+        vid_cfg.patch_size          = vcfg.patch_size;
+        vid_cfg.temporal_patch_size = vcfg.temporal_patch;
+        vid_cfg.spatial_merge_size  = vcfg.spatial_merge;
+        vid_cfg.frame_min_pixels    = vopt.video_min_pixels;
+        vid_cfg.frame_max_pixels    = vopt.video_max_pixels;
+        vid_cfg.mean                = vcfg.image_mean;
+        vid_cfg.std_dev             = vcfg.image_std;
+
+        std::vector<vision::PreprocessedMedia> media;
+        media.reserve(media_parts.size());
+        for (const ChatContentPart& mp : media_parts) {
+            check_ctrl("vision media preprocessing");
+            if (mp.kind == ChatContentPartKind::Image) {
+                const vision::AcquiredMedia raw = vision::acquire_media(mp.url, acq);
+                media.push_back(vision::preprocess_image_bytes(raw.bytes, img_cfg));
+            } else if (mp.kind == ChatContentPartKind::Video) {
+                if (!mp.video_frames.empty()) {
+                    media.push_back(vision::preprocess_video_frames(mp.video_frames, acq, vid_cfg,
+                                                                    mp.video_fps));
+                } else {
+                    const vision::AcquiredMedia raw = vision::acquire_media(mp.url, acq);
+                    media.push_back(
+                        vision::preprocess_video_container(raw.bytes, vid_cfg, mp.video_fps));
+                }
+            }
+        }
+        check_ctrl("vision prompt expansion");
+
+        vision::VisionSpecialTokens special;
+        special.vision_start_id = vcfg.vision_start_id;
+        special.vision_end_id   = vcfg.vision_end_id;
+        special.image_token_id  = vcfg.image_token_id;
+        special.video_token_id  = vcfg.video_token_id;
+        special.spatial_merge   = vcfg.spatial_merge;
+
+        vision::ExpandedPrompt exp = vision::expand_multimodal_prompt(
+            impl->text.token_ids, media,
+            [&](std::string_view sv) { return impl_->frontend.tokenize_text(sv); }, special,
+            engine::kPageTokens);
+
+        if (exp.token_ids.size() > impl_->options.max_context) {
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               "multimodal prompt of " + std::to_string(exp.token_ids.size()) +
+                                   " tokens exceeds max_context " +
+                                   std::to_string(impl_->options.max_context));
+        }
+
+        impl->text.token_ids            = std::move(exp.token_ids);
+        impl->vision.active             = true;
+        impl->vision.media              = std::move(media);
+        impl->vision.media_spans        = std::move(exp.media_spans);
+        impl->vision.mrope_pos_delta    = exp.mrope_pos_delta;
+        impl->vision.page_salts         = std::move(exp.page_salts);
+        impl->vision.token_tags         = std::move(exp.token_tags);
+        impl->vision.mrope_positions.resize(exp.mrope_positions.size());
+        for (std::size_t i = 0; i < exp.mrope_positions.size(); ++i) {
+            const auto& p = exp.mrope_positions[i];
+            impl->vision.mrope_positions[i] = make_int3(p.t, p.h, p.w);
+        }
+        impl->text.stats.seconds = seconds_between(t_prep0, Clock::now());
+    }
+
     impl->summary = PromptSummary{impl->text.starts_in_reasoning,
                                   static_cast<std::uint32_t>(impl->text.token_ids.size())};
     return PreparedPrompt(std::move(impl));
@@ -1758,6 +2092,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     auto state         = std::make_shared<RequestState>();
     state->submitted   = Clock::now();
     state->prompt      = std::move(prompt.impl_->text);
+    state->vision      = std::move(prompt.impl_->vision);
     state->summary     = prompt.impl_->summary;
     state->preparation = state->prompt.stats;
     state->mode        = consumer_mode;

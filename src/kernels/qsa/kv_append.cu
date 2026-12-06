@@ -180,7 +180,7 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
     __nv_bfloat162* __restrict__ q_out, std::uint8_t* __restrict__ cache_k,
     std::uint8_t* __restrict__ cache_v, __half* __restrict__ scale_k,
-    __half* __restrict__ scale_v, PageTableView pt) {
+    __half* __restrict__ scale_v, PageTableView pt, QsaRopeView rope) {
     using G                           = qsa::KvGeometry<TP>;
     constexpr int kFusedUnitsPerToken = G::Heads + 2 * G::KVHeads;  // 20 (TP1) / 10 (TP2)
     __shared__ __nv_bfloat162 s_k[kFusedHeadPairs];
@@ -211,8 +211,17 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const std::int32_t position = pdl_load_settled(&positions[token]);
     const int frequency         = 2 * (lane & (kFusedRotaryPairs - 1));
     float s0, c0, s1, c1;
-    qsa_rope_sincos(position, frequency, &s0, &c0);
-    qsa_rope_sincos(position, frequency + 1, &s1, &c1);
+    if (rope.mrope_positions != nullptr) {
+        const int3 pos3d = rope.mrope_positions[token];
+        qsa_mrope_sincos(pos3d, frequency, &s0, &c0);
+        qsa_mrope_sincos(pos3d, frequency + 1, &s1, &c1);
+    } else {
+        const std::int32_t delta = rope.rope_deltas ? pdl_load_settled(&rope.rope_deltas[token])
+                                 : (rope.rope_delta ? pdl_load_settled(rope.rope_delta) : 0);
+        const std::int32_t rpos  = position + delta;
+        qsa_rope_sincos(rpos, frequency, &s0, &c0);
+        qsa_rope_sincos(rpos, frequency + 1, &s1, &c1);
+    }
     pdl_wait();
     const std::int64_t in_offset =
         static_cast<std::int64_t>(token) * G::QkvLd +
@@ -298,7 +307,7 @@ template <int TP>
 void launch_fused_qk_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                const float* q_norm, const float* k_norm, const int32_t* positions,
                                int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                               cudaStream_t stream, PageTableView pt) {
+                               cudaStream_t stream, PageTableView pt, QsaRopeView rope) {
     using G = qsa::KvGeometry<TP>;
     if (cache.format == QsaKvFormat::K8V8) {
         constexpr int kFusedUnitsPerToken = G::Heads + 2 * G::KVHeads;
@@ -309,10 +318,10 @@ void launch_fused_qk_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv
                               static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v),
                               static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale), pt));
+                              static_cast<__half*>(cache.v_scale), pt, rope));
         return;
     }
-    qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream, TP);
+    qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream, TP, rope);
     qsa_kv_append(cache, k_scratch, qkv + G::ValueCol, G::QkvLd, positions, tokens, stream, pt);
 }
 
@@ -385,15 +394,15 @@ void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_b
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream, PageTableView pt) {
+                                cudaStream_t stream, PageTableView pt, QsaRopeView rope) {
     require_tp(cache.tp);
     if (tokens <= 0) return;
     if (cache.tp == 1) {
         launch_fused_qk_kv_append<1>(cache, qkv, q_norm, k_norm, positions, tokens, q_out,
-                                     k_scratch, stream, pt);
+                                     k_scratch, stream, pt, rope);
     } else {
         launch_fused_qk_kv_append<2>(cache, qkv, q_norm, k_norm, positions, tokens, q_out,
-                                     k_scratch, stream, pt);
+                                     k_scratch, stream, pt, rope);
     }
 }
 

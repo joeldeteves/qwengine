@@ -128,6 +128,10 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     cfg.rotary_dim = static_cast<std::int32_t>(std::lround(partial * cfg.qsa_head_dim));
     expect_f(cfg.rope_theta, kRopeTheta, "rope_theta");
     expect(cfg.rotary_dim, kQsaRotaryDim, "rotary dims");
+    cfg.mrope_interleaved = get_or<bool>(rope, "mrope_interleaved", true);
+    if (const auto it = rope.find("mrope_section"); it != rope.end() && it->is_array() && it->size() == 3) {
+        for (int i = 0; i < 3; ++i) cfg.mrope_section[i] = (*it)[i].get<std::int32_t>();
+    }
 
     cfg.indexer_heads    = get<std::int32_t>(c, "indexer_n_heads");
     cfg.indexer_head_dim = get<std::int32_t>(c, "indexer_head_dim");
@@ -183,6 +187,44 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     }
     if (cfg.eos_token_ids.empty()) {
         cfg.eos_token_ids = {get<std::int32_t>(c, "eos_token_id")};
+    }
+
+    if (const auto vit = root.find("vision_config"); vit != root.end() && vit->is_object()) {
+        const json& vc = *vit;
+        cfg.vision.present           = true;
+        cfg.vision.depth             = get_or<std::int32_t>(vc, "depth", 27);
+        cfg.vision.hidden_size       = get_or<std::int32_t>(vc, "hidden_size", 1152);
+        cfg.vision.num_heads         = get_or<std::int32_t>(vc, "num_heads", 16);
+        cfg.vision.intermediate_size = get_or<std::int32_t>(vc, "intermediate_size", 4304);
+        cfg.vision.out_hidden_size   = get_or<std::int32_t>(vc, "out_hidden_size", kHidden);
+        cfg.vision.in_channels       = get_or<std::int32_t>(vc, "in_channels", 3);
+        cfg.vision.patch_size        = get_or<std::int32_t>(vc, "patch_size", 16);
+        cfg.vision.temporal_patch    = get_or<std::int32_t>(vc, "temporal_patch_size", 2);
+        cfg.vision.spatial_merge     = get_or<std::int32_t>(vc, "spatial_merge_size", 2);
+        cfg.vision.num_pos_embeds    = get_or<std::int32_t>(vc, "num_position_embeddings", 2304);
+        if (const auto rp = vc.find("rope_parameters"); rp != vc.end() && rp->is_object()) {
+            cfg.vision.rope_theta = get_or<float>(*rp, "rope_theta", 10000.0f);
+        } else {
+            cfg.vision.rope_theta = get_or<float>(vc, "rope_theta", 10000.0f);
+        }
+        cfg.vision.image_token_id  = get_or<std::int32_t>(root, "image_token_id", 248056);
+        cfg.vision.video_token_id  = get_or<std::int32_t>(root, "video_token_id", 248057);
+        cfg.vision.vision_start_id = get_or<std::int32_t>(root, "vision_start_token_id", 248053);
+        cfg.vision.vision_end_id   = get_or<std::int32_t>(root, "vision_end_token_id", 248054);
+        const auto pp_path         = model_dir / "preprocessor_config.json";
+        if (std::filesystem::exists(pp_path)) {
+            const json pp = read_json(pp_path);
+            if (const auto sz = pp.find("size"); sz != pp.end() && sz->is_object()) {
+                cfg.vision.min_pixels = get_or<std::int64_t>(*sz, "shortest_edge", 65536);
+                cfg.vision.max_pixels = get_or<std::int64_t>(*sz, "longest_edge", 16777216);
+            }
+            if (const auto m = pp.find("image_mean"); m != pp.end() && m->is_array() && m->size() == 3) {
+                for (int i = 0; i < 3; ++i) cfg.vision.image_mean[i] = (*m)[i].get<float>();
+            }
+            if (const auto s = pp.find("image_std"); s != pp.end() && s->is_array() && s->size() == 3) {
+                for (int i = 0; i < 3; ++i) cfg.vision.image_std[i] = (*s)[i].get<float>();
+            }
+        }
     }
     return cfg;
 }

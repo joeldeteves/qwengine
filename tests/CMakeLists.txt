@@ -58,3 +58,18 @@ target_link_libraries(test_paged_parallel PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME paged_parallel COMMAND test_paged_parallel)
+
+add_executable(test_vision test_vision.cu)
+qwengine_internal_includes(test_vision)
+target_link_libraries(test_vision PRIVATE
+  qwengine_engine
+  qwengine_model
+  qwengine_vision_io
+  qwengine_serve_protocol
+  qwengine_kernels_vision
+  qwengine_kernels_qsa
+  qwengine_kernels_head
+  qwengine_core
+  CUDA::cudart
+  CUDA::cublas)
+add_test(NAME vision COMMAND test_vision)

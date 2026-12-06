@@ -17,7 +17,7 @@ qwengine_internal_includes(qwengine_serve_protocol)
 target_include_directories(qwengine_serve_protocol PUBLIC
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(qwengine_serve_protocol
-  PUBLIC qwengine_text Threads::Threads qwengine::json qwengine::httplib spdlog::spdlog)
+  PUBLIC qwengine_text qwengine_vision_io Threads::Threads qwengine::json qwengine::httplib spdlog::spdlog)
 
 # qwengine_serve: the HTTP server and generation service over the Engine.
 if(TARGET qwengine_engine)

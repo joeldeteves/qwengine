@@ -72,6 +72,20 @@ struct SpeculativeOptions {
     std::uint32_t max_lookup_drafts = 0;
 };
 
+struct VisionOptions {
+    bool enabled                  = true;
+    std::int64_t min_pixels       = 65536;
+    std::int64_t max_pixels       = 1048576;
+    std::int64_t video_min_pixels = 65536;
+    std::int64_t video_max_pixels = 262144;
+    double video_fps              = 2.0;
+    std::int32_t min_frames       = 4;
+    std::int32_t max_frames       = 64;
+    std::size_t max_media_bytes   = 64ULL * 1024ULL * 1024ULL;
+    bool allow_remote_media       = false;
+    bool allow_private_media_urls = false;
+};
+
 struct EngineOptions {
     std::filesystem::path model_dir;
     // Optional DFlash2 block-diffusion draft checkpoint directory.
@@ -97,6 +111,7 @@ struct EngineOptions {
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
     std::uint32_t snapshots  = 6;
+    VisionOptions vision;
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;
@@ -263,9 +278,25 @@ enum class ChatRole : std::uint8_t {
     Tool,
 };
 
+enum class ChatContentPartKind : std::uint8_t {
+    Text,
+    Image,
+    Video,
+};
+
+struct ChatContentPart {
+    ChatContentPartKind kind = ChatContentPartKind::Text;
+    std::string text;                      // Kind::Text
+    std::string url;                       // Kind::Image or single-URL Kind::Video
+    std::vector<std::string> video_frames; // Kind::Video frame-array form
+    std::optional<double> video_fps;       // optional per-video FPS override
+};
+
 struct ChatMessage {
     ChatRole role = ChatRole::User;
     std::string content;
+    // Optional structured multimodal parts in reading order. When non-empty, supersedes `content`.
+    std::vector<ChatContentPart> parts;
     std::string reasoning_content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;

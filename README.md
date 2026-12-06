@@ -16,7 +16,8 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 - **Single-process Tensor Parallelism (`--tp 2 --devices 0,1`)**: Shards MoE experts, GDN heads, QSA heads + KV cache, and `lm_head` across two P2P-capable GPUs inside one process (zero NCCL / MPI dependency) using fused P2P all-reduce + `gr_write` kernels (`~7–11 us`/AR over PCIe Gen4) and dual-GPU CUDA Graphs (`T = 1..8`). Cuts per-GPU VRAM nearly in half (`~11.6 GiB/GPU` at 8K ctx with DFlash2; `~14.9 GiB/GPU` at 512K ctx) while accelerating decode by **1.18–1.28×**.
 - **Unified Paged KV Pool & Concurrent Batched Decode (`--parallel 1..8`)**: Unified 64-token physical KV + indexer page pool with hash-keyed refcounted prefix page sharing (APC) and coupled recurrent checkpoints. Preserves full single-request `--ctx` capacity and full **DFlash2/MTP** CUDA-Graph speed at `B = 1` while automatically switching to **true batched decode CUDA Graphs** for `B = 2..8` across both TP=1 and TP=2 (`~630 tok/s` aggregate at `B = 8` on dual RTX A6000 TP=2).
 - **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
-- **OpenAI-compatible HTTP server (`qwengine-serve`)**: Text-only streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
+- **Native Image & Video Vision (`model.visual.*`)**: Loads all 333 BF16 ViT weights (`851.8 MiB`, 27 blocks, 2D axial RoPE, bilinear `pos_embed`, spatial `2×2` merger) directly from the existing Qwen4 safetensors checkpoint with zero conversion. Supports 3D interleaved M-RoPE across QSA, indexer, and DFlash2, inline base64 images & video frame arrays, encoded video containers (`.mp4`/`.webm`/`.mkv` via `ffmpeg`/`ffprobe`), opt-in SSRF-guarded remote URLs (`--allow-remote-media`), anti-injection token expansion, and SHA-256 content-hashed multimodal APC prefix caching.
+- **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming multimodal `/v1/chat/completions` (text, `image_url`/`image`, `video_url`/`video`), `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
 ## Measured Performance
 
@@ -98,7 +99,8 @@ Measured streaming 256 output tokens per request (`temperature = 0.7`) with a sh
   - **32 GB (e.g. RTX 5090):** Fits full **256K context** (`k8v8`) with `embed_tokens` in VRAM (`23.85 GiB`).
   - **48 GB+ (e.g. RTX A6000, A40, A100 80 GB):** Fits full **1M context** (`--ctx 1048576`) in either `--kv k8v8` (`~33.3 GiB`) or `--kv bf16` (`~43.2 GiB`).
 - **System RAM:** `>= 32 GB` (64 GB+ recommended so the `19.07 GiB` `mmap`'d PLE table stays hot in the Linux page cache; SSD paging will heavily bottleneck decode).
-- **Toolchain:** Linux x86_64, `git`, `curl`, CMake >= 3.28, Ninja, C++20 compiler, CUDA Toolkit (12.8+ / 13.x; `nvcc` supporting your target arch).
+- **Toolchain:** Linux x86_64, `git`, `curl`, `libcurl` dev headers (optional, required for `--allow-remote-media`), CMake >= 3.28, Ninja, C++20 compiler, CUDA Toolkit (12.8+ / 13.x; `nvcc` supporting your target arch).
+- **Optional runtime tool:** `ffmpeg` and `ffprobe` on `PATH` for decoding encoded video containers (`.mp4`, `.webm`, `.mkv`) sent via `video_url`; still images (PNG/JPEG/BMP/GIF) and video frame arrays require no external tools.
 
 ## Quick Install (RTX 5090 / `sm_120a`, Linux x86_64)
 
@@ -235,7 +237,7 @@ To split weights and KV cache across two P2P-capable GPUs (e.g. dual RTX A6000 o
 Exposes:
 - `GET /health`
 - `GET /v1/models`
-- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort`, `enable_thinking`, `tools`, `timings_per_token`; text-only, media/image content parts are rejected)
+- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort`, `enable_thinking`, `tools`, `timings_per_token`, and multimodal `image_url` / `image` / `video_url` / `video` content parts; audio parts return `400 modality_not_supported`)
 
 ### Benchmark (`qwengine-bench`)
 
@@ -254,7 +256,7 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
 - **Exact branchless FP8 & NVFP4 codecs (`src/kernels/common/fp4_fp8_codec.cuh`)**: On `sm_80`/`sm_86`, `E4M3FN -> half2/bf16x2` and `E2M1 <-> half2/bf16x2/float` use branchless integer bit-manipulation and FP16-product arithmetic instead of slow CUDA software fallbacks, while `sm_89+` / `sm_100+` continue compiling to native PTX instructions.
 - **SM_90+ feature guards**: Programmatic Dependent Launch (`pdl.cuh`, `moe_decode.cu`) compiles to no-ops below `sm_90`, and the SM_90+ Thread Block Cluster `gr_norm_down` kernel (`gr.cu`) automatically falls back to `gr_norm` + FP8 `SiluQuarter`.
 - **FP8 GEMM dispatch (`fp8_launch.cuh`)**: Standard weight-only FP8/NVFP4 decode and cuBLAS BF16/FP16 prefill paths run natively on Ampere; the `A8W8` FP8-activation path (`launch_fp8_a8`, requiring `sm_89+`) is compile-time guarded.
-- **Validation**: All 6 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`) pass on `sm_86` (single- and dual-GPU).
+- **Validation**: All 7 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`, `vision`) pass on `sm_86` (single- and dual-GPU), including 27-layer `Qwen3VLVisionModel` PyTorch FP32 oracle parity (`cos = 0.9989–0.9998`).
 
 ## Tensor Parallelism (`--tp 2`) & Concurrent Batching (`--parallel N`)
 
@@ -278,6 +280,34 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
   - `--parallel N`: Number of concurrent sequence slots (`1..8`, default `1`; `--parallel 1` stays on the contiguous single-slot path).
   - `--batch-min N`: Minimum active decoding slots required to enter batched decode (`0` = auto `2`, or `2..8` to keep small batches on interleaved DFlash2).
   - `--snapshots N`: Pinned-host recurrent checkpoint slots backing prefix cache hits (default `6`).
+
+## Native Vision Support (Images & Video)
+
+`Qwen4-35B-A3B` checkpoints include a 27-block Qwen3-VL vision tower (`model.visual.*`, `851.8 MiB` BF16, `hidden_size=1152`, `num_heads=16`, `patch_size=16`, `spatial_merge=2`, `temporal_patch=2`, `out_hidden_size=2048`). When present, `qwengine` loads it automatically (on TP=2, placed on GPU 1 to balance VRAM against DFlash2 on GPU 0; disable with `--no-vision`).
+
+### Supported OpenAI Multimodal Content Parts
+
+| Part Type | Payload | Notes |
+|---|---|---|
+| `image_url` / `image` | `{"url": "data:image/png;base64,..."}` or string | PNG, JPEG, BMP, GIF decoded via embedded `stb_image`, smart-resized to multiples of 32 px |
+| `video_url` | `{"url": "data:video/mp4;base64,..."}` | Decoded via `ffprobe` + `ffmpeg` (`-fps_mode passthrough`), sampled at `--vision-video-fps` (default `2.0`) with Qwen4 `<t.t seconds>` timestamp tokens |
+| `video` (frame array) | `{"video": ["data:image/...", ...], "fps": 2.0}` | Decoded directly via `stb_image` with no `ffmpeg` dependency |
+| `input_audio` / `audio` | — | Rejected cleanly with HTTP `400` (`modality_not_supported`) |
+
+### Security & Caching Guarantees
+
+- **Offline-by-default media**: Only inline `data:<mime>;base64,...` URIs are accepted by default. Remote `http(s)://` URLs require `--allow-remote-media` and enforce an SSRF guard blocking loopback, RFC1918, link-local, CGNAT, and IPv6 ULA/link-local addresses (override only for trusted local networks with `--allow-private-media-urls`) plus redirect re-validation and `--vision-max-media-bytes` caps.
+- **Anti-injection token expansion**: Literal special tokens inside user text (e.g. `<|vision_start|><|image_pad|><|vision_end|>`) are isolated from structural media placeholders so user text can never forge visual slots or misalign embeddings.
+- **Content-hashed Multimodal APC**: Every media item is SHA-256 hashed over its preprocessed patches, `grid_thw`, and timestamps and salted into the KV page hash. Multi-turn conversations reuse cached image/video KV pages and skip re-running the ViT, while swapping two same-dimension images never causes a false prefix cache hit.
+
+### Vision CLI Flags
+
+- `--no-vision`: Skip loading `model.visual.*` (saves `851.8 MiB` VRAM; rejects image/video inputs).
+- `--vision-min-pixels N` / `--vision-max-pixels N`: Per-image pixel bounds (default `65536` .. `16777216`).
+- `--vision-video-max-pixels N`: Total video pixel budget across sampled frames (default `16777216`).
+- `--vision-video-fps F` / `--vision-max-frames N`: Default video sampling rate (`2.0` fps) and frame cap (`64`).
+- `--vision-max-media-bytes N`: Max raw/decoded payload size per media item (default `64 MiB`).
+- `--allow-remote-media` / `--allow-private-media-urls`: Opt-in `http(s)://` fetching and private-IP override.
 
 ## Architecture Notes (`Qwen4-35B-A3B`)
 

@@ -24,7 +24,8 @@ template <int TP>
 __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
     const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
-    __nv_bfloat162* __restrict__ q_out, __nv_bfloat162* __restrict__ k_out, std::int32_t tokens) {
+    __nv_bfloat162* __restrict__ q_out, __nv_bfloat162* __restrict__ k_out, std::int32_t tokens,
+    QsaRopeView rope) {
     using G                     = qsa::KvGeometry<TP>;
     constexpr int kRowsPerToken = G::Heads + G::KVHeads;
     pdl_trigger();
@@ -66,9 +67,17 @@ __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
 
     const int frequency = 2 * (lane & (kRotaryPairs - 1));
     float s0, c0, s1, c1;
-    const std::int32_t position = positions[token];
-    qsa_rope_sincos(position, frequency, &s0, &c0);
-    qsa_rope_sincos(position, frequency + 1, &s1, &c1);
+    if (rope.mrope_positions != nullptr) {
+        const int3 pos3d = rope.mrope_positions[token];
+        qsa_mrope_sincos(pos3d, frequency, &s0, &c0);
+        qsa_mrope_sincos(pos3d, frequency + 1, &s1, &c1);
+    } else {
+        const std::int32_t delta = rope.rope_deltas ? rope.rope_deltas[token]
+                                 : (rope.rope_delta ? *rope.rope_delta : 0);
+        const std::int32_t rpos  = positions[token] + delta;
+        qsa_rope_sincos(rpos, frequency, &s0, &c0);
+        qsa_rope_sincos(rpos, frequency + 1, &s1, &c1);
+    }
     const float2 own     = __bfloat1622float2(out[0]);
     const float2 partner = make_float2(__shfl_xor_sync(kFullWarpMask, own.x, kRotaryPairs),
                                        __shfl_xor_sync(kFullWarpMask, own.y, kRotaryPairs));
@@ -91,26 +100,26 @@ __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
 template <int TP>
 void launch_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                          const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                         __nv_bfloat16* k_out, cudaStream_t stream) {
+                         __nv_bfloat16* k_out, cudaStream_t stream, QsaRopeView rope) {
     using G         = qsa::KvGeometry<TP>;
     const int rows  = tokens * (G::Heads + G::KVHeads);
     CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kernel<TP>, dim3((rows + kRowsPerCta - 1) / kRowsPerCta),
                           dim3(kRowsPerCta * 32), 0, stream, qkv, q_norm, k_norm, positions,
                           reinterpret_cast<__nv_bfloat162*>(q_out),
-                          reinterpret_cast<__nv_bfloat162*>(k_out), tokens));
+                          reinterpret_cast<__nv_bfloat162*>(k_out), tokens, rope));
 }
 
 }  // namespace
 
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t tp) {
+                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t tp, QsaRopeView rope) {
     if (tp != 1 && tp != 2) throw std::invalid_argument("qsa_qk_norm_rope: tp must be 1 or 2");
     if (tokens <= 0) return;
     if (tp == 1) {
-        launch_qk_norm_rope<1>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream);
+        launch_qk_norm_rope<1>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream, rope);
     } else {
-        launch_qk_norm_rope<2>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream);
+        launch_qk_norm_rope<2>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream, rope);
     }
 }
 

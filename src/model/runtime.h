@@ -14,6 +14,8 @@
 #include "model/dflash_weights.h"
 #include "model/forward.h"
 #include "model/state.h"
+#include "model/vision_encoder.h"
+#include "model/vision_weights.h"
 #include "model/weights.h"
 #include "model/workspace.h"
 
@@ -46,6 +48,18 @@ struct RuntimeOptions {
     int tp_size                      = 1;
     std::array<int, 2> devices       = {0, 1};
     int32_t max_parallel             = 1;
+    bool load_vision                 = true;
+};
+
+// Optional multimodal payload for one prefill chunk of T tokens:
+//   - mrope_positions: host int3 [T] (t, h, w) per token; nullptr => standard 1D positions.
+//   - vis_rows: host int32 [vis_count], chunk-local row indices [0..T-1] of visual pad tokens.
+//   - vis_embeds_host: host BF16 [vis_count][2048], projected visual embeddings to scatter into X.
+struct ChunkVisionData {
+    const int3* mrope_positions        = nullptr;
+    int32_t vis_count                  = 0;
+    const int32_t* vis_rows            = nullptr;
+    const __nv_bfloat16* vis_embeds_host = nullptr;
 };
 
 struct PrefillHooks {
@@ -81,6 +95,12 @@ public:
     }
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] bool has_vision() const noexcept { return vision_encoder_ != nullptr; }
+    [[nodiscard]] VisionEncoder* vision_encoder() const noexcept { return vision_encoder_.get(); }
+    [[nodiscard]] int vision_device() const noexcept { return vision_device_; }
+    [[nodiscard]] cudaStream_t vision_stream() const noexcept {
+        return stream_[std::size_t(vision_rank_)];
+    }
     [[nodiscard]] ModelState& state(int rank = 0) noexcept { return *state_[std::size_t(rank)]; }
     [[nodiscard]] const ModelState& state(int rank = 0) const noexcept {
         return *state_[std::size_t(rank)];
@@ -114,6 +134,13 @@ public:
     [[nodiscard]] int32_t position(int32_t slot = 0) const noexcept {
         return position_[std::size_t(slot)];
     }
+    [[nodiscard]] int32_t mrope_pos_delta(int32_t slot = 0) const noexcept {
+        return mrope_pos_delta_[std::size_t(slot)];
+    }
+    void set_mrope_pos_delta(int32_t slot, int32_t delta) {
+        check_slot(slot);
+        mrope_pos_delta_[std::size_t(slot)] = delta;
+    }
     [[nodiscard]] const io::NgramHistory& ngram_history(int32_t slot = 0) const noexcept {
         return history_[std::size_t(slot)];
     }
@@ -121,11 +148,13 @@ public:
     // Eager prefill of `tokens` at the slot's current position (chunks of prefill_chunk). When MTP
     // is enabled, the MTP layer runs over every prompt position whose next token is known.
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,
-                 std::optional<int32_t> next_token = std::nullopt, int32_t slot = 0);
+                 std::optional<int32_t> next_token = std::nullopt, int32_t slot = 0,
+                 const ChunkVisionData* vision = nullptr);
     // Run a single eager prefill chunk (size <= prefill_chunk) on `slot` for chunked prefill.
     void prefill_one_chunk(std::span<const int32_t> tokens,
                            std::optional<int32_t> next_token = std::nullopt,
-                           const PrefillHooks* hooks = nullptr, int32_t slot = 0);
+                           const PrefillHooks* hooks = nullptr, int32_t slot = 0,
+                           const ChunkVisionData* vision = nullptr);
     [[nodiscard]] int32_t last_rows(int32_t slot = 0) const noexcept {
         return last_rows_[std::size_t(slot)];
     }
@@ -151,7 +180,8 @@ public:
 
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                       const PrefillHooks* hooks, int32_t slot);
+                       const PrefillHooks* hooks, int32_t slot,
+                       const ChunkVisionData* vision = nullptr);
     void check_slot(int32_t slot) const;
 
     struct DFlashSlotSupp {
@@ -173,6 +203,10 @@ private:
     std::array<cudaStream_t, 2> aux_stream_{nullptr, nullptr};  // short parallel branches inside a layer
     std::array<ModelWeights, 2> weights_{};
     DFlashWeights dflash_weights_;
+    VisionWeights vision_weights_;
+    std::unique_ptr<VisionEncoder> vision_encoder_;
+    int vision_rank_   = 0;
+    int vision_device_ = 0;
     std::unique_ptr<io::PleStore> ple_store_;
     std::array<std::unique_ptr<ModelState>, 2> state_{};
     std::array<std::unique_ptr<WorkspaceBuffer>, 2> workspace_{};
@@ -182,6 +216,7 @@ private:
     std::array<std::unique_ptr<Forward>, 2> forward_{};
     std::array<io::NgramHistory, dims::kMaxStepTokens> history_{};
     std::array<int32_t, dims::kMaxStepTokens> position_{};
+    std::array<int32_t, dims::kMaxStepTokens> mrope_pos_delta_{};
     std::array<int32_t, dims::kMaxStepTokens> last_rows_{};
     bool paged_mode_ = false;
     uint32_t seq_    = 0;

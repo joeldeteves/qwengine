@@ -28,10 +28,10 @@ constexpr int kSingleCtaMaxTokens  = 16;
 constexpr int kIdxRotaryPairs      = 16;                // lanes 0..15: dims 0..31; 16..31: 32..63
 
 // RMSNorm (eps 1e-6, FP32 multiplier) of one 128-wide row held as pairs (lane, lane + 32), BF16
-// rounding, then NeoX RoPE of dims [0, 64) (the step-0 pairs) at `position`, BF16 rounding.
-__device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* weight,
-                                                  std::int32_t position, int lane,
-                                                  __nv_bfloat162 (&out)[2]) {
+// rounding, then NeoX RoPE (3D interleaved M-RoPE at pos3d) of dims [0, 64), BF16 rounding.
+__device__ __forceinline__ void idx_norm_rope_row_3d(float2 (&x)[2], const float2* weight,
+                                                     int3 pos3d, int lane,
+                                                     __nv_bfloat162 (&out)[2]) {
     float sum = 0.0f;
 #pragma unroll
     for (int s = 0; s < 2; ++s) sum = __fadd_rn(sum, __fmaf_rn(x[s].x, x[s].x, __fmul_rn(x[s].y, x[s].y)));
@@ -44,8 +44,8 @@ __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* 
     }
     const int frequency = 2 * (lane & (kIdxRotaryPairs - 1));
     float s0, c0, s1, c1;
-    qsa_rope_sincos(position, frequency, &s0, &c0);
-    qsa_rope_sincos(position, frequency + 1, &s1, &c1);
+    qsa_mrope_sincos(pos3d, frequency, &s0, &c0);
+    qsa_mrope_sincos(pos3d, frequency + 1, &s1, &c1);
     const float2 own     = __bfloat1622float2(out[0]);
     const float2 partner = make_float2(__shfl_xor_sync(kFullWarpMask, own.x, kIdxRotaryPairs),
                                        __shfl_xor_sync(kFullWarpMask, own.y, kIdxRotaryPairs));
@@ -57,6 +57,12 @@ __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* 
     out[0] = first_half ? __floats2bfloat162_rn(rx.x, ry.x) : __floats2bfloat162_rn(rx.y, ry.y);
 }
 
+__device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* weight,
+                                                  std::int32_t position, int lane,
+                                                  __nv_bfloat162 (&out)[2]) {
+    idx_norm_rope_row_3d(x, weight, make_int3(position, position, position), lane, out);
+}
+
 // Row `row` of the prepare work list: rows [0, 4T) are query rows (token-major, head-minor), rows
 // [4T, 4T + blocks) are the batch's completed blocks starting at block p0 / 4.
 __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __restrict__ idx,
@@ -66,8 +72,10 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
                                             const __nv_bfloat16* __restrict__ ring,
                                             __nv_bfloat16* __restrict__ block_keys,
                                             const std::int32_t* pt_row,
-                                            __nv_bfloat16* __restrict__ q_idx, int lane) {
-    const int query_rows = tokens * qsa::kIdxHeads;
+                                            __nv_bfloat16* __restrict__ q_idx, int lane,
+                                            QsaRopeView rope, const int3* slot_mrope_ring) {
+    const std::int32_t delta = rope.rope_delta ? *rope.rope_delta : 0;
+    const int query_rows     = tokens * qsa::kIdxHeads;
     if (row < query_rows) {
         const int token = row / qsa::kIdxHeads;
         const int head  = row % qsa::kIdxHeads;
@@ -75,7 +83,11 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
             idx + static_cast<std::int64_t>(token) * qsa::kIdxLd + head * qsa::kIdxDim);
         float2 x[2] = {__bfloat1622float2(src[lane]), __bfloat1622float2(src[lane + 32])};
         __nv_bfloat162 out[2];
-        idx_norm_rope_row(x, q_norm, p0 + token, lane, out);
+        if (rope.mrope_positions != nullptr) {
+            idx_norm_rope_row_3d(x, q_norm, rope.mrope_positions[token], lane, out);
+        } else {
+            idx_norm_rope_row(x, q_norm, p0 + token + delta, lane, out);
+        }
         auto* dst = reinterpret_cast<__nv_bfloat162*>(q_idx + static_cast<std::int64_t>(row) *
                                                                   qsa::kIdxDim);
         dst[lane]      = out[0];
@@ -108,7 +120,17 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
         x[s] = __bfloat1622float2(__floats2bfloat162_rn(sum[s].x * 0.25f, sum[s].y * 0.25f));
     }
     __nv_bfloat162 out[2];
-    idx_norm_rope_row(x, k_norm, block * qsa::kBlock, lane, out);
+    const int block_start = block * qsa::kBlock;
+    if (rope.mrope_positions != nullptr) {
+        const int3 bp = (block_start >= p0)
+                            ? rope.mrope_positions[block_start - p0]
+                            : (slot_mrope_ring != nullptr
+                                   ? slot_mrope_ring[block_start % qsa::kRing]
+                                   : make_int3(block_start, block_start, block_start));
+        idx_norm_rope_row_3d(x, k_norm, bp, lane, out);
+    } else {
+        idx_norm_rope_row(x, k_norm, block_start + delta, lane, out);
+    }
     const int phys_block = (paged_kv_resolve_row(pt_row, block >> 4) << 4) | (block & 15);
     auto* dst = reinterpret_cast<__nv_bfloat162*>(
         block_keys + static_cast<std::int64_t>(phys_block) * qsa::kIdxDim);
@@ -117,10 +139,11 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
 }
 
 // Ring update: slot p % 16 <- raw key of p for the batch's last min(T, 16) positions.
-// 16 threads copy one 256-byte row.
+// 16 threads copy one 256-byte row. Also caches 3D M-RoPE positions when provided.
 __device__ __forceinline__ void ring_update(const __nv_bfloat16* __restrict__ idx, std::int32_t p0,
                                             std::int32_t tokens, __nv_bfloat16* __restrict__ ring,
-                                            int thread, int threads) {
+                                            int thread, int threads, QsaRopeView rope,
+                                            int3* slot_mrope_ring) {
     const int first = max(0, tokens - qsa::kRing);
     const int units = (tokens - first) * 16;
     for (int u = thread; u < units; u += threads) {
@@ -129,6 +152,11 @@ __device__ __forceinline__ void ring_update(const __nv_bfloat16* __restrict__ id
         const int4 value = load_vec<int4>(idx + static_cast<std::int64_t>(token) * qsa::kIdxLd +
                                           qsa::kIdxHeads * qsa::kIdxDim + chunk * 8);
         store_vec(ring + ((p0 + token) % qsa::kRing) * qsa::kIdxDim + chunk * 8, value);
+    }
+    if (slot_mrope_ring != nullptr && rope.mrope_positions != nullptr) {
+        for (int token = first + thread; token < tokens; token += threads) {
+            slot_mrope_ring[(p0 + token) % qsa::kRing] = rope.mrope_positions[token];
+        }
     }
 }
 
@@ -141,7 +169,7 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
     std::int32_t tokens, const float2* __restrict__ q_norm, const float2* __restrict__ k_norm,
     __nv_bfloat16* __restrict__ ring, __nv_bfloat16* __restrict__ block_keys,
-    __nv_bfloat16* __restrict__ q_idx, PageTableView pt) {
+    __nv_bfloat16* __restrict__ q_idx, PageTableView pt, QsaRopeView rope) {
     pdl_trigger();
     pdl_wait();
     idx                 = pdl_coherent(idx);
@@ -150,35 +178,40 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     const int slot      = paged_kv_slot(pt, 0);
     __nv_bfloat16* slot_ring =
         ring + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+    int3* slot_mrope_ring =
+        rope.mrope_ring ? rope.mrope_ring + static_cast<std::int64_t>(slot) * qsa::kRing : nullptr;
     const std::int32_t* pt_row = paged_kv_slot_row(pt, 0);
     const std::int32_t p0 = positions[0];
     const int rows      = tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock;
     if constexpr (SingleCta) {
         for (int row = warp; row < rows; row += kPrepareWarps) {
             prepare_row(row, idx, p0, tokens, q_norm, k_norm, slot_ring, block_keys, pt_row, q_idx,
-                        lane);
+                        lane, rope, slot_mrope_ring);
         }
         __syncthreads();
-        ring_update(idx, p0, tokens, slot_ring, static_cast<int>(threadIdx.x), kPrepareWarps * 32);
+        ring_update(idx, p0, tokens, slot_ring, static_cast<int>(threadIdx.x), kPrepareWarps * 32,
+                    rope, slot_mrope_ring);
     } else {
         const int row = static_cast<int>(blockIdx.x) * kPrepareWarps + warp;
         if (row < rows) {
             prepare_row(row, idx, p0, tokens, q_norm, k_norm, slot_ring, block_keys, pt_row, q_idx,
-                        lane);
+                        lane, rope, slot_mrope_ring);
         }
     }
 }
 
 __global__ __launch_bounds__(256) void indexer_ring_update_kernel(
     const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
-    std::int32_t tokens, __nv_bfloat16* __restrict__ ring, PageTableView pt) {
+    std::int32_t tokens, __nv_bfloat16* __restrict__ ring, PageTableView pt, QsaRopeView rope) {
     pdl_trigger();
     pdl_wait();
     const int slot = paged_kv_slot(pt, 0);
     __nv_bfloat16* slot_ring =
         ring + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+    int3* slot_mrope_ring =
+        rope.mrope_ring ? rope.mrope_ring + static_cast<std::int64_t>(slot) * qsa::kRing : nullptr;
     ring_update(pdl_coherent(idx), positions[0], tokens, slot_ring, static_cast<int>(threadIdx.x),
-                256);
+                256, rope, slot_mrope_ring);
 }
 
 // Batched decode prepare: one CTA (5 warps = 160 threads) per independent sequence token b.
@@ -188,15 +221,16 @@ __global__ __launch_bounds__(5 * 32) void indexer_prepare_batched_kernel(
     const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
     const float2* __restrict__ q_norm, const float2* __restrict__ k_norm,
     __nv_bfloat16* __restrict__ ring_base, __nv_bfloat16* __restrict__ block_keys,
-    __nv_bfloat16* __restrict__ q_idx, PageTableView pt) {
+    __nv_bfloat16* __restrict__ q_idx, PageTableView pt, QsaRopeView rope) {
     pdl_trigger();
     pdl_wait();
-    idx                    = pdl_coherent(idx);
-    const int token        = static_cast<int>(blockIdx.x);
-    const int warp         = static_cast<int>(threadIdx.x) >> 5;
-    const int lane         = static_cast<int>(threadIdx.x) & 31;
-    const std::int32_t pos = positions[token];
-    const int slot         = paged_kv_slot(pt, token);
+    idx                      = pdl_coherent(idx);
+    const int token          = static_cast<int>(blockIdx.x);
+    const int warp           = static_cast<int>(threadIdx.x) >> 5;
+    const int lane           = static_cast<int>(threadIdx.x) & 31;
+    const std::int32_t pos   = positions[token];
+    const std::int32_t delta = rope.rope_deltas ? rope.rope_deltas[token] : 0;
+    const int slot           = paged_kv_slot(pt, token);
     __nv_bfloat16* slot_ring =
         ring_base + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
 
@@ -205,7 +239,7 @@ __global__ __launch_bounds__(5 * 32) void indexer_prepare_batched_kernel(
             idx + static_cast<std::int64_t>(token) * qsa::kIdxLd + warp * qsa::kIdxDim);
         float2 x[2] = {__bfloat1622float2(src[lane]), __bfloat1622float2(src[lane + 32])};
         __nv_bfloat162 out[2];
-        idx_norm_rope_row(x, q_norm, pos, lane, out);
+        idx_norm_rope_row(x, q_norm, pos + delta, lane, out);
         auto* dst = reinterpret_cast<__nv_bfloat162*>(
             q_idx + static_cast<std::int64_t>(token * qsa::kIdxHeads + warp) * qsa::kIdxDim);
         dst[lane]      = out[0];
@@ -235,7 +269,7 @@ __global__ __launch_bounds__(5 * 32) void indexer_prepare_batched_kernel(
             x[s] = __bfloat1622float2(__floats2bfloat162_rn(sum[s].x * 0.25f, sum[s].y * 0.25f));
         }
         __nv_bfloat162 out[2];
-        idx_norm_rope_row(x, k_norm, block * qsa::kBlock, lane, out);
+        idx_norm_rope_row(x, k_norm, block * qsa::kBlock + delta, lane, out);
         const std::int32_t* pt_row = paged_kv_slot_row(pt, token);
         const int phys_block = (paged_kv_resolve_row(pt_row, block >> 4) << 4) | (block & 15);
         auto* dst = reinterpret_cast<__nv_bfloat162*>(
@@ -809,20 +843,21 @@ size_t indexer_state_bytes(int32_t capacity_tokens) {
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
-                     PageTableView pt) {
+                     PageTableView pt, QsaRopeView rope) {
     if (tokens <= 0) return;
     const auto* qn = reinterpret_cast<const float2*>(q_norm);
     const auto* kn = reinterpret_cast<const float2*>(k_norm);
     if (tokens <= kSingleCtaMaxTokens) {
         CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true>, dim3(1), dim3(kPrepareWarps * 32), 0, stream,
-                              idx, positions, tokens, qn, kn, ring, block_keys, q_idx, pt));
+                              idx, positions, tokens, qn, kn, ring, block_keys, q_idx, pt, rope));
     } else {
         const int max_rows = tokens * qsa::kIdxHeads + tokens / qsa::kBlock + 1;
         const int grid     = (max_rows + kPrepareWarps - 1) / kPrepareWarps;
         CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false>, dim3(grid), dim3(kPrepareWarps * 32), 0,
-                              stream, idx, positions, tokens, qn, kn, ring, block_keys, q_idx, pt));
+                              stream, idx, positions, tokens, qn, kn, ring, block_keys, q_idx, pt,
+                              rope));
         CUDA_CHECK(pdl_launch(indexer_ring_update_kernel, dim3(1), dim3(256), 0, stream, idx,
-                              positions, tokens, ring, pt));
+                              positions, tokens, ring, pt, rope));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -830,13 +865,13 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
 void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                              const float* q_norm, const float* k_norm, __nv_bfloat16* ring_base,
                              __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, PageTableView pt,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, QsaRopeView rope) {
     if (tokens <= 0) return;
     const auto* qn = reinterpret_cast<const float2*>(q_norm);
     const auto* kn = reinterpret_cast<const float2*>(k_norm);
     CUDA_CHECK(pdl_launch(indexer_prepare_batched_kernel, dim3(static_cast<unsigned>(tokens)),
                           dim3(5 * 32), 0, stream, idx, positions, qn, kn, ring_base, block_keys,
-                          q_idx, pt));
+                          q_idx, pt, rope));
     CUDA_CHECK(cudaGetLastError());
 }
 

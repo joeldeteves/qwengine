@@ -178,12 +178,13 @@ void StepRunner::enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s
                               &in_dev_[0]->slot, st.num_pages()};
     if (!transition_done) step_mtp_transition(in_dev_[0], out_dev_[0], T, scratch_[0], s);
     StepIo bio;
-    bio.T           = T;
-    bio.tokens      = scratch_[0]->alignment_ids;
-    bio.positions   = in_dev_[0]->positions;
-    bio.pass        = T == 1 ? Pass::Decode : Pass::Verify;
-    bio.single_slot = &in_dev_[0]->slot;
-    bio.page_table  = pt;
+    bio.T               = T;
+    bio.tokens          = scratch_[0]->alignment_ids;
+    bio.positions       = in_dev_[0]->positions;
+    bio.pass            = T == 1 ? Pass::Decode : Pass::Verify;
+    bio.single_slot     = &in_dev_[0]->slot;
+    bio.page_table      = pt;
+    bio.rope.rope_delta = &in_dev_[0]->rope_delta;
     if (T == 1) {
         fwd.mtp_layer(x_src, bio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
@@ -193,11 +194,12 @@ void StepRunner::enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s
         fwd.mtp_layer_kv_prep(x_src, bio, s);
         step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_[0], x_ar_[0], s, tp);
         StepIo mio1;
-        mio1.T           = 1;
-        mio1.positions   = &scratch_[0]->bridge_pos;
-        mio1.pass        = Pass::Decode;
-        mio1.single_slot = &in_dev_[0]->slot;
-        mio1.page_table  = pt;
+        mio1.T               = 1;
+        mio1.positions       = &scratch_[0]->bridge_pos;
+        mio1.pass            = Pass::Decode;
+        mio1.single_slot     = &in_dev_[0]->slot;
+        mio1.page_table      = pt;
+        mio1.rope.rope_delta = &in_dev_[0]->rope_delta;
         fwd.mtp_layer_finish_single(x_ar_[0], mio1, s);
         fwd.final_mixer(m.mixer, x_ar_[0], 1, ws.mix, s);
         draft_and_advance(&scratch_[0]->bridge_pos, 0, &dists_->next[0], nullptr, nullptr, s,
@@ -209,12 +211,13 @@ void StepRunner::enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s
                                               &scratch_[1]->ar_token[i], sizeof(int32_t), s);
         }
         StepIo aio;
-        aio.T           = 1;
-        aio.tokens      = &scratch_[0]->ar_token[i];
-        aio.positions   = &scratch_[0]->ar_positions[i];
-        aio.pass        = Pass::Decode;
-        aio.single_slot = &in_dev_[0]->slot;
-        aio.page_table  = pt;
+        aio.T               = 1;
+        aio.tokens          = &scratch_[0]->ar_token[i];
+        aio.positions       = &scratch_[0]->ar_positions[i];
+        aio.pass            = Pass::Decode;
+        aio.single_slot     = &in_dev_[0]->slot;
+        aio.page_table      = pt;
+        aio.rope.rope_delta = &in_dev_[0]->rope_delta;
         fwd.mtp_layer(x_ar_[0], aio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
         const bool need_hidden = (i + 2 < kMtpDrafts);
@@ -232,12 +235,13 @@ void StepRunner::enqueue_mtp_rank1(int32_t T, const float* x_src, cudaStream_t s
                               &in_dev_[1]->slot, st.num_pages()};
     step_mtp_transition(in_dev_[1], out_dev_[1], T, scratch_[1], s);
     StepIo bio;
-    bio.T           = T;
-    bio.tokens      = scratch_[1]->alignment_ids;
-    bio.positions   = in_dev_[1]->positions;
-    bio.pass        = T == 1 ? Pass::Decode : Pass::Verify;
-    bio.single_slot = &in_dev_[1]->slot;
-    bio.page_table  = pt;
+    bio.T               = T;
+    bio.tokens          = scratch_[1]->alignment_ids;
+    bio.positions       = in_dev_[1]->positions;
+    bio.pass            = T == 1 ? Pass::Decode : Pass::Verify;
+    bio.single_slot     = &in_dev_[1]->slot;
+    bio.page_table      = pt;
+    bio.rope.rope_delta = &in_dev_[1]->rope_delta;
     if (T == 1) {
         fwd.mtp_layer(x_src, bio, s);
         CUDA_CHECK(cudaMemcpyAsync(x_ar_[1], ws.X_mtp, sizeof(float) * dims::kStreamHidden,
@@ -246,22 +250,24 @@ void StepRunner::enqueue_mtp_rank1(int32_t T, const float* x_src, cudaStream_t s
         fwd.mtp_layer_kv_prep(x_src, bio, s);
         step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_[1], x_ar_[1], s, 2);
         StepIo mio1;
-        mio1.T           = 1;
-        mio1.positions   = &scratch_[1]->bridge_pos;
-        mio1.pass        = Pass::Decode;
-        mio1.single_slot = &in_dev_[1]->slot;
-        mio1.page_table  = pt;
+        mio1.T               = 1;
+        mio1.positions       = &scratch_[1]->bridge_pos;
+        mio1.pass            = Pass::Decode;
+        mio1.single_slot     = &in_dev_[1]->slot;
+        mio1.page_table      = pt;
+        mio1.rope.rope_delta = &in_dev_[1]->rope_delta;
         fwd.mtp_layer_finish_single(x_ar_[1], mio1, s);
     }
     for (int32_t i = 0; i + 1 < kMtpDrafts; ++i) {
         rt_.comm()->send_bytes_from_rank0(1, nullptr, nullptr, sizeof(int32_t), s);
         StepIo aio;
-        aio.T           = 1;
-        aio.tokens      = &scratch_[1]->ar_token[i];
-        aio.positions   = &scratch_[1]->ar_positions[i];
-        aio.pass        = Pass::Decode;
-        aio.single_slot = &in_dev_[1]->slot;
-        aio.page_table  = pt;
+        aio.T               = 1;
+        aio.tokens          = &scratch_[1]->ar_token[i];
+        aio.positions       = &scratch_[1]->ar_positions[i];
+        aio.pass            = Pass::Decode;
+        aio.single_slot     = &in_dev_[1]->slot;
+        aio.page_table      = pt;
+        aio.rope.rope_delta = &in_dev_[1]->rope_delta;
         fwd.mtp_layer(x_ar_[1], aio, s);
         const bool need_hidden = (i + 2 < kMtpDrafts);
         if (need_hidden) {
@@ -321,13 +327,14 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
                              use_slot_dists ? slot_dists_ : nullptr,
                              use_slot_dists ? dists_ : nullptr, s);
     StepIo io;
-    io.T           = T;
-    io.tokens      = in_dev_[0]->tokens;
-    io.positions   = in_dev_[0]->positions;
-    io.pass        = T == 1 ? Pass::Decode : Pass::Verify;
-    io.single_slot = &in_dev_[0]->slot;
-    io.page_table  = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr, &in_dev_[0]->slot,
-                      st.num_pages()};
+    io.T               = T;
+    io.tokens          = in_dev_[0]->tokens;
+    io.positions       = in_dev_[0]->positions;
+    io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
+    io.single_slot     = &in_dev_[0]->slot;
+    io.page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr, &in_dev_[0]->slot,
+                          st.num_pages()};
+    io.rope.rope_delta = &in_dev_[0]->rope_delta;
     fwd.embed(io, s);
     for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
     fwd.final_mixer(rt_.weights(0).mixer(), ws.X, T, ws.mix, s);
@@ -408,13 +415,14 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft) {
     step_copy(in_dev_[1], in_mapped_, sizeof(StepInDev), s);
     step_prepare_single_slot(in_dev_[1], st.gdn_control(), nullptr, nullptr, nullptr, nullptr, s);
     StepIo io;
-    io.T           = T;
-    io.tokens      = in_dev_[1]->tokens;
-    io.positions   = in_dev_[1]->positions;
-    io.pass        = T == 1 ? Pass::Decode : Pass::Verify;
-    io.single_slot = &in_dev_[1]->slot;
-    io.page_table  = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr, &in_dev_[1]->slot,
-                      st.num_pages()};
+    io.T               = T;
+    io.tokens          = in_dev_[1]->tokens;
+    io.positions       = in_dev_[1]->positions;
+    io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
+    io.single_slot     = &in_dev_[1]->slot;
+    io.page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr, &in_dev_[1]->slot,
+                          st.num_pages()};
+    io.rope.rope_delta = &in_dev_[1]->rope_delta;
     fwd.embed(io, s);
     for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
     fwd.final_mixer(rt_.weights(1).mixer(), ws.X, T, ws.mix, s);
@@ -456,13 +464,14 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) 
                                  r == 0 ? configs_dev_ : nullptr, r == 0 ? config_dev_ : nullptr,
                                  (r == 0 && use_slot_dists) ? slot_dists_ : nullptr,
                                  (r == 0 && use_slot_dists) ? dists_ : nullptr, s);
-        io[std::size_t(r)].T           = T;
-        io[std::size_t(r)].tokens      = in_dev_[std::size_t(r)]->tokens;
-        io[std::size_t(r)].positions   = in_dev_[std::size_t(r)]->positions;
-        io[std::size_t(r)].pass        = T == 1 ? Pass::Decode : Pass::Verify;
-        io[std::size_t(r)].single_slot = &in_dev_[std::size_t(r)]->slot;
-        io[std::size_t(r)].page_table  = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr,
-                                          &in_dev_[std::size_t(r)]->slot, st.num_pages()};
+        io[std::size_t(r)].T               = T;
+        io[std::size_t(r)].tokens          = in_dev_[std::size_t(r)]->tokens;
+        io[std::size_t(r)].positions       = in_dev_[std::size_t(r)]->positions;
+        io[std::size_t(r)].pass            = T == 1 ? Pass::Decode : Pass::Verify;
+        io[std::size_t(r)].single_slot     = &in_dev_[std::size_t(r)]->slot;
+        io[std::size_t(r)].page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr,
+                                              &in_dev_[std::size_t(r)]->slot, st.num_pages()};
+        io[std::size_t(r)].rope.rope_delta = &in_dev_[std::size_t(r)]->rope_delta;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
     for (int32_t l = 0; l < dims::kLayers; ++l) {
@@ -577,13 +586,14 @@ void StepRunner::enqueue_batched_rank0(int32_t B, cudaStream_t s) {
     const bool tp2 = rt_.tp_size() == 2;
     step_copy(batched_in_dev_[0], batched_in_mapped_, sizeof(BatchedStepInDev), s);
     StepIo io;
-    io.T          = B;
-    io.tokens     = batched_in_dev_[0]->tokens;
-    io.positions  = batched_in_dev_[0]->positions;
-    io.pass       = Pass::BatchedDecode;
-    io.slot_ids   = batched_in_dev_[0]->slot_ids;
-    io.page_table = {rt_.paged_mode() ? st.page_table_base() : nullptr,
-                     batched_in_dev_[0]->slot_ids, nullptr, st.num_pages()};
+    io.T                = B;
+    io.tokens           = batched_in_dev_[0]->tokens;
+    io.positions        = batched_in_dev_[0]->positions;
+    io.pass             = Pass::BatchedDecode;
+    io.slot_ids         = batched_in_dev_[0]->slot_ids;
+    io.page_table       = {rt_.paged_mode() ? st.page_table_base() : nullptr,
+                           batched_in_dev_[0]->slot_ids, nullptr, st.num_pages()};
+    io.rope.rope_deltas = batched_in_dev_[0]->rope_deltas;
     fwd.embed(io, s);
     for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
     fwd.final_mixer(rt_.weights(0).mixer(), ws.X, B, ws.mix, s);
@@ -620,13 +630,14 @@ void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s) {
     ModelState& st = rt_.state(1);
     step_copy(batched_in_dev_[1], batched_in_mapped_, sizeof(BatchedStepInDev), s);
     StepIo io;
-    io.T          = B;
-    io.tokens     = batched_in_dev_[1]->tokens;
-    io.positions  = batched_in_dev_[1]->positions;
-    io.pass       = Pass::BatchedDecode;
-    io.slot_ids   = batched_in_dev_[1]->slot_ids;
-    io.page_table = {rt_.paged_mode() ? st.page_table_base() : nullptr,
-                     batched_in_dev_[1]->slot_ids, nullptr, st.num_pages()};
+    io.T                = B;
+    io.tokens           = batched_in_dev_[1]->tokens;
+    io.positions        = batched_in_dev_[1]->positions;
+    io.pass             = Pass::BatchedDecode;
+    io.slot_ids         = batched_in_dev_[1]->slot_ids;
+    io.page_table       = {rt_.paged_mode() ? st.page_table_base() : nullptr,
+                           batched_in_dev_[1]->slot_ids, nullptr, st.num_pages()};
+    io.rope.rope_deltas = batched_in_dev_[1]->rope_deltas;
     fwd.embed(io, s);
     for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
     fwd.final_mixer(rt_.weights(1).mixer(), ws.X, B, ws.mix, s);
@@ -651,14 +662,15 @@ void StepRunner::enqueue_batched_tp2_eager(int32_t B) {
         cudaStream_t s = rt_.stream(r);
         ModelState& st = rt_.state(r);
         step_copy(batched_in_dev_[std::size_t(r)], batched_in_mapped_, sizeof(BatchedStepInDev), s);
-        io[std::size_t(r)].T          = B;
-        io[std::size_t(r)].tokens     = batched_in_dev_[std::size_t(r)]->tokens;
-        io[std::size_t(r)].positions  = batched_in_dev_[std::size_t(r)]->positions;
-        io[std::size_t(r)].pass       = Pass::BatchedDecode;
-        io[std::size_t(r)].slot_ids   = batched_in_dev_[std::size_t(r)]->slot_ids;
-        io[std::size_t(r)].page_table = {rt_.paged_mode() ? st.page_table_base() : nullptr,
-                                         batched_in_dev_[std::size_t(r)]->slot_ids, nullptr,
-                                         st.num_pages()};
+        io[std::size_t(r)].T                = B;
+        io[std::size_t(r)].tokens           = batched_in_dev_[std::size_t(r)]->tokens;
+        io[std::size_t(r)].positions        = batched_in_dev_[std::size_t(r)]->positions;
+        io[std::size_t(r)].pass             = Pass::BatchedDecode;
+        io[std::size_t(r)].slot_ids         = batched_in_dev_[std::size_t(r)]->slot_ids;
+        io[std::size_t(r)].page_table       = {rt_.paged_mode() ? st.page_table_base() : nullptr,
+                                               batched_in_dev_[std::size_t(r)]->slot_ids, nullptr,
+                                               st.num_pages()};
+        io[std::size_t(r)].rope.rope_deltas = batched_in_dev_[std::size_t(r)]->rope_deltas;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
     for (int32_t l = 0; l < dims::kLayers; ++l) {
@@ -753,6 +765,7 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
     in_host_->length       = length;
     in_host_->seq          = rt_.next_seq();
     in_host_->slot         = slot;
+    in_host_->rope_delta   = rt_.mrope_pos_delta(slot);
 
     cudaStream_t s0  = rt_.stream(0);
     Workspace& ws0   = rt_.ws(0);
@@ -866,6 +879,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
                            std::equal(drafts.begin(), drafts.end(),
                                       last_mtp_[std::size_t(slot)].begin());
     in_host_->slot       = slot;
+    in_host_->rope_delta = rt_.mrope_pos_delta(slot);
 
     if (graph && !graphs_[0][std::size_t(g_idx)][std::size_t(T)]) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
@@ -944,9 +958,10 @@ BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> bat
         if (pos >= rt_.options().max_context) {
             throw std::length_error("step_batched: slot exceeds context capacity");
         }
-        batched_in_host_->tokens[b]    = batch[std::size_t(b)].token;
-        batched_in_host_->positions[b] = pos;
-        batched_in_host_->slot_ids[b]  = slot;
+        batched_in_host_->tokens[b]      = batch[std::size_t(b)].token;
+        batched_in_host_->positions[b]   = pos;
+        batched_in_host_->slot_ids[b]    = slot;
+        batched_in_host_->rope_deltas[b] = rt_.mrope_pos_delta(slot);
     }
 
     const bool tp2 = rt_.tp_size() == 2;

@@ -94,10 +94,13 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.options = o;
   w.tokens = c.take<int32_t>(T + 1);
   w.positions = c.take<int32_t>(T);
+  w.mrope_positions = c.take<int3>(T);
+  w.vis_rows = c.take<int32_t>(T);
   w.seq = c.take<uint32_t>(4);
 
   w.X = c.take<float>(T * dims::kStreamHidden);
   w.Xn = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
+  w.vis_embeds = w.Xn;  // Xn is unused during embed() and 4x larger than T * kHidden
   w.inj = c.take<float>(T * dims::kStreams);
   w.r = c.take<__nv_bfloat16>(T * dims::kGrLowRankPadded);
   w.mix = c.take<__nv_bfloat16>(T * dims::kHidden);

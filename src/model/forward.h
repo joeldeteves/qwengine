@@ -52,6 +52,12 @@ struct StepIo {
     const int32_t* slot_ids    = nullptr;  // device [T] for BatchedDecode
     // Paged QSA page table (tables == nullptr => identity mapping).
     kernels::PageTableView page_table{};
+    // Optional multimodal M-RoPE positions (Prefill) or scalar rope_delta (Decode/Verify/Batched).
+    kernels::QsaRopeView rope{};
+    // Optional visual embeddings to scatter into ws.X during embed() (Prefill only).
+    int32_t vis_count              = 0;
+    const int32_t* vis_rows        = nullptr;  // device [vis_count]
+    const __nv_bfloat16* vis_embeds = nullptr; // device BF16 [vis_count][2048]
 };
 
 struct ForwardContext {

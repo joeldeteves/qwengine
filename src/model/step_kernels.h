@@ -26,16 +26,17 @@ struct alignas(16) StepInDev {
   uint32_t seq;                       // exchange sequence number
   int32_t draft_kind;                 // 1: drafts are the previous step's MTP/DFlash2 drafts d1..dk
   int32_t slot;                       // sequence slot index (0..max_parallel-1)
-  int32_t _pad[3];
+  int32_t rope_delta;                 // M-RoPE scalar position delta for multimodal sequences
+  int32_t _pad[2];
 };
 static_assert(sizeof(StepInDev) % 16 == 0, "StepInDev must be 16-byte aligned");
 
 // Device-resident batched decode inputs (B independent sequence slots, 1 token per slot).
 struct alignas(16) BatchedStepInDev {
-  int32_t tokens[kStepMaxTokens];     // [B]
-  int32_t positions[kStepMaxTokens];  // [B]
-  int32_t slot_ids[kStepMaxTokens];   // [B]
-  int32_t _pad[4];
+  int32_t tokens[kStepMaxTokens];      // [B]
+  int32_t positions[kStepMaxTokens];   // [B]
+  int32_t slot_ids[kStepMaxTokens];    // [B]
+  int32_t rope_deltas[kStepMaxTokens]; // [B] M-RoPE scalar position delta per slot
 };
 static_assert(sizeof(BatchedStepInDev) % 16 == 0, "BatchedStepInDev must be 16-byte aligned");
 

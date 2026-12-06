@@ -2,6 +2,7 @@
 
 // Typed model configuration read from a Hugging Face model directory's config.json and
 // generation_config.json and validated against qwengine::dims.
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <vector>
@@ -12,6 +13,29 @@ struct SamplingDefaults {
     float temperature  = 1.0f;
     float top_p        = 0.95f;
     std::int32_t top_k = 20;
+};
+
+struct VisionConfig {
+    bool present                   = false;
+    std::int32_t depth             = 27;
+    std::int32_t hidden_size       = 1152;
+    std::int32_t num_heads         = 16;
+    std::int32_t intermediate_size = 4304;
+    std::int32_t out_hidden_size   = 2048;
+    std::int32_t in_channels       = 3;
+    std::int32_t patch_size        = 16;
+    std::int32_t temporal_patch    = 2;
+    std::int32_t spatial_merge     = 2;
+    std::int32_t num_pos_embeds    = 2304;
+    float rope_theta               = 10000.0f;
+    std::int32_t image_token_id    = 248056;
+    std::int32_t video_token_id    = 248057;
+    std::int32_t vision_start_id   = 248053;
+    std::int32_t vision_end_id     = 248054;
+    std::int64_t min_pixels        = 65536;
+    std::int64_t max_pixels        = 16777216;
+    std::array<float, 3> image_mean = {0.5f, 0.5f, 0.5f};
+    std::array<float, 3> image_std  = {0.5f, 0.5f, 0.5f};
 };
 
 struct ModelConfig {
@@ -50,6 +74,10 @@ struct ModelConfig {
     std::int32_t ple_conv_taps = 0;
     std::int32_t mtp_layers    = 0;
     float mtp_rope_theta       = 0;
+
+    std::array<std::int32_t, 3> mrope_section = {11, 11, 10};
+    bool mrope_interleaved                    = true;
+    VisionConfig vision;
 
     std::vector<std::int32_t> eos_token_ids;
     std::int32_t pad_token_id = -1;

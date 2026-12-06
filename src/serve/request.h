@@ -44,7 +44,11 @@ struct RequestLimits {
 };
 
 struct ContentPart {
+    ChatContentPartKind kind = ChatContentPartKind::Text;
     std::string text;
+    std::string url;
+    std::vector<std::string> video_frames;
+    std::optional<double> video_fps;
     std::string type_raw; // original wire "type" string for diagnostics
 };
 

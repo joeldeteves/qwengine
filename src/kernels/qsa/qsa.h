@@ -34,9 +34,22 @@ namespace qwengine::kernels {
 // gate = h*512+256 .. h*512+511; k = cols 12288..12799 as [2][256]; v = cols 12800..13311).
 // q_norm/k_norm: FP32 [256] multipliers. Output q bf16 [T][24][256], k bf16 [T][2][256]:
 //   x_n = bf16(x * rsqrt(mean(x^2) + 1e-6) * mult);  out = bf16(rope(x_n, positions[t])).
+// Optional RoPE position override (all-null = standard 1D RoPE at positions[token]):
+//   - Prefill: mrope_positions [T] supplies 3D (t, h, w) per token; mrope_ring [max_parallel][16]
+//     caches the last 16 tokens' 3D positions so 4-token indexer blocks spanning chunks match HF.
+//   - Decode / Verify / MTP: rope_delta [1] shifts 1D RoPE to positions[token] + *rope_delta.
+//   - BatchedDecode: rope_deltas [T] shifts per-slot 1D RoPE to positions[token] + rope_deltas[token].
+struct QsaRopeView {
+    const int3* mrope_positions = nullptr;
+    int3* mrope_ring            = nullptr;
+    const int32_t* rope_delta   = nullptr;
+    const int32_t* rope_deltas  = nullptr;
+};
+
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t tp = 1);
+                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t tp = 1,
+                      QsaRopeView rope = {});
 
 // ---------------------------------------------------------------------------------------------
 // 2. Paged KV cache (one per QSA layer). Single sequence with an identity page table: token
@@ -105,7 +118,8 @@ void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_b
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream, PageTableView pt = {});
+                                cudaStream_t stream, PageTableView pt = {},
+                                QsaRopeView rope = {});
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -135,7 +149,7 @@ size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for c
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
-                     PageTableView pt = {});
+                     PageTableView pt = {}, QsaRopeView rope = {});
 
 // Batched decode indexer prepare for B independent sequence slots (1 token per slot).
 // `ring_base` is [max_parallel][16][128]; token b reads/updates slot `pt.slot_ids[b]`'s ring and
@@ -143,7 +157,7 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
 void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                              const float* q_norm, const float* k_norm, __nv_bfloat16* ring_base,
                              __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, PageTableView pt,
-                             cudaStream_t stream);
+                             cudaStream_t stream, QsaRopeView rope = {});
 
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.

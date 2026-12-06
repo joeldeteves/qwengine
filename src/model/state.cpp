@@ -15,6 +15,8 @@ constexpr std::size_t kAlign = 256;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 constexpr std::size_t kQsaRingSlotElems = 16 * 128;
 constexpr std::size_t kQsaRingSlotBytes = kQsaRingSlotElems * sizeof(__nv_bfloat16);
+constexpr std::size_t kMropeRingSlotElems = 16;
+constexpr std::size_t kMropeRingSlotBytes = kMropeRingSlotElems * sizeof(int3);
 constexpr std::size_t kPleSlotElems =
     static_cast<std::size_t>(dims::kPleConvState) * dims::kStreamHidden;
 constexpr std::size_t kPleSlotBytes = kPleSlotElems * sizeof(__nv_bfloat16);
@@ -40,7 +42,8 @@ struct Layout {
   int32_t max_parallel = 1;
   int32_t num_pages = 0;
   std::array<std::size_t, kQsaCaches> kv{}, ring{}, block_keys{};
-  std::size_t ple = 0, page_table = 0, dflash_ring = 0, dflash_slot_bytes = 0, total = 0;
+  std::size_t mrope_ring = 0, ple = 0, page_table = 0, dflash_ring = 0, dflash_slot_bytes = 0,
+              total = 0;
   std::size_t gdn_pool_bytes = 0, kv_bytes = 0, ring_bytes = 0, block_keys_bytes = 0;
 };
 
@@ -64,6 +67,8 @@ Layout layout(const StateOptions& o) {
     l.ring[std::size_t(i)] = off;       off = align_up(off + l.ring_bytes);
     l.block_keys[std::size_t(i)] = off; off = align_up(off + l.block_keys_bytes);
   }
+  l.mrope_ring = off;
+  off = align_up(off + static_cast<std::size_t>(slots) * kMropeRingSlotBytes);
   l.ple = off; off = align_up(off + static_cast<std::size_t>(slots) * kPleSlotBytes);
   l.page_table = off;
   off = align_up(off + static_cast<std::size_t>(slots) * static_cast<std::size_t>(l.num_pages) *
@@ -127,6 +132,7 @@ ModelState::ModelState(const StateOptions& options, void* memory)
     q.ring = reinterpret_cast<__nv_bfloat16*>(base + l.ring[std::size_t(i)]);
     q.block_keys = reinterpret_cast<__nv_bfloat16*>(base + l.block_keys[std::size_t(i)]);
   }
+  mrope_ring_ = reinterpret_cast<int3*>(base + l.mrope_ring);
   ple_state_ = reinterpret_cast<__nv_bfloat16*>(base + l.ple);
   page_table_ = reinterpret_cast<int32_t*>(base + l.page_table);
   if (options.has_dflash) {
@@ -187,6 +193,11 @@ __nv_bfloat16* ModelState::qsa_ring(int32_t cache, int32_t slot) const {
   return qsa_.at(std::size_t(cache)).ring + static_cast<std::size_t>(slot) * kQsaRingSlotElems;
 }
 
+int3* ModelState::mrope_ring(int32_t slot) const {
+  if (slot < 0 || slot >= max_parallel_) throw std::out_of_range("slot out of range");
+  return mrope_ring_ + static_cast<std::size_t>(slot) * kMropeRingSlotElems;
+}
+
 __nv_bfloat16* ModelState::ple_conv_state(int32_t slot) const {
   if (slot < 0 || slot >= max_parallel_) throw std::out_of_range("slot out of range");
   return ple_state_ + static_cast<std::size_t>(slot) * kPleSlotElems;
@@ -222,7 +233,7 @@ __nv_bfloat16* ModelState::dflash_v_ring(int32_t layer, int32_t slot) const {
 std::vector<ModelState::Region> ModelState::snapshot_regions(int32_t slot) const {
   if (slot < 0 || slot >= max_parallel_) throw std::out_of_range("slot out of range");
   std::vector<Region> r;
-  r.reserve(std::size_t(3 + num_qsa_caches_ + (options_.has_dflash ? 1 : 0)));
+  r.reserve(std::size_t(4 + num_qsa_caches_ + (options_.has_dflash ? 1 : 0)));
   const std::size_t gdn_rec_bytes = kernels::gdn_state_slot_recurrent_bytes(options_.tp);
   const std::size_t gdn_conv_bytes = kernels::gdn_state_slot_conv_bytes(options_.tp);
   r.push_back({reinterpret_cast<unsigned char*>(gdn_pool_.recurrent) +
@@ -235,6 +246,7 @@ std::vector<ModelState::Region> ModelState::snapshot_regions(int32_t slot) const
   for (int i = 0; i < num_qsa_caches_; ++i) {
     r.push_back({qsa_ring(i, slot), kQsaRingSlotBytes});
   }
+  r.push_back({mrope_ring(slot), kMropeRingSlotBytes});
   if (options_.has_dflash && dflash_slot_bytes_ > 0) {
     r.push_back({dflash_ring_base_ + static_cast<std::size_t>(slot) * dflash_slot_bytes_,
                  dflash_slot_bytes_});
