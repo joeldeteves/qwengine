@@ -391,6 +391,29 @@ int main(int argc, char** argv) {
             else if (a == "--dflash-dir" && i + 1 < argc) opt.dflash_dir = argv[++i];
             else if (a == "--dflash-draft-head") opt.dflash_use_draft_head = true;
             else if (a == "--dflash-full-head") opt.dflash_use_draft_head = false;
+            else if (a == "--dflash-hops" && i + 1 < argc) opt.dflash_hops = std::stoi(argv[++i]);
+            else if (a == "--loop4hc-sidecar" && i + 1 < argc) {
+                opt.loop4hc_sidecar = argv[++i];
+                if (opt.loop4hc_passes <= 1) opt.loop4hc_passes = 3;
+            } else if (a == "--loop4hc-passes" && i + 1 < argc) {
+                opt.loop4hc_passes = std::stoi(argv[++i]);
+            } else if (a == "--loop4hc-prompt-split") {
+                opt.loop4hc_prompt_split = true;
+            } else if (a == "--loop4hc-thinking-only") {
+                opt.loop4hc_thinking_only = true;
+            } else if (a == "--loop4hc-cd-omega" && i + 1 < argc) {
+                opt.loop4hc_cd_omega = std::stof(argv[++i]);
+            } else if (a == "--loop4hc-dflash-tap" && i + 1 < argc) {
+                std::string_view tap(argv[++i]);
+                if (tap == "final") opt.loop4hc_dflash_tap_pass0 = false;
+                else if (tap == "pass0") opt.loop4hc_dflash_tap_pass0 = true;
+                else throw std::invalid_argument("unknown --loop4hc-dflash-tap: " + std::string(tap));
+            } else if (a == "--tp2-ar" && i + 1 < argc) {
+                std::string_view ar(argv[++i]);
+                if (ar == "fp32") opt.tp2_ar_bf16 = false;
+                else if (ar == "bf16") opt.tp2_ar_bf16 = true;
+                else throw std::invalid_argument("unknown --tp2-ar: " + std::string(ar));
+            }
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--ctx" && i + 1 < argc) opt.max_context = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
@@ -469,6 +492,9 @@ int main(int argc, char** argv) {
                 measure_width(5);
                 measure_width(6);
                 measure_width(7);
+                measure_width(11);
+                measure_width(14);
+                measure_width(15);
             }
         }
 

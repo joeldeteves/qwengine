@@ -328,3 +328,48 @@ After Iteration 5, DFlash2 ran exclusively on rank 0 (`~941 us` serialized per v
 | `coding-turn2` greedy (`dense=bf16+kv=bf16`, DFlash2) | *CRASH* | **`329.35 tok/s`** | **Fixed + faster than FP8 baseline!** |
 | Batched decode `B=8` (`fp8+k8v8`, CUDA-graph) | *(unprofiled)* | **`1,215.79 agg tok/s`** | **`151.97 tok/s/user` (`6.58 ms/step`)** |
 | `ctest` suite | `7/7 passed` | **`7/7 passed`** | **Expanded FP8/BF16 MMA + TP=2 BF16 AR tests** |
+
+---
+
+## Iteration 8 — Loop4-HC v3.0 Sidecar, Thinking-Only Hybrid Depth & Wide `T=16` Verify
+
+### Motivation
+Adding Loop4-HC v3.0 (`T=3` core passes over layers `12..28`, expanding the decode step from `40` to `72` effective layers and `54` GDN layers) initially dropped dual-RTX A6000 TP=2 DFlash2 throughput to `278.5 tok/s` (`coding-turn1`) / `192–211 tok/s` (`coding-turn2`), with `T=8` verify latency at `15,041 us/step`. Three orthogonal bottlenecks dominated:
+1. Uncoalesced per-token FP32 bridge projections and undersized `gdn_fold` CTA counts (`54` GDN layers) in the Loop4-HC sidecar.
+2. Paying full `T=3` looped core depth on routine post-`</think>` formatting/code emission tokens where looped reasoning is no longer needed.
+3. Speculative verification capped at `T=8` (`7` drafts), leaving long verbatim code-edit / prompt-lookup spans bottlenecked at `~850 tok/s`.
+
+### Changes Implemented
+1. **Phase 1 — Loop4-HC Kernels, `gdn_fold` Scaling & Wire/Tap Diagnostics:**
+   - Rewrote `src/kernels/loop4hc/loop4hc.{cu,h}` and `src/model/loop4hc_weights.{h,cpp}` with load-time transposed `entry_b` / `mix_b`, coalesced multi-token FP32/TF32 GEMM kernels (`fp32_batched_gemm_nt_kernel`, `fp32_batched_gemm_nn_kernel`), fused stream-major Q/K projection (`stream_qk_batched_kernel`), and `loop4hc_copy_stream`.
+   - Scaled `bg_fold_ctas` in `src/model/step_graph.cpp` for `Loop4-HC`'s `54` GDN layers.
+   - Added `--tp2-ar fp32|bf16` (default `fp32`) and `--loop4hc-dflash-tap final|pass0` (default `final`). A/B benchmarks confirmed `tap=final` preserves higher DFlash2 acceptance and `fp32` AR matches `bf16` AR end-to-end (`514.6` vs `511.9 tok/s`) with exact FP32 determinism.
+2. **Phase 2 — Thinking-Only Hybrid Depth (`--loop4hc-thinking-only`):**
+   - Added `OutputSession::in_reasoning()` (`src/text/output_session.{h,cpp}`), `StepIo::loop_passes`, dual-mode CUDA graphs `graphs_[rank][loop_mode][raw_greedy][T]` and `batched_graphs_[rank][loop_mode][B]` (`src/model/step_graph.{h,cpp}`), `fold_layers` parameter on `gdn_fold` (`src/kernels/gdn/`), and `loop4hc_synced_pos_` multi-turn fork sync (`fork_core_pass0_to_extra_passes` in `src/model/runtime.{h,cpp}`, `src/model/state.{h,cpp}`, `src/engine/engine.cpp`).
+   - Runs full `T=3` looped core passes inside `<think>...</think>` and switches seamlessly to `T=1` single-pass decode after `</think>`, syncing extra-pass core states lazily when a subsequent turn re-enters reasoning.
+3. **Phase 3 — Wide `T=16` Speculative Verify & 15-Token `PromptLookup`:**
+   - Decoupled `kMaxParallel = 8` from `kMaxStepTokens = 16` / `kMaxGraphWidth = 16` (`src/core/model_dims.h`, `src/model/step_kernels.h`, `src/model/runtime.{h,cpp}`, `src/model/state.cpp`, `src/model/step_graph.h`, `src/engine/engine.cpp`) so `parallel=8` state VRAM stayed flat (`+2 MiB` total delta).
+   - Extended `src/kernels/moe/moe_decode.cu` (`MAXM = 16`) with `moe_up_decode_kernel_16` and `moe_down_combine_decode_kernel_16` using paired 64-bit masks (`mask_lo`, `mask_hi`) to read each unique NVFP4 expert weight once across paired 8-token MMA tiles (`0..7` and `8..15`).
+   - Extended `src/kernels/comm/p2p_comm.cu` register-cached FP32 push AllReduce to `T <= 16`.
+   - Widened `PromptLookup` and `SpeculationController` (`src/engine/speculation.{h,cpp}`) to `15` drafts (`T = 16`) with a `T > 8` MMA-tile latency penalty (`kWideTilePenalty = 0.18`) so moderate-confidence lookup stays inside `T <= 8` while high-confidence verbatim spans jump straight to `T = 16`.
+   - Added empirically gated `--dflash-hops 1|2` (`src/kernels/dflash/dflash.{h,cu}`, `src/model/forward.{h,cpp}`, `src/model/step_graph.cpp`). Measuring forced 2-hop DFlash2 (`--spec dflash --dflash-hops 2`) on math reasoning showed hop-2 acceptance dropping to `22/77` at position 7 (`5.98` vs `5.91 tok/round`) while costing `+700 us` + wider verify (`502.5` vs `674.4 tok/s`), confirming `--dflash-hops 1` as the clear default.
+
+### Verification & Results (Dual RTX A6000 `sm_86`, TP=2, Loop4-HC `T=3` + DFlash2)
+- **Unit tests (`ctest`):** **`8/8` passed** (`13.31s`), including new `test_loop4hc`, expanded `test_nvfp4_moe` (`M = 1, 4, 8, 9, 12, 15, 16` decode rel RMSE `0.00166–0.00187`; `TP=2` `T = 9, 15, 16` `f32_vs_pre = 0.00237–0.00240`), and `T=16` speculation tests in `test_text_and_spec`.
+- **CUDA-Graph Step Latency (`qwengine-profile --tp 2`, full `T=3` Loop4-HC + DFlash2 `hops=1`, `fp32` AR):**
+  - `T=1`: **`9,535.6 us`** (`104.9 tok/s`)
+  - `T=8`: `15,041 us` → **`13,623–13,769 us`** (`fp32` AR, **-9.4%**) / **`13,362 us`** (`bf16` AR, **-11.2%**)
+  - `T=12`: **`17,703.5 us`** (`56.5 steps/s`)
+  - `T=15`: **`19,394.1 us`** (`51.6 steps/s`)
+  - `T=16`: **`19,549.7 us`** (`51.2 steps/s`)
+
+| Metric / Workload (Loop4-HC `T=3` + DFlash2, Dual RTX A6000 TP=2) | Baseline (`T=3` prompt-split) | Phase 1 (Kernels) | Phase 2 + 3 (`--loop4hc-thinking-only` + `T=16` lookup) | Gain |
+|---|---:|---:|---:|---:|
+| `qwengine-profile` `T=8` (`fp32` AR, full `T=3`) | `15,041 us` | `13,788 us` | **`13,623–13,769 us`** | **-9.4%** |
+| `coding-turn1` (`parallel=1`, `-n 1536`, `k8v8`) | `278.5 tok/s` | `283.2 tok/s` (full `T=3`) | **`518.8 tok/s`** | **+86.3%** |
+| `coding-turn2` (`parallel=1`, `-n 1536`, `k8v8`) | `192–211 tok/s` | `243.0 tok/s` (full `T=3`) | **`411.2 tok/s`** | **+95.1% to +114%** |
+| `coding-turn1 / turn2` (`parallel=4`, `-n 512`, `k8v8`) | — | — | **`495.8 / 488.2 tok/s`** (`12.75 GiB/GPU`) | — |
+| Math reasoning (greedy, exact `n=23`) | — | — | **`672–674 tok/s`** CLI (`5.91 tok/rd`) / **`632.3 tok/s`** HTTP (`kv=bf16`) | — |
+| Verbatim code-edit (`T=16` `PromptLookup` vs `T=8` DFlash2) | `850.0 tok/s` (`T=8`) | — | **`1,014.4 tok/s`** CLI (`14.0 tok/rd`) / **`1,051.8 tok/s`** HTTP | **+19.3%** |
+| Live 4-way concurrent HTTP (`parallel=8`, `kv=bf16`, `256K` ctx) | — | — | **`554.8 tok/s`** agg decode (`139–142 tok/s/user`) | — |
+| `ctest` suite | `7/7 passed` | `8/8 passed` | **`8/8 passed`** (`13.31s`) | **`test_loop4hc` + `M=9..16` MoE** |

@@ -40,7 +40,7 @@ struct Nvfp4Experts {
 };
 
 // ------------------------------------------------------------------------------------- decode
-// Decode/verify (1 <= M <= 8, CUDA-graph capturable, deterministic, PDL-capable).
+// Decode/verify (1 <= M <= 16, CUDA-graph capturable, deterministic, PDL-capable).
 
 struct MoeDecodeWorkspace {
     std::int32_t* idx   = nullptr;  // [8][8]

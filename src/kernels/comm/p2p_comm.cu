@@ -142,9 +142,10 @@ __global__ void p2p_ar_gr_write_push_f32_kernel(const float* __restrict__ local_
     const int start = static_cast<int>(blockIdx.x) * slice;
     const int end   = start + slice;
 
-    // Fast register-cached path for decode/verify T <= 8:
-    // At T=1 (8 CTAs, 128 thr): slice=64  -> <= 1 float4/thread.
+    // Fast register-cached paths for decode/verify T <= 16:
+    // At T=1 (8 CTAs, 128 thr): slice=64 -> <= 1 float4/thread.
     // At T=2..8 (16 CTAs, 128 thr): slice=64..256 -> <= 2 float4s/thread.
+    // At T=9..16 (16 CTAs, 128 thr): slice=288..512 -> <= 4 float4s/thread.
     if (T <= 8) {
         float4 cached[2];
         int count = 0;
@@ -161,6 +162,34 @@ __global__ void p2p_ar_gr_write_push_f32_kernel(const float* __restrict__ local_
         p2p_push_1flag_sync(seq, local_flag, peer_flag, seq_scalar, arrive_counter);
         #pragma unroll
         for (int iter = 0; iter < 2; ++iter) {
+            if (iter < count) {
+                const int idx    = start + iter * kArThreads + threadIdx.x;
+                const float4 pr  = ld_cg_f4(src_loc_recv_v + idx);
+                const float4 loc = cached[iter];
+                const float4 a   = (rank == 0) ? loc : pr;
+                const float4 b   = (rank == 0) ? pr : loc;
+                const float4 y   = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+                const int t      = idx >> 9;
+                const int d      = (idx & 511) << 2;
+                gr_write_f4(X, t, d, inj_v[t], y);
+            }
+        }
+    } else if (T <= 16) {
+        float4 cached[4];
+        int count = 0;
+        #pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            const int idx = start + iter * kArThreads + threadIdx.x;
+            if (idx < end) {
+                const float4 v  = loc_v[idx];
+                cached[iter]    = v;
+                dst_peer_v[idx] = v;
+                ++count;
+            }
+        }
+        p2p_push_1flag_sync(seq, local_flag, peer_flag, seq_scalar, arrive_counter);
+        #pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
             if (iter < count) {
                 const int idx    = start + iter * kArThreads + threadIdx.x;
                 const float4 pr  = ld_cg_f4(src_loc_recv_v + idx);

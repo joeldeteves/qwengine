@@ -116,7 +116,8 @@ void dflash_conv_finish_add_rmsnorm(const __nv_bfloat16* sub_out, const __nv_bfl
 void dflash_qk_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                          const __nv_bfloat16* k_norm_w, const std::int32_t* frontier_dev,
                          std::int32_t B, float eps, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
-                         __nv_bfloat16* v_out, cudaStream_t stream, std::int32_t tp = 1);
+                         __nv_bfloat16* v_out, cudaStream_t stream, std::int32_t tp = 1,
+                         std::int32_t hop_offset = 0);
 
 // Split-K causal sliding-window GQA attention for B=8 block queries against context KV ring
 // `[max(0, p_q - (S - 1)), F)` plus block KV `[F, p_q]` (causal when `is_causal == true`,
@@ -127,7 +128,8 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                           std::int32_t B, std::int32_t sliding_window, std::int32_t ring_cap,
                           bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
                           cudaStream_t stream, const std::int32_t* single_slot = nullptr,
-                          std::size_t slot_stride_elems = 0, std::int32_t tp = 1);
+                          std::size_t slot_stride_elems = 0, std::int32_t tp = 1,
+                          std::int32_t hop_offset = 0);
 
 // Scores up to kDflashMaxSupplement (512) out-of-draft-vocab token rows from full FP8 lm_head
 // against BF16 x [rows][2048] -> FP32 supp_logits [rows][kDflashMaxSupplement].
@@ -187,6 +189,6 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const std::int32_t* frontier_dev, const std::uint32_t* seq_dev,
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
-                              cudaStream_t stream);
+                              cudaStream_t stream, std::int32_t hop_offset = 0);
 
 }  // namespace qwengine::kernels

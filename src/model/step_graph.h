@@ -34,7 +34,7 @@ struct BatchedSlotInput {
 };
 
 struct BatchedStepResult {
-  int32_t sampled[kStepMaxTokens] = {};
+  int32_t sampled[kStepMaxParallel] = {};
   int32_t count = 0;
   double seconds = 0;
 };
@@ -58,12 +58,14 @@ class StepRunner {
 
   // One decode (k = 0) or verify step on `slot`: tokens [anchor, drafts[0..k)] at positions
   // rt.position(slot) .. +k. Commits the licensed tokens into the runtime (position/history).
+  // When `loop4hc_active` is false (e.g. post-</think> in thinking-only mode), runs 1 core pass.
   StepResult step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts = false,
-                  int32_t slot = 0);
+                  int32_t slot = 0, bool loop4hc_active = true);
 
   // True batched decode step across B = batch.size() independent sequence slots (1 token per slot).
   // Commits each slot's input token into the runtime and returns the B sampled next tokens.
-  BatchedStepResult step_batched(std::span<const BatchedSlotInput> batch);
+  BatchedStepResult step_batched(std::span<const BatchedSlotInput> batch,
+                                 bool loop4hc_active = true);
 
   // Drops captured graphs (e.g. after KV/state reallocation or paged-mode change).
   void reset_graphs();
@@ -71,12 +73,14 @@ class StepRunner {
  private:
   void check_slot(int32_t slot) const;
   void ensure_paged_mode_graphs();
-  void enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool raw_greedy);
-  void enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool raw_greedy);
-  void enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy);
-  void enqueue_batched_rank0(int32_t B, cudaStream_t s);
-  void enqueue_batched_rank1(int32_t B, cudaStream_t s);
-  void enqueue_batched_tp2_eager(int32_t B);
+  void enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool raw_greedy,
+                          bool loop4hc_active);
+  void enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool raw_greedy,
+                          bool loop4hc_active);
+  void enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy, bool loop4hc_active);
+  void enqueue_batched_rank0(int32_t B, cudaStream_t s, bool loop4hc_active);
+  void enqueue_batched_rank1(int32_t B, cudaStream_t s, bool loop4hc_active);
+  void enqueue_batched_tp2_eager(int32_t B, bool loop4hc_active);
   void enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s, bool transition_done,
                          bool raw_greedy);
   void enqueue_mtp_rank1(int32_t T, const float* x_src, cudaStream_t s);
@@ -94,7 +98,7 @@ class StepRunner {
   bool logit_diagnostics_;
   int32_t max_parallel_ = 1;
   bool captured_paged_mode_ = false;
-  std::array<bool, kStepMaxTokens> slot_raw_greedy_{};
+  std::array<bool, kStepMaxParallel> slot_raw_greedy_{};
   std::array<DeviceBuffer, 2> dev_{};
   MappedHostBuffer host_;  // StepInDev, StepOutDev, BatchedStepInDev, BatchedStepOutDev
   std::array<StepInDev*, 2> in_dev_{nullptr, nullptr};
@@ -116,14 +120,18 @@ class StepRunner {
   StepOutDev* out_mapped_ = nullptr;
   const BatchedStepInDev* batched_in_mapped_ = nullptr;
   BatchedStepOutDev* batched_out_mapped_ = nullptr;
-  std::array<std::array<int32_t, kStepMaxTokens>, kStepMaxTokens> last_mtp_{};
-  std::array<int32_t, kStepMaxTokens> last_mtp_count_{};
-  // Single-slot graphs: [rank][raw_greedy ? 1 : 0][T]
-  std::array<std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>,
-             2>
+  std::array<std::array<int32_t, kStepMaxTokens>, kStepMaxParallel> last_mtp_{};
+  std::array<int32_t, kStepMaxParallel> last_mtp_count_{};
+  // Single-slot graphs: [rank][loop_mode (0=1-pass, 1=loop4hc)][raw_greedy ? 1 : 0][T]
+  std::array<
+      std::array<std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>,
+                            2>,
+                 2>,
+      2>
       graphs_{};
-  // Batched decode graphs: [rank][B]
-  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>
+  // Batched decode graphs: [rank][loop_mode (0=1-pass, 1=loop4hc)][B]
+  std::array<std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxParallel + 1>, 2>,
+             2>
       batched_graphs_{};
 };
 

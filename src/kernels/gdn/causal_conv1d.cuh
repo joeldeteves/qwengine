@@ -34,9 +34,10 @@ __device__ __forceinline__ float4 conv_weight(const float* weight, std::int64_t 
 }
 
 template <int TP>
-__device__ __forceinline__ std::int64_t conv_history_offset(std::int32_t slot, std::int32_t layer) {
+__device__ __forceinline__ std::int64_t conv_history_offset(std::int32_t slot, std::int32_t layer,
+                                                            std::int32_t num_layers) {
     using D = gdn_dims::Sharded<TP>;
-    return (static_cast<std::int64_t>(slot) * D::kLayers + layer) *
+    return (static_cast<std::int64_t>(slot) * num_layers + layer) *
            static_cast<std::int64_t>(D::kConvLayerElems);
 }
 
@@ -52,6 +53,7 @@ template <int TP>
 __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
                                    __nv_bfloat16* __restrict__ conv_states, std::int32_t layer,
+                                   std::int32_t num_layers,
                                    const GdnStepControl* __restrict__ control,
                                    __nv_bfloat16* __restrict__ out) {
     using D = gdn_dims::Sharded<TP>;
@@ -61,7 +63,8 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
     if (c >= kConvC) { return; }
     const float4 w = conv_weight(weight, c);
     __nv_bfloat16* history =
-        conv_states + conv_history_offset<TP>(pdl_load_settled(&control->source_slot), layer);
+        conv_states +
+        conv_history_offset<TP>(pdl_load_settled(&control->source_slot), layer, num_layers);
     const __nv_bfloat16 s0  = ld_bf16_cg(history + c);
     const __nv_bfloat16 s1  = ld_bf16_cg(history + kConvC + c);
     const __nv_bfloat16 s2  = ld_bf16_cg(history + 2 * kConvC + c);
@@ -78,7 +81,7 @@ template <int TP>
 __global__ void conv_decode_batched_kernel(const __nv_bfloat16* __restrict__ x,
                                            const float* __restrict__ weight,
                                            __nv_bfloat16* __restrict__ conv_states,
-                                           std::int32_t layer,
+                                           std::int32_t layer, std::int32_t num_layers,
                                            const std::int32_t* __restrict__ slot_ids,
                                            __nv_bfloat16* __restrict__ out) {
     using D = gdn_dims::Sharded<TP>;
@@ -90,7 +93,7 @@ __global__ void conv_decode_batched_kernel(const __nv_bfloat16* __restrict__ x,
     const int token        = static_cast<int>(blockIdx.y);
     const float4 w         = conv_weight(weight, c);
     const std::int32_t sl  = pdl_load_settled(&slot_ids[token]);
-    __nv_bfloat16* history = conv_states + conv_history_offset<TP>(sl, layer);
+    __nv_bfloat16* history = conv_states + conv_history_offset<TP>(sl, layer, num_layers);
     const __nv_bfloat16 s0 = ld_bf16_cg(history + c);
     const __nv_bfloat16 s1 = ld_bf16_cg(history + kConvC + c);
     const __nv_bfloat16 s2 = ld_bf16_cg(history + 2 * kConvC + c);
@@ -110,7 +113,8 @@ template <int TP, int ExactT = 0>
 __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
                                    const __nv_bfloat16* __restrict__ conv_states,
-                                   std::int32_t layer, const GdnStepControl* __restrict__ control,
+                                   std::int32_t layer, std::int32_t num_layers,
+                                   const GdnStepControl* __restrict__ control,
                                    __nv_bfloat16* __restrict__ conv_record,
                                    __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
     using D = gdn_dims::Sharded<TP>;
@@ -121,7 +125,8 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
     if (c >= kConvC) { return; }
     const float4 w = conv_weight(weight, c);
     const __nv_bfloat16* init =
-        conv_states + conv_history_offset<TP>(pdl_load_settled(&control->source_slot), layer);
+        conv_states +
+        conv_history_offset<TP>(pdl_load_settled(&control->source_slot), layer, num_layers);
     __nv_bfloat16 s0 = ld_bf16_cg(init + c);
     __nv_bfloat16 s1 = ld_bf16_cg(init + kConvC + c);
     __nv_bfloat16 s2 = ld_bf16_cg(init + 2 * kConvC + c);

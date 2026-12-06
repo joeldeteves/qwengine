@@ -94,16 +94,20 @@ struct GdnStatePool {
     __nv_bfloat16* conv      = nullptr;
     std::int32_t slots       = 0;
     std::int32_t tp          = 1;
+    std::int32_t layers      = gdn_dims::kLayers;
 };
 
 // Total backing bytes for a pool of `slots` (>= 1) slots; regions are 256-byte aligned.
-std::size_t gdn_state_pool_bytes(std::int32_t slots, std::int32_t tp = 1);
-// Bytes of one slot's recurrent / conv image (all 30 layers).
-std::size_t gdn_state_slot_recurrent_bytes(std::int32_t tp = 1);
-std::size_t gdn_state_slot_conv_bytes(std::int32_t tp = 1);
-// Binds caller-owned device memory (>= gdn_state_pool_bytes(slots, tp), 256-byte aligned).
+std::size_t gdn_state_pool_bytes(std::int32_t slots, std::int32_t tp = 1,
+                                 std::int32_t layers = gdn_dims::kLayers);
+// Bytes of one slot's recurrent / conv image (all `layers` virtual GDN layers).
+std::size_t gdn_state_slot_recurrent_bytes(std::int32_t tp = 1,
+                                           std::int32_t layers = gdn_dims::kLayers);
+std::size_t gdn_state_slot_conv_bytes(std::int32_t tp = 1,
+                                      std::int32_t layers = gdn_dims::kLayers);
+// Binds caller-owned device memory (>= gdn_state_pool_bytes(slots, tp, layers), 256-byte aligned).
 GdnStatePool gdn_state_pool_bind(void* backing, std::size_t backing_bytes, std::int32_t slots,
-                                 std::int32_t tp = 1);
+                                 std::int32_t tp = 1, std::int32_t layers = gdn_dims::kLayers);
 // Per-(slot, layer) pointers; layer is the dense GDN index 0..29.
 float* gdn_recurrent_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer);
 __nv_bfloat16* gdn_conv_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer);
@@ -128,10 +132,12 @@ struct GdnRecords {
     __nv_bfloat16* value = nullptr;
     float* gate          = nullptr;
     std::int32_t tp      = 1;
+    std::int32_t layers  = gdn_dims::kLayers;
 };
 
-std::size_t gdn_records_bytes(std::int32_t tp = 1);
-GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes, std::int32_t tp = 1);
+std::size_t gdn_records_bytes(std::int32_t tp = 1, std::int32_t layers = gdn_dims::kLayers);
+GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes, std::int32_t tp = 1,
+                            std::int32_t layers = gdn_dims::kLayers);
 
 // ---------------------------------------------------------------------------------------------
 // Convolution. `qkvz` points at row 0 of the projection output (row stride 12288/tp); only columns
@@ -198,7 +204,8 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
 // background launch that leaves most SMs to concurrent work; 0 launches one CTA per tile. The
 // result does not depend on it.
 void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
-              std::int32_t width, cudaStream_t stream, std::int32_t ctas = 0);
+              std::int32_t width, cudaStream_t stream, std::int32_t ctas = 0,
+              std::int32_t fold_layers = 0);
 
 // Swaps control->source_slot and control->destination_slot (single-thread kernel).
 void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream);

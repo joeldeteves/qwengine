@@ -36,8 +36,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     if (options_.tp_size != 1 && options_.tp_size != 2) {
         throw std::invalid_argument("tp_size must be 1 or 2");
     }
-    if (options_.max_parallel < 1 || options_.max_parallel > dims::kMaxStepTokens) {
+    if (options_.max_parallel < 1 || options_.max_parallel > dims::kMaxParallel) {
         throw std::invalid_argument("max_parallel must be in [1, 8]");
+    }
+    if (options_.dflash_hops < 1 || options_.dflash_hops > 2) {
+        throw std::invalid_argument("dflash_hops must be 1 or 2");
     }
     if (options_.prefill_chunk < dims::kMaxStepTokens ||
         options_.prefill_chunk % dims::kMaxStepTokens != 0) {
@@ -185,6 +188,25 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 
+        bool has_loop4hc = false;
+        if (!options_.loop4hc_sidecar.empty() && options_.loop4hc_passes > 1) {
+            const auto sidecar_path =
+                Loop4HCWeights::resolve_sidecar_path(options_.loop4hc_sidecar, options_.model_dir);
+            if (!sidecar_path.empty()) {
+                for (int r = 0; r < tp_size_; ++r) {
+                    const int dev = devices_[std::size_t(r)];
+                    CUDA_CHECK(cudaSetDevice(dev));
+                    loop4hc_weights_[std::size_t(r)] = Loop4HCWeights::load(
+                        sidecar_path, options_.loop4hc_passes, dev, stream_[std::size_t(r)]);
+                    if (cublasCreate(&loop4hc_cublas_[std::size_t(r)]) != CUBLAS_STATUS_SUCCESS) {
+                        throw StartupError("cublasCreate failed for Loop4-HC");
+                    }
+                }
+                CUDA_CHECK(cudaSetDevice(devices_[0]));
+                has_loop4hc = true;
+            }
+        }
+
         const int32_t eos =
             config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
         ple_store_ = std::make_unique<io::PleStore>(sf, eos);
@@ -192,21 +214,28 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         for (int r = 0; r < tp_size_; ++r) {
             CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
             StateOptions sopt;
-            sopt.max_context  = options_.max_context;
-            sopt.kv_format    = options_.kv;
-            sopt.has_mtp      = options_.mtp;
-            sopt.has_dflash   = has_dflash;
-            sopt.tp           = tp_size_;
-            sopt.max_parallel = options_.max_parallel;
+            sopt.max_context    = options_.max_context;
+            sopt.kv_format      = options_.kv;
+            sopt.has_mtp        = options_.mtp;
+            sopt.has_dflash     = has_dflash;
+            sopt.tp             = tp_size_;
+            sopt.max_parallel   = options_.max_parallel;
+            sopt.loop4hc_passes = has_loop4hc ? options_.loop4hc_passes : 1;
+            if (has_loop4hc) {
+                sopt.core_start = loop4hc_weights_[0].config().core_start;
+                sopt.core_end   = loop4hc_weights_[0].config().core_end;
+            }
             state_[std::size_t(r)] = std::make_unique<ModelState>(sopt);
 
             WorkspaceOptions wsopt;
-            wsopt.max_tokens = options_.prefill_chunk;
-            wsopt.logit_rows = options_.logit_rows;
-            wsopt.max_blocks = (state_[std::size_t(r)]->capacity() + 3) / 4;
-            wsopt.dense_bf16 = options_.dense_bf16;
-            wsopt.has_dflash = has_dflash;
-            wsopt.tp         = tp_size_;
+            wsopt.max_tokens           = options_.prefill_chunk;
+            wsopt.logit_rows           = options_.logit_rows;
+            wsopt.max_blocks           = (state_[std::size_t(r)]->capacity() + 3) / 4;
+            wsopt.dense_bf16           = options_.dense_bf16;
+            wsopt.has_dflash           = has_dflash;
+            wsopt.tp                   = tp_size_;
+            wsopt.loop4hc_passes       = has_loop4hc ? options_.loop4hc_passes : 1;
+            wsopt.loop4hc_prompt_split = has_loop4hc && options_.loop4hc_prompt_split;
             workspace_[std::size_t(r)] = std::make_unique<WorkspaceBuffer>(wsopt);
 
             cublas_[std::size_t(r)] = std::make_unique<kernels::CublasLtContext>();
@@ -241,8 +270,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ctx.cublas           = cublas_[std::size_t(r)].get();
         ctx.bg_stream        = bg_stream_[std::size_t(r)];
         ctx.aux_stream       = aux_stream_[std::size_t(r)];
-        ctx.dflash           = has_dflash ? &dflash_weights_[std::size_t(r)] : nullptr;
-        ctx.comm             = comm_.get();
+        ctx.dflash               = has_dflash ? &dflash_weights_[std::size_t(r)] : nullptr;
+        ctx.loop4hc              = has_loop4hc() ? &loop4hc_weights_[std::size_t(r)] : nullptr;
+        ctx.loop4hc_passes       = has_loop4hc() ? options_.loop4hc_passes : 1;
+        ctx.loop4hc_prompt_split     = has_loop4hc() && options_.loop4hc_prompt_split;
+        ctx.loop4hc_dflash_tap_pass0 = has_loop4hc() && options_.loop4hc_dflash_tap_pass0;
+        ctx.loop4hc_cd_omega         = has_loop4hc() ? options_.loop4hc_cd_omega : 0.0f;
+        ctx.tp2_ar_bf16              = options_.tp2_ar_bf16;
+        ctx.loop4hc_cublas       = loop4hc_cublas_[std::size_t(r)];
+        ctx.comm                 = comm_.get();
         ctx.tp_size          = tp_size_;
         ctx.tp_rank          = r;
         ctx.peer_lm_head     = (r == 0 && tp_size_ == 2) ? &weights_[1].lm_head() : nullptr;
@@ -282,6 +318,10 @@ ModelRuntime::~ModelRuntime() {
             }
             cudaStreamDestroy(stream_[idx]);
             stream_[idx] = nullptr;
+            if (loop4hc_cublas_[idx]) {
+                cublasDestroy(loop4hc_cublas_[idx]);
+                loop4hc_cublas_[idx] = nullptr;
+            }
             cublas_[idx].reset();
             workspace_[idx].reset();
             state_[idx].reset();
@@ -319,9 +359,10 @@ void ModelRuntime::reset_sequence() {
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
     for (int32_t s = 0; s < options_.max_parallel; ++s) {
         history_[std::size_t(s)]         = io::NgramHistory::start(eos);
-        position_[std::size_t(s)]        = 0;
-        mrope_pos_delta_[std::size_t(s)] = 0;
-        last_rows_[std::size_t(s)]       = 0;
+        position_[std::size_t(s)]           = 0;
+        mrope_pos_delta_[std::size_t(s)]    = 0;
+        last_rows_[std::size_t(s)]          = 0;
+        loop4hc_synced_pos_[std::size_t(s)] = 0;
         reset_dflash_supplement({}, s);
     }
     dflash_supp_synced_slot_ = -1;
@@ -340,9 +381,10 @@ void ModelRuntime::reset_slot(int32_t slot) {
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
     history_[std::size_t(slot)]         = io::NgramHistory::start(eos);
-    position_[std::size_t(slot)]        = 0;
-    mrope_pos_delta_[std::size_t(slot)] = 0;
-    last_rows_[std::size_t(slot)]       = 0;
+    position_[std::size_t(slot)]           = 0;
+    mrope_pos_delta_[std::size_t(slot)]    = 0;
+    last_rows_[std::size_t(slot)]          = 0;
+    loop4hc_synced_pos_[std::size_t(slot)] = 0;
     reset_dflash_supplement({}, slot);
 }
 
@@ -500,6 +542,9 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         CUDA_CHECK(cudaSetDevice(devices_[0]));
     };
 
+    if (loop4hc_needs_sync(slot)) {
+        sync_loop4hc_extra_passes(slot);
+    }
     auto* stage = static_cast<int32_t*>(input_staging_->data());
     sync_all();
     std::memcpy(stage, tokens, sizeof(int32_t) * std::size_t(T));
@@ -559,18 +604,32 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         sync_all();
         hooks->after_layer(-1, p0, T);
     }
-    for (int32_t l = 0; l < dims::kLayers; ++l) {
-        for (int r = 0; r < tp_size_; ++r) {
-            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
-            forward_[std::size_t(r)]->layer_attn(l, io[std::size_t(r)], stream_[std::size_t(r)]);
-        }
-        for (int r = 0; r < tp_size_; ++r) {
-            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
-            forward_[std::size_t(r)]->layer_moe(l, io[std::size_t(r)], stream_[std::size_t(r)]);
-        }
-        if (hooks && hooks->after_layer) {
+    if (!has_loop4hc() && hooks && hooks->after_layer) {
+        for (int32_t l = 0; l < dims::kLayers; ++l) {
+            for (int r = 0; r < tp_size_; ++r) {
+                CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+                forward_[std::size_t(r)]->layer_attn(l, io[std::size_t(r)], stream_[std::size_t(r)]);
+            }
+            for (int r = 0; r < tp_size_; ++r) {
+                CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+                forward_[std::size_t(r)]->layer_moe(l, io[std::size_t(r)], stream_[std::size_t(r)]);
+            }
             sync_all();
             hooks->after_layer(l, p0, T);
+        }
+    } else if (tp_size_ == 1) {
+        CUDA_CHECK(cudaSetDevice(devices_[0]));
+        forward_[0]->run_all_layers(io[0], stream_[0]);
+        if (hooks && hooks->after_layer) {
+            sync_all();
+            hooks->after_layer(dims::kLayers - 1, p0, T);
+        }
+    } else {
+        run_all_layers_tp2(*forward_[0], *forward_[1], io[0], io[1], stream_[0], stream_[1],
+                           devices_[0], devices_[1]);
+        if (hooks && hooks->after_layer) {
+            sync_all();
+            hooks->after_layer(dims::kLayers - 1, p0, T);
         }
     }
     if (hooks && hooks->on_logits) {
@@ -639,8 +698,25 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
     history_[std::size_t(slot)] = history_[std::size_t(slot)].advanced(tokens, T, eos);
     position_[std::size_t(slot)] += T;
+    loop4hc_synced_pos_[std::size_t(slot)] = position_[std::size_t(slot)];
     last_rows_[std::size_t(slot)] = T;
     if (hooks && hooks->after_chunk) hooks->after_chunk(position_[std::size_t(slot)]);
+}
+
+void ModelRuntime::sync_loop4hc_extra_passes(int32_t slot) const {
+    check_slot(slot);
+    if (!has_loop4hc()) return;
+    const int32_t synced = loop4hc_synced_pos_[std::size_t(slot)];
+    const int32_t pos    = position_[std::size_t(slot)];
+    if (synced >= pos) return;
+    const int32_t gap = pos - synced;
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        state_[std::size_t(r)]->fork_core_pass0_to_extra_passes(slot, synced, gap, paged_mode_,
+                                                                stream_[std::size_t(r)]);
+    }
+    CUDA_CHECK(cudaSetDevice(devices_[0]));
+    loop4hc_synced_pos_[std::size_t(slot)] = pos;
 }
 
 std::size_t ModelRuntime::snapshot_bytes() const {
@@ -655,6 +731,9 @@ std::size_t ModelRuntime::snapshot_bytes() const {
 
 void ModelRuntime::snapshot_to(void* host, int32_t slot) const {
     check_slot(slot);
+    if (loop4hc_needs_sync(slot)) {
+        sync_loop4hc_extra_passes(slot);
+    }
     auto* dst = static_cast<unsigned char*>(host);
     for (int r = 0; r < tp_size_; ++r) {
         CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
@@ -690,9 +769,10 @@ void ModelRuntime::restore_from(const void* host, int32_t position,
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
     CUDA_CHECK(cudaSetDevice(devices_[0]));
-    position_[std::size_t(slot)]  = position;
-    history_[std::size_t(slot)]   = history;
-    last_rows_[std::size_t(slot)] = 0;
+    position_[std::size_t(slot)]           = position;
+    loop4hc_synced_pos_[std::size_t(slot)] = position;
+    history_[std::size_t(slot)]            = history;
+    last_rows_[std::size_t(slot)]          = 0;
 }
 
 std::string ModelRuntime::summary() const {
@@ -718,6 +798,17 @@ std::string ModelRuntime::summary() const {
     }
     if (has_dflash()) {
         o << ", dflash2 " << double(dflash_weights_[0].vram_bytes()) / kGiB << " GiB";
+    }
+    if (has_loop4hc()) {
+        o << ", loop4hc T=" << options_.loop4hc_passes
+          << (options_.loop4hc_prompt_split ? " (prompt-split)" : " (uniform)")
+          << (options_.loop4hc_thinking_only ? " (thinking-only)" : "");
+        if (options_.loop4hc_cd_omega != 0.0f) {
+            o << " omega=" << options_.loop4hc_cd_omega;
+        }
+        o << " " << double(loop4hc_weights_[0].vram_bytes()) / double(1ull << 20) << " MiB"
+          << " (gdn=" << state_[0]->num_gdn_layers()
+          << ", qsa=" << state_[0]->num_main_qsa_caches() << ")";
     }
     if (vision_weights_.loaded()) {
         o << ", vision " << double(vision_weights_.vram_bytes()) / kGiB << " GiB (gpu "

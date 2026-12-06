@@ -207,6 +207,24 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.accept_ws_bytes = kernels::speculative_accept_workspace_bytes(dims::kVocab, dims::kMaxStepTokens - 1);
   w.accept_ws = w.accept_ws_bytes ? c.bytes(w.accept_ws_bytes) : nullptr;
 
+  if (o.loop4hc_passes > 1) {
+    const int32_t tap_rows = o.loop4hc_prompt_split ? dims::kMaxStepTokens : o.max_tokens;
+    w.l4_tap_rows = tap_rows;
+    w.l4_anchor = c.take<float>(std::size_t(tap_rows) * dims::kStreamHidden);
+    const int32_t extra = o.loop4hc_passes - 1;
+    for (int32_t m = 0; m < kernels::kLoop4HCMaxMixers; ++m) {
+      for (int32_t p = 0; p < extra; ++p) {
+        w.l4_taps[m][p] = c.take<float>(std::size_t(tap_rows) * dims::kStreamHidden);
+      }
+    }
+    w.l4_scratch_bytes = kernels::loop4hc_scratch_bytes(tap_rows, o.loop4hc_passes);
+    void* l4_mem = c.bytes(w.l4_scratch_bytes);
+    if (base) {
+      w.l4_scratch = kernels::loop4hc_scratch_bind(l4_mem, w.l4_scratch_bytes, tap_rows,
+                                                   o.loop4hc_passes);
+    }
+  }
+
   *total = c.off;
   return w;
 }

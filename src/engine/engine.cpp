@@ -447,6 +447,16 @@ void Engine::Impl::start_runtime() {
     ro.model_dir             = options.model_dir;
     ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
     ro.dflash_use_draft_head = options.dflash_use_draft_head;
+    ro.loop4hc_sidecar       = options.loop4hc_sidecar;
+    ro.loop4hc_passes        = options.loop4hc_passes != 0
+                                   ? static_cast<std::int32_t>(options.loop4hc_passes)
+                                   : (!options.loop4hc_sidecar.empty() ? 3 : 1);
+    ro.loop4hc_prompt_split     = options.loop4hc_prompt_split;
+    ro.dflash_hops              = static_cast<std::int32_t>(options.dflash_hops);
+    ro.loop4hc_thinking_only    = options.loop4hc_thinking_only;
+    ro.loop4hc_dflash_tap_pass0 = options.loop4hc_dflash_tap_pass0;
+    ro.loop4hc_cd_omega         = options.loop4hc_cd_omega;
+    ro.tp2_ar_bf16              = options.tp2_ar_bf16;
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
     switch (options.kv_cache) {
@@ -479,8 +489,10 @@ void Engine::Impl::start_runtime() {
     }
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
-    const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
-                                  : engine::SpeculationController::kMaxMtpDrafts;
+    const int source_cap =
+        dflash ? (static_cast<int>(options.dflash_hops) *
+                  engine::SpeculationController::kMaxDflashHopDrafts)
+               : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
                             ? source_cap
                             : static_cast<int>(std::min<std::uint32_t>(
@@ -720,6 +732,9 @@ void Engine::Impl::encode_uncached_vision(const PreparedVisionPayload& payload, 
 void Engine::Impl::register_completed_pages(ActiveSlot& s, std::int32_t committed_pos) {
     const std::int32_t completed = committed_pos / engine::kPageTokens;
     if (completed <= s.registered_pages) return;
+    if (rt_->loop4hc_needs_sync(s.slot_id)) {
+        rt_->sync_loop4hc_extra_passes(s.slot_id);
+    }
     bool pt_dirty = false;
     for (std::int32_t lp = s.registered_pages; lp < completed; ++lp) {
         const std::size_t off = std::size_t(lp) * std::size_t(engine::kPageTokens);
@@ -1155,7 +1170,10 @@ void Engine::Impl::apply_slot_control(ActiveSlot& s) {
                 finalize_slot(s);
                 return;
             }
-            const model::StepResult r = runner_->step(token, {}, false, s.slot_id);
+            const bool loop4hc_active =
+                !rt_->options().loop4hc_thinking_only || s.session.in_reasoning();
+            const model::StepResult r =
+                runner_->step(token, {}, false, s.slot_id, loop4hc_active);
             ++local_.decode_steps;
             controller_->record_step(1, r.seconds, 0.0);
         }
@@ -1180,7 +1198,7 @@ void Engine::Impl::step_decode_batched(std::vector<ActiveSlot*>& ready) {
     const std::int32_t capacity = rt_->options().max_context;
     std::vector<ActiveSlot*> batch_slots;
     batch_slots.reserve(ready.size());
-    std::array<model::BatchedSlotInput, model::kStepMaxTokens> inputs{};
+    std::array<model::BatchedSlotInput, model::kStepMaxParallel> inputs{};
 
     for (ActiveSlot* sp : ready) {
         ActiveSlot& s          = *sp;
@@ -1216,9 +1234,19 @@ void Engine::Impl::step_decode_batched(std::vector<ActiveSlot*>& ready) {
     }
 
     const std::size_t B = batch_slots.size();
+    bool loop4hc_active = !rt_->options().loop4hc_thinking_only;
+    if (!loop4hc_active) {
+        for (const ActiveSlot* sp : batch_slots) {
+            if (sp->session.in_reasoning()) {
+                loop4hc_active = true;
+                break;
+            }
+        }
+    }
     model::BatchedStepResult res;
     try {
-        res = runner_->step_batched(std::span<const model::BatchedSlotInput>(inputs.data(), B));
+        res = runner_->step_batched(std::span<const model::BatchedSlotInput>(inputs.data(), B),
+                                    loop4hc_active);
     } catch (...) {
         const auto ex = std::current_exception();
         for (ActiveSlot* sp : batch_slots) {
@@ -1314,8 +1342,11 @@ void Engine::Impl::step_decode_single(ActiveSlot& s) {
         }
 
         const int used_k = static_cast<int>(drafts.size());
+        const bool loop4hc_active =
+            !rt_->options().loop4hc_thinking_only || s.session.in_reasoning();
         const model::StepResult r = runner_->step(
-            s.anchor, drafts, used_k > 0 && choice.source == engine::SpecSource::Mtp, s.slot_id);
+            s.anchor, drafts, used_k > 0 && choice.source == engine::SpecSource::Mtp, s.slot_id,
+            loop4hc_active);
         ++local_.decode_steps;
         local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
         s.timed = {1 + used_k, r.seconds};
@@ -1733,7 +1764,10 @@ void Engine::Impl::process(RequestState& rq) {
                 forced.insert(forced.end(), control.begin(), control.end() - 1);
                 for (const TokenId token : forced) {
                     if (rt_->position() + 1 > capacity) break;
-                    const model::StepResult r = runner_->step(token, {});
+                    const bool loop4hc_active =
+                        !rt_->options().loop4hc_thinking_only || session.in_reasoning();
+                    const model::StepResult r =
+                        runner_->step(token, {}, false, 0, loop4hc_active);
                     ++local_.decode_steps;
                     controller_->record_step(1, r.seconds, 0.0);
                 }
@@ -1783,8 +1817,10 @@ void Engine::Impl::process(RequestState& rq) {
                 drafts = std::span<const std::int32_t>(look.data(), std::size_t(choice.k));
             }
 
-            const model::StepResult r =
-                runner_->step(anchor, drafts, choice.source == engine::SpecSource::Mtp);
+            const bool loop4hc_active =
+                !rt_->options().loop4hc_thinking_only || session.in_reasoning();
+            const model::StepResult r = runner_->step(
+                anchor, drafts, choice.source == engine::SpecSource::Mtp, 0, loop4hc_active);
             const int width = 1 + choice.k;
             ++local_.decode_steps;
             local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);

@@ -621,6 +621,10 @@ ToolCallParseDiagnostics OutputSession::tool_call_parse_diagnostics() const noex
     return impl_ != nullptr ? impl_->tool_call_parse : ToolCallParseDiagnostics{};
 }
 
+bool OutputSession::in_reasoning() const noexcept {
+    return impl_ != nullptr && impl_->semantic.in_reasoning;
+}
+
 std::uint32_t OutputSession::reasoning_tokens() const noexcept {
     return impl_ != nullptr ? impl_->state.reasoning_tokens : 0;
 }

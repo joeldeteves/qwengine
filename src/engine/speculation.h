@@ -88,16 +88,17 @@ struct SpecSourceStats {
 
 class SpeculationController {
  public:
-  static constexpr int kMaxWidth = 8;
+  static constexpr int kMaxWidth = 16;
   static constexpr int kMaxMtpDrafts = 3;
-  static constexpr int kMaxDflashDrafts = 7;
-  static constexpr int kMaxModelDrafts = 7;
-  static constexpr int kMaxLookupDrafts = 7;
+  static constexpr int kMaxDflashHopDrafts = 7;
+  static constexpr int kMaxDflashDrafts = 14;
+  static constexpr int kMaxModelDrafts = 14;
+  static constexpr int kMaxLookupDrafts = 15;
   static constexpr std::array<int, 3> kLookupWindows{8, 4, 2};
   static constexpr std::array<double, kMaxModelDrafts> kMtpAcceptance{
-      0.7, 0.65, 0.65, 0.60, 0.55, 0.50, 0.45};
+      0.70, 0.65, 0.65, 0.60, 0.55, 0.50, 0.45, 0.42, 0.40, 0.38, 0.36, 0.34, 0.32, 0.30};
   static constexpr std::array<double, kMaxModelDrafts> kDflashAcceptance{
-      0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68};
+      0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68, 0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50};
   static constexpr double kStartWeight = 10.0;   // observations a starting value counts as
   static constexpr double kMaxWeight = 50.0, kMinWeight = 5.0;
   static constexpr double kWeightDecay = 0.99;   // per round that does not offer the position
@@ -105,6 +106,11 @@ class SpeculationController {
   // Latency model before any measurement (pure GPU NVFP4 on RTX 5090).
   static constexpr double kBaseSeconds = 0.0035;     // D
   static constexpr double kTokenShare = 0.06;        // γ
+  // Extra step cost (relative to D) when T crosses the 8-token MMA tile boundary (T = 9..16
+  // runs two 8-token tiles in MoE/GR/FP8). Keeps moderate-confidence lookup inside T <= 8
+  // while letting high-confidence verbatim spans jump straight to T = 16.
+  static constexpr int kWideTileThreshold = 8;
+  static constexpr double kWideTilePenalty = 0.18;
   static constexpr double kCpuDelay = 0.0;           // c (unused on GPU-resident path)
   static constexpr double kCpuTokenSeconds = 0.0;    // κ
   static constexpr double kBaseAlpha = 0.2;      // D, and the recent width and CPU work
@@ -173,9 +179,10 @@ class SpeculationController {
   bool measured_any_ = false;
   std::array<uint64_t, kMaxWidth> measured_{};
   std::array<double, kMaxModelDrafts> mtp_accept_ = kMtpAcceptance;
-  std::array<double, kMaxModelDrafts> mtp_weight_{kStartWeight, kStartWeight, kStartWeight,
-                                                  kStartWeight, kStartWeight, kStartWeight,
-                                                  kStartWeight};
+  std::array<double, kMaxModelDrafts> mtp_weight_{
+      kStartWeight, kStartWeight, kStartWeight, kStartWeight, kStartWeight, kStartWeight,
+      kStartWeight, kStartWeight, kStartWeight, kStartWeight, kStartWeight, kStartWeight,
+      kStartWeight, kStartWeight};
   std::array<double, kLookupWindows.size()> lookup_accept_{0.8, 0.8, 0.8};
   std::array<SpecSourceStats, 3> stats_{};
   int since_probe_ = 0;

@@ -68,8 +68,10 @@ double SpeculationController::lookup_prob(float token_prob, int window) const {
 }
 
 double SpeculationController::step_latency(int T) const {
-  const double t = double(std::clamp(T, 1, kMaxWidth));
-  return base_ * (1.0 + token_share_ * t) + cpu_delay_ * cpu_token_ * t;
+  const int tc = std::clamp(T, 1, kMaxWidth);
+  const double t = double(tc);
+  const double wide = tc > kWideTileThreshold ? kWideTilePenalty : 0.0;
+  return base_ * (1.0 + token_share_ * t + wide) + cpu_delay_ * cpu_token_ * t;
 }
 
 double SpeculationController::expected_tokens(SpecSource source, int k, double p) const {
@@ -117,7 +119,9 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   // (k=1..6) where LMS latency noise traps it below optimal throughput; compare full-block DFlash2
   // directly against Prompt Lookup (1..klook) and plain decode.
   for (int k = 1; k <= std::max(kmtp, klook); ++k) {
-    if (k <= kmtp && (!dflash_mode || k == kmtp)) {
+    const bool allow_model =
+        !dflash_mode || k == kmtp || (k == kMaxDflashHopDrafts && kmtp > kMaxDflashHopDrafts);
+    if (k <= kmtp && allow_model) {
       const double v = value(SpecSource::Mtp, k);
       if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Mtp, k, v};
     }
@@ -163,16 +167,18 @@ void SpeculationController::record_step(int T, double seconds, double cpu_second
   if (!(cpu_seconds >= 0.0) || !std::isfinite(cpu_seconds)) cpu_seconds = 0.0;
   ++measured_[size_t(T - 1)];
   const double t = double(T);
+  const double wide = T > kWideTileThreshold ? kWideTilePenalty : 0.0;
+  const double scale = 1.0 + token_share_ * t + wide;
   if (!measured_any_) {
     // The first step sets the level and the CPU work per token.
-    base_ = std::max(0.1 * seconds, seconds - cpu_delay_ * cpu_seconds) / (1.0 + token_share_ * t);
+    base_ = std::max(0.1 * seconds, seconds - cpu_delay_ * cpu_seconds) / scale;
     cpu_token_ = cpu_seconds / t;
     recent_width_ = t;
     recent_cpu_ = cpu_seconds;
     measured_any_ = true;
     return;
   }
-  const double error = seconds - (base_ * (1.0 + token_share_ * t) + cpu_delay_ * cpu_seconds);
+  const double error = seconds - (base_ * scale + cpu_delay_ * cpu_seconds);
   // Normalized LMS: c from this step's CPU work against the recent steps', γ from its width
   // against theirs (the regularizers keep steps near the recent values from moving them).
   const double dc = cpu_seconds - recent_cpu_;
@@ -183,7 +189,7 @@ void SpeculationController::record_step(int T, double seconds, double cpu_second
   if (std::fabs(dt) >= 0.5)
     token_share_ = std::clamp(token_share_ + kTokenShareRate * error * dt / (base_ * (dt * dt + 0.25)),
                               kMinTokenShare, kMaxTokenShare);
-  base_ = std::max(1e-6, base_ + kBaseAlpha * error / (1.0 + token_share_ * t));
+  base_ = std::max(1e-6, base_ + kBaseAlpha * error / scale);
   cpu_token_ += kCpuTokenAlpha * (cpu_seconds / t - cpu_token_);
   recent_width_ += kBaseAlpha * (t - recent_width_);
   recent_cpu_ += kBaseAlpha * (cpu_seconds - recent_cpu_);

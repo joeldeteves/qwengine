@@ -32,28 +32,50 @@ void test_reasoning_effort_and_cli() {
     require(reasoning_effort_name(ReasoningEffort::None) == "off", "name off");
 
     EngineOptions opts;
-    const char* argv[] = {"--model-dir", "/tmp/fake", "--prefill-chunk", "512", "--ctx", "8192"};
+    const char* argv[] = {"--model-dir", "/tmp/fake", "--prefill-chunk", "512", "--ctx", "8192",
+                          "--loop4hc-thinking-only", "--tp2-ar", "bf16",
+                          "--loop4hc-dflash-tap", "pass0", "--dflash-hops", "2"};
     int i = 0;
-    while (i < 6) {
+    while (i < 13) {
         std::string_view arg = argv[i++];
         auto val = [&](const char*) { return argv[i++]; };
         require(serve::parse_engine_flag(arg, val, opts), "parse_engine_flag");
     }
     serve::validate_engine_options(opts);
-    require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192,
+    require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192 &&
+                opts.loop4hc_thinking_only && opts.tp2_ar_bf16 && opts.loop4hc_dflash_tap_pass0 &&
+                opts.dflash_hops == 2,
             "parsed EngineOptions");
     std::cout << "  reasoning_effort & cli_common ok\n";
 }
 
 void test_speculation_controller() {
-    static_assert(engine::SpeculationController::kMaxWidth == 8);
-    static_assert(engine::SpeculationController::kMaxLookupDrafts == 7);
+    static_assert(engine::SpeculationController::kMaxWidth == 16);
+    static_assert(engine::SpeculationController::kMaxLookupDrafts == 15);
+    static_assert(engine::SpeculationController::kMaxDflashDrafts == 14);
     engine::SpeculationController ctrl(engine::SpeculationMode::Auto);
     ctrl.record_step(1, 0.0040, 0.0);
     ctrl.record_step(4, 0.0045, 0.0);
     auto d = ctrl.decide(3, 7, 0.2f);
-    require(d.width() >= 1 && d.width() <= 8, "speculation width within 1..8");
+    require(d.width() >= 1 && d.width() <= 16, "speculation width within 1..16");
     require(d.source == engine::SpecSource::Mtp, "expected MTP when lookup prob is low");
+
+    // High-confidence 15-token prompt lookup should pick T > 8 (up to T=16).
+    engine::SpeculationController ctrl_wide(engine::SpeculationMode::Auto, 7, 15);
+    ctrl_wide.record_step(1, 0.0110, 0.0);
+    ctrl_wide.record_step(8, 0.0135, 0.0);
+    ctrl_wide.record_step(16, 0.0155, 0.0);
+    auto d_wide = ctrl_wide.decide(7, 15, 0.96f, 8);
+    require(d_wide.source == engine::SpecSource::Lookup && d_wide.k > 7 && d_wide.width() <= 16,
+            "expected wide lookup (T=9..16) when lookup prob is high");
+
+    // 2-hop DFlash2 (14 drafts) should evaluate both k=7 and k=14.
+    engine::SpeculationController ctrl_df2(engine::SpeculationMode::Auto, 14, 15);
+    ctrl_df2.record_step(8, 0.0135, 0.0);
+    ctrl_df2.record_step(15, 0.0150, 0.0);
+    auto d_df2 = ctrl_df2.decide(14, 0, 0.0f);
+    require(d_df2.source == engine::SpecSource::Mtp && (d_df2.k == 7 || d_df2.k == 14),
+            "expected 1-hop or 2-hop DFlash2 decision");
     std::cout << "  speculation_controller ok\n";
 }
 
@@ -90,18 +112,29 @@ void test_qwen4_frontend_if_present() {
     auto p_tool = fe.prepare(in_tool);
     require(p_tool.starts_in_reasoning, "tool prompt starts in reasoning");
 
+    auto sess_off =
+        fe.make_output_session(p_off, StopPolicy{}, OutputOptions{}, ThinkingControlOptions{});
+    require(!sess_off.in_reasoning(), "effort=off session must not start in_reasoning");
+
     auto sess = fe.make_output_session(p_tool, StopPolicy{}, OutputOptions{}, ThinkingControlOptions{});
+    require(sess.in_reasoning(), "tool session must start in_reasoning");
     const std::string sim =
         "Let me check.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call><|im_end|>";
     auto ids = fe.tokenize_text(sim);
     std::string reasoning, content;
+    bool saw_reasoning_true = false;
+    bool saw_reasoning_false = false;
     for (TokenId id : ids) {
         auto dec = sess.preview_model(std::span<const TokenId>(&id, 1), 64, FinishReason::OutputLimit);
         for (const auto& delta : sess.commit_preview()) {
             (delta.channel == OutputChannel::Reasoning ? reasoning : content) += delta.text;
         }
+        if (sess.in_reasoning()) saw_reasoning_true = true;
+        else saw_reasoning_false = true;
         if (dec.finished()) break;
     }
+    require(saw_reasoning_true && saw_reasoning_false && !sess.in_reasoning(),
+            "in_reasoning should flip from true to false after </think>");
     auto calls = sess.take_tool_calls();
     require(reasoning == "Let me check.", "reasoning channel mismatch");
     require(calls.size() == 1 && calls[0].name == "get_weather", "tool call parse failed");

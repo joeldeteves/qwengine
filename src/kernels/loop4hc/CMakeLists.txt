@@ -1,0 +1,6 @@
+add_library(qwengine_kernels_loop4hc STATIC
+  loop4hc.cu
+)
+qwengine_cuda_target(qwengine_kernels_loop4hc)
+qwengine_internal_includes(qwengine_kernels_loop4hc)
+target_link_libraries(qwengine_kernels_loop4hc PUBLIC qwengine_core CUDA::cublas)

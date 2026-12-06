@@ -164,10 +164,14 @@ void StepRunner::set_sampling(const k::SamplingConfig& config, int32_t slot) {
 
 void StepRunner::reset_graphs() {
     for (int r = 0; r < 2; ++r) {
-        for (int g = 0; g < 2; ++g) {
-            for (auto& exec : graphs_[std::size_t(r)][std::size_t(g)]) exec.reset();
+        for (int lm = 0; lm < 2; ++lm) {
+            for (int g = 0; g < 2; ++g) {
+                for (auto& exec : graphs_[std::size_t(r)][std::size_t(lm)][std::size_t(g)]) {
+                    exec.reset();
+                }
+            }
+            for (auto& exec : batched_graphs_[std::size_t(r)][std::size_t(lm)]) exec.reset();
         }
-        for (auto& exec : batched_graphs_[std::size_t(r)]) exec.reset();
     }
 }
 
@@ -320,7 +324,8 @@ void StepRunner::draft_and_advance(const int32_t* position, int32_t slot,
                               dst_hidden, out_dev_[0], scratch_[0], dist, slot, s);
 }
 
-void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool raw_greedy) {
+void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool raw_greedy,
+                                    bool loop4hc_active) {
     Forward& fwd   = rt_.forward(0);
     Workspace& ws  = rt_.ws(0);
     ModelState& st = rt_.state(0);
@@ -340,8 +345,9 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
     io.page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr, &in_dev_[0]->slot,
                           st.num_pages()};
     io.rope.rope_delta = &in_dev_[0]->rope_delta;
+    io.loop_passes     = loop4hc_active ? 0 : 1;
     fwd.embed(io, s);
-    for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+    fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(0).mixer(), ws.X, T, ws.mix, s);
     bool transition_done = false;
     if (dist_logits) {
@@ -429,15 +435,18 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
         rt_.comm()->send_bytes_from_rank0(0, out_dev_[0], out_dev_[1], sizeof(StepOutDev), s);
     }
     if (T > 1) {
+        const int32_t fold_layers = loop4hc_active ? st.num_gdn_layers() : dims::kGdnLayers;
 #if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
-        constexpr int32_t kBackgroundFoldCtas = 24;
+        // 24 CTAs tuned for stock 30 GDN layers; scale for Loop4-HC virtual layers (54 -> 44 CTAs).
+        const int32_t bg_fold_ctas =
+            std::min<int32_t>(48, std::max<int32_t>(24, (fold_layers * 24 + 29) / 30));
 #else
-        constexpr int32_t kBackgroundFoldCtas = 128;
+        const int32_t bg_fold_ctas = 128;
 #endif
-        const bool overlap_fold               = draft || dflash_;
-        const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
+        const bool overlap_fold = draft || dflash_;
+        const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
-                    bg ? kBackgroundFoldCtas : 0);
+                    bg ? bg_fold_ctas : 0, fold_layers);
         k::ple_fold(st.ple_conv_state_base(), ws.c_record, &out_dev_[0]->licensed_count, T,
                     bg ? bg : s, &in_dev_[0]->slot);
     }
@@ -448,7 +457,20 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
             fwd.dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->positions[0],
                                    &out_dev_[0]->licensed_count, &in_dev_[0]->seq, config_dev_[0],
                                    out_dev_[0]->mtp_drafts, dists_->next,
-                                   rt_.options().dflash_use_draft_head, s, &in_dev_[0]->slot);
+                                   rt_.options().dflash_use_draft_head, s, &in_dev_[0]->slot, 0);
+            if (rt_.options().dflash_hops == 2) {
+                constexpr int32_t S = k::kDflashDraftSlots;
+                if (tp2) {
+                    rt_.comm()->send_bytes_from_rank0(0, &out_dev_[0]->mtp_drafts[S - 1],
+                                                      &out_dev_[1]->mtp_drafts[S - 1],
+                                                      sizeof(int32_t), s);
+                }
+                fwd.dflash_draft_block(&out_dev_[0]->mtp_drafts[S - 1], &in_dev_[0]->positions[0],
+                                       &out_dev_[0]->licensed_count, &in_dev_[0]->seq,
+                                       config_dev_[0], out_dev_[0]->mtp_drafts + S,
+                                       dists_->next + S, rt_.options().dflash_use_draft_head, s,
+                                       &in_dev_[0]->slot, S);
+            }
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s);
         }
     } else if (draft && mtp_) {
@@ -459,7 +481,8 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
     step_copy(out_mapped_, out_dev_[0], sizeof(StepOutDev), s);
 }
 
-void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool raw_greedy) {
+void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool raw_greedy,
+                                    bool loop4hc_active) {
     Forward& fwd   = rt_.forward(1);
     Workspace& ws  = rt_.ws(1);
     ModelState& st = rt_.state(1);
@@ -475,8 +498,9 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
     io.page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr, &in_dev_[1]->slot,
                           st.num_pages()};
     io.rope.rope_delta = &in_dev_[1]->rope_delta;
+    io.loop_passes     = loop4hc_active ? 0 : 1;
     fwd.embed(io, s);
-    for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+    fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(1).mixer(), ws.X, T, ws.mix, s);
     const int32_t half = dims::kVocab / 2;
     fwd.lm_head(ws.mix, T, ws.logits_shard, s);
@@ -508,15 +532,17 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
     }
     if (T > 1) {
         step_set_gdn_commit(out_dev_[1], st.gdn_control(), s);
+        const int32_t fold_layers = loop4hc_active ? st.num_gdn_layers() : dims::kGdnLayers;
 #if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
-        constexpr int32_t kBackgroundFoldCtas = 24;
+        const int32_t bg_fold_ctas =
+            std::min<int32_t>(48, std::max<int32_t>(24, (fold_layers * 24 + 29) / 30));
 #else
-        constexpr int32_t kBackgroundFoldCtas = 128;
+        const int32_t bg_fold_ctas = 128;
 #endif
-        const bool overlap_fold               = (draft && mtp_) || dflash_;
-        const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
+        const bool overlap_fold = (draft && mtp_) || dflash_;
+        const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
-                    bg ? kBackgroundFoldCtas : 0);
+                    bg ? bg_fold_ctas : 0, fold_layers);
         k::ple_fold(st.ple_conv_state_base(), ws.c_record, &out_dev_[1]->licensed_count, T,
                     bg ? bg : s, &in_dev_[1]->slot);
     }
@@ -527,7 +553,16 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
             fwd.dflash_draft_block(&out_dev_[1]->anchor, &in_dev_[1]->positions[0],
                                    &out_dev_[1]->licensed_count, &in_dev_[1]->seq, config_dev_[1],
                                    nullptr, nullptr, rt_.options().dflash_use_draft_head, s,
-                                   &in_dev_[1]->slot);
+                                   &in_dev_[1]->slot, 0);
+            if (rt_.options().dflash_hops == 2) {
+                constexpr int32_t S = k::kDflashDraftSlots;
+                rt_.comm()->send_bytes_from_rank0(1, nullptr, nullptr, sizeof(int32_t), s);
+                fwd.dflash_draft_block(&out_dev_[1]->mtp_drafts[S - 1], &in_dev_[1]->positions[0],
+                                       &out_dev_[1]->licensed_count, &in_dev_[1]->seq,
+                                       config_dev_[1], nullptr, nullptr,
+                                       rt_.options().dflash_use_draft_head, s, &in_dev_[1]->slot,
+                                       S);
+            }
         }
     } else if (draft && mtp_) {
         enqueue_mtp_rank1(T, ws.X, s);
@@ -535,7 +570,8 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
     fwd.join_background(s);
 }
 
-void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) {
+void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
+                                        bool loop4hc_active) {
     cudaStream_t s0           = rt_.stream(0);
     cudaStream_t s1           = rt_.stream(1);
     const bool use_slot_dists = (mtp_ || dflash_) && max_parallel_ > 1;
@@ -557,18 +593,11 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) 
         io[std::size_t(r)].page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr,
                                               &in_dev_[std::size_t(r)]->slot, st.num_pages()};
         io[std::size_t(r)].rope.rope_delta = &in_dev_[std::size_t(r)]->rope_delta;
+        io[std::size_t(r)].loop_passes     = loop4hc_active ? 0 : 1;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
-    for (int32_t l = 0; l < dims::kLayers; ++l) {
-        CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        rt_.forward(0).layer_attn(l, io[0], s0);
-        CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-        rt_.forward(1).layer_attn(l, io[1], s1);
-        CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        rt_.forward(0).layer_moe(l, io[0], s0);
-        CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-        rt_.forward(1).layer_moe(l, io[1], s1);
-    }
+    run_all_layers_tp2(rt_.forward(0), rt_.forward(1), io[0], io[1], s0, s1, rt_.device(0),
+                       rt_.device(1));
     // Tail: final mixer, lm_head, distributed top-K/argmax (or full gather when diagnostics on).
     const int32_t half = dims::kVocab / 2;
     Workspace& ws0     = rt_.ws(0);
@@ -686,14 +715,15 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) 
         if (!raw_greedy) step_sync_token_counts(out_dev_[1], config_dev_[1], s1);
     }
     if (T > 1) {
+        const int32_t fold_layers = loop4hc_active ? st0.num_gdn_layers() : dims::kGdnLayers;
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        k::gdn_fold(st0.gdn_pool(), st0.gdn_records(), st0.gdn_control(), T, s0, 0);
+        k::gdn_fold(st0.gdn_pool(), st0.gdn_records(), st0.gdn_control(), T, s0, 0, fold_layers);
         k::ple_fold(st0.ple_conv_state_base(), ws0.c_record, &out_dev_[0]->licensed_count, T, s0,
                     &in_dev_[0]->slot);
         CUDA_CHECK(cudaSetDevice(rt_.device(1)));
         ModelState& st1 = rt_.state(1);
         step_set_gdn_commit(out_dev_[1], st1.gdn_control(), s1);
-        k::gdn_fold(st1.gdn_pool(), st1.gdn_records(), st1.gdn_control(), T, s1, 0);
+        k::gdn_fold(st1.gdn_pool(), st1.gdn_records(), st1.gdn_control(), T, s1, 0, fold_layers);
         k::ple_fold(st1.ple_conv_state_base(), ws1.c_record, &out_dev_[1]->licensed_count, T, s1,
                     &in_dev_[1]->slot);
     }
@@ -707,19 +737,38 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) 
                                                   &out_dev_[1]->licensed_count, 0, s1, 0,
                                                   &in_dev_[1]->slot);
         if (draft) {
+            const bool two_hop = (rt_.options().dflash_hops == 2);
+            constexpr int32_t S = k::kDflashDraftSlots;
             std::thread t1([&] {
                 CUDA_CHECK(cudaSetDevice(rt_.device(1)));
                 rt_.forward(1).dflash_draft_block(
                     &out_dev_[1]->anchor, &in_dev_[1]->positions[0], &out_dev_[1]->licensed_count,
                     &in_dev_[1]->seq, config_dev_[1], nullptr, nullptr,
-                    rt_.options().dflash_use_draft_head, s1, &in_dev_[1]->slot);
+                    rt_.options().dflash_use_draft_head, s1, &in_dev_[1]->slot, 0);
+                if (two_hop) {
+                    rt_.comm()->send_bytes_from_rank0(1, nullptr, nullptr, sizeof(int32_t), s1);
+                    rt_.forward(1).dflash_draft_block(
+                        &out_dev_[1]->mtp_drafts[S - 1], &in_dev_[1]->positions[0],
+                        &out_dev_[1]->licensed_count, &in_dev_[1]->seq, config_dev_[1], nullptr,
+                        nullptr, rt_.options().dflash_use_draft_head, s1, &in_dev_[1]->slot, S);
+                }
             });
             CUDA_CHECK(cudaSetDevice(rt_.device(0)));
             rt_.forward(0).dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->positions[0],
                                               &out_dev_[0]->licensed_count, &in_dev_[0]->seq,
                                               config_dev_[0], out_dev_[0]->mtp_drafts, dists_->next,
                                               rt_.options().dflash_use_draft_head, s0,
-                                              &in_dev_[0]->slot);
+                                              &in_dev_[0]->slot, 0);
+            if (two_hop) {
+                rt_.comm()->send_bytes_from_rank0(0, &out_dev_[0]->mtp_drafts[S - 1],
+                                                  &out_dev_[1]->mtp_drafts[S - 1], sizeof(int32_t),
+                                                  s0);
+                rt_.forward(0).dflash_draft_block(
+                    &out_dev_[0]->mtp_drafts[S - 1], &in_dev_[0]->positions[0],
+                    &out_dev_[0]->licensed_count, &in_dev_[0]->seq, config_dev_[0],
+                    out_dev_[0]->mtp_drafts + S, dists_->next + S,
+                    rt_.options().dflash_use_draft_head, s0, &in_dev_[0]->slot, S);
+            }
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
             t1.join();
         }
@@ -737,7 +786,7 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) 
     step_copy(out_mapped_, out_dev_[0], sizeof(StepOutDev), s0);
 }
 
-void StepRunner::enqueue_batched_rank0(int32_t B, cudaStream_t s) {
+void StepRunner::enqueue_batched_rank0(int32_t B, cudaStream_t s, bool loop4hc_active) {
     Forward& fwd   = rt_.forward(0);
     Workspace& ws  = rt_.ws(0);
     ModelState& st = rt_.state(0);
@@ -752,8 +801,9 @@ void StepRunner::enqueue_batched_rank0(int32_t B, cudaStream_t s) {
     io.page_table       = {rt_.paged_mode() ? st.page_table_base() : nullptr,
                            batched_in_dev_[0]->slot_ids, nullptr, st.num_pages()};
     io.rope.rope_deltas = batched_in_dev_[0]->rope_deltas;
+    io.loop_passes      = loop4hc_active ? 0 : 1;
     fwd.embed(io, s);
-    for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+    fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(0).mixer(), ws.X, B, ws.mix, s);
     if (tp2) {
         const int32_t half = dims::kVocab / 2;
@@ -783,7 +833,7 @@ void StepRunner::enqueue_batched_rank0(int32_t B, cudaStream_t s) {
     step_copy(batched_out_mapped_, batched_out_dev_[0], sizeof(BatchedStepOutDev), s);
 }
 
-void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s) {
+void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s, bool loop4hc_active) {
     Forward& fwd   = rt_.forward(1);
     Workspace& ws  = rt_.ws(1);
     ModelState& st = rt_.state(1);
@@ -797,8 +847,9 @@ void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s) {
     io.page_table       = {rt_.paged_mode() ? st.page_table_base() : nullptr,
                            batched_in_dev_[1]->slot_ids, nullptr, st.num_pages()};
     io.rope.rope_deltas = batched_in_dev_[1]->rope_deltas;
+    io.loop_passes      = loop4hc_active ? 0 : 1;
     fwd.embed(io, s);
-    for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+    fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(1).mixer(), ws.X, B, ws.mix, s);
     const int32_t half = dims::kVocab / 2;
     k::P2pComm* comm   = rt_.comm();
@@ -819,7 +870,7 @@ void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s) {
     }
 }
 
-void StepRunner::enqueue_batched_tp2_eager(int32_t B) {
+void StepRunner::enqueue_batched_tp2_eager(int32_t B, bool loop4hc_active) {
     cudaStream_t s0 = rt_.stream(0);
     cudaStream_t s1 = rt_.stream(1);
     std::array<StepIo, 2> io{};
@@ -837,18 +888,11 @@ void StepRunner::enqueue_batched_tp2_eager(int32_t B) {
                                                batched_in_dev_[std::size_t(r)]->slot_ids, nullptr,
                                                st.num_pages()};
         io[std::size_t(r)].rope.rope_deltas = batched_in_dev_[std::size_t(r)]->rope_deltas;
+        io[std::size_t(r)].loop_passes      = loop4hc_active ? 0 : 1;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
-    for (int32_t l = 0; l < dims::kLayers; ++l) {
-        CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        rt_.forward(0).layer_attn(l, io[0], s0);
-        CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-        rt_.forward(1).layer_attn(l, io[1], s1);
-        CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        rt_.forward(0).layer_moe(l, io[0], s0);
-        CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-        rt_.forward(1).layer_moe(l, io[1], s1);
-    }
+    run_all_layers_tp2(rt_.forward(0), rt_.forward(1), io[0], io[1], s0, s1, rt_.device(0),
+                       rt_.device(1));
     const int32_t half = dims::kVocab / 2;
     Workspace& ws0     = rt_.ws(0);
     Workspace& ws1     = rt_.ws(1);
@@ -902,7 +946,7 @@ StepResult StepRunner::finish(double seconds, bool draft, int32_t slot) {
         throw std::runtime_error("step produced an invalid token count");
     }
     std::memcpy(r.licensed, out_host_->licensed, sizeof(int32_t) * std::size_t(r.count));
-    const int32_t max_d = dflash_ ? k::kDflashDraftSlots : kMtpDrafts;
+    const int32_t max_d = dflash_ ? (rt_.options().dflash_hops * k::kDflashDraftSlots) : kMtpDrafts;
     r.mtp_count         = draft ? max_d : 0;
     if (draft) std::memcpy(r.mtp_drafts, out_host_->mtp_drafts, sizeof(int32_t) * std::size_t(max_d));
     if (logit_diagnostics_) {
@@ -1017,27 +1061,54 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
     const bool draft        = draft_mtp || draft_dflash;
     if (draft_dflash) {
         rt_.sync_dflash_supplement(s0, slot);
+        const bool two_hop = (rt_.options().dflash_hops == 2);
+        constexpr int32_t S = k::kDflashDraftSlots;
         if (tp2) {
             std::thread t1([&] {
                 CUDA_CHECK(cudaSetDevice(rt_.device(1)));
+                cudaStream_t s1 = rt_.stream(1);
                 rt_.forward(1).dflash_draft_block(&out_dev_[1]->anchor, &in_dev_[1]->length,
                                                   nullptr, &in_dev_[1]->seq, config_dev_[1],
                                                   nullptr, nullptr,
-                                                  rt_.options().dflash_use_draft_head,
-                                                  rt_.stream(1), &in_dev_[1]->slot);
+                                                  rt_.options().dflash_use_draft_head, s1,
+                                                  &in_dev_[1]->slot, 0);
+                if (two_hop) {
+                    rt_.comm()->send_bytes_from_rank0(1, nullptr, nullptr, sizeof(int32_t), s1);
+                    rt_.forward(1).dflash_draft_block(
+                        &out_dev_[1]->mtp_drafts[S - 1], &in_dev_[1]->length, nullptr,
+                        &in_dev_[1]->seq, config_dev_[1], nullptr, nullptr,
+                        rt_.options().dflash_use_draft_head, s1, &in_dev_[1]->slot, S);
+                }
             });
             CUDA_CHECK(cudaSetDevice(rt_.device(0)));
             fwd0.dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->length, nullptr,
                                     &in_dev_[0]->seq, config_dev_[0], out_dev_[0]->mtp_drafts,
                                     dists_->next, rt_.options().dflash_use_draft_head, s0,
-                                    &in_dev_[0]->slot);
+                                    &in_dev_[0]->slot, 0);
+            if (two_hop) {
+                rt_.comm()->send_bytes_from_rank0(0, &out_dev_[0]->mtp_drafts[S - 1],
+                                                  &out_dev_[1]->mtp_drafts[S - 1], sizeof(int32_t),
+                                                  s0);
+                fwd0.dflash_draft_block(&out_dev_[0]->mtp_drafts[S - 1], &in_dev_[0]->length,
+                                        nullptr, &in_dev_[0]->seq, config_dev_[0],
+                                        out_dev_[0]->mtp_drafts + S, dists_->next + S,
+                                        rt_.options().dflash_use_draft_head, s0, &in_dev_[0]->slot,
+                                        S);
+            }
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
             t1.join();
         } else {
             fwd0.dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->length, nullptr,
                                     &in_dev_[0]->seq, config_dev_[0], out_dev_[0]->mtp_drafts,
                                     dists_->next, rt_.options().dflash_use_draft_head, s0,
-                                    &in_dev_[0]->slot);
+                                    &in_dev_[0]->slot, 0);
+            if (two_hop) {
+                fwd0.dflash_draft_block(&out_dev_[0]->mtp_drafts[S - 1], &in_dev_[0]->length,
+                                        nullptr, &in_dev_[0]->seq, config_dev_[0],
+                                        out_dev_[0]->mtp_drafts + S, dists_->next + S,
+                                        rt_.options().dflash_use_draft_head, s0, &in_dev_[0]->slot,
+                                        S);
+            }
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
         }
     } else if (draft_mtp) {
@@ -1075,7 +1146,7 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
 }
 
 StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts,
-                            int32_t slot) {
+                            int32_t slot, bool loop4hc_active) {
     check_slot(slot);
     ensure_paged_mode_graphs();
     const int32_t k = int32_t(drafts.size());
@@ -1085,6 +1156,11 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     if (T > rt_.options().max_context - p0) {
         throw std::length_error("step exceeds the context capacity");
     }
+    const bool effective_loop = rt_.has_loop4hc() && loop4hc_active;
+    if (effective_loop && rt_.loop4hc_needs_sync(slot)) {
+        rt_.sync_loop4hc_extra_passes(slot);
+    }
+    const int l_idx       = effective_loop ? 1 : 0;
     const bool draft      = (mtp_ && rt_.options().max_context - p0 - T >= kMtpDrafts - 1) ||
                             (dflash_ && rt_.options().max_context - p0 - T >= 1);
     const bool graph      = use_graphs_ && ((!mtp_ && !dflash_) || draft);
@@ -1109,13 +1185,14 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->slot       = slot;
     in_host_->rope_delta = rt_.mrope_pos_delta(slot);
 
-    if (graph && !graphs_[0][std::size_t(g_idx)][std::size_t(T)]) {
+    if (graph && !graphs_[0][std::size_t(l_idx)][std::size_t(g_idx)][std::size_t(T)]) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
         {
-            auto& g = graphs_[0][std::size_t(g_idx)][std::size_t(T)];
+            auto& g = graphs_[0][std::size_t(l_idx)][std::size_t(g_idx)][std::size_t(T)];
             DecodeGraphDefinition def;
-            def.capture(rt_.stream(0),
-                        [&] { enqueue_step_rank0(T, rt_.stream(0), draft, raw_greedy); });
+            def.capture(rt_.stream(0), [&] {
+                enqueue_step_rank0(T, rt_.stream(0), draft, raw_greedy, effective_loop);
+            });
             g = std::make_unique<DecodeGraphExecutable>();
             g->instantiate(def);
             g->upload(rt_.stream(0));
@@ -1123,10 +1200,11 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         }
         if (tp2) {
             CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-            auto& g = graphs_[1][std::size_t(g_idx)][std::size_t(T)];
+            auto& g = graphs_[1][std::size_t(l_idx)][std::size_t(g_idx)][std::size_t(T)];
             DecodeGraphDefinition def;
-            def.capture(rt_.stream(1),
-                        [&] { enqueue_step_rank1(T, rt_.stream(1), draft, raw_greedy); });
+            def.capture(rt_.stream(1), [&] {
+                enqueue_step_rank1(T, rt_.stream(1), draft, raw_greedy, effective_loop);
+            });
             g = std::make_unique<DecodeGraphExecutable>();
             g->instantiate(def);
             g->upload(rt_.stream(1));
@@ -1145,17 +1223,18 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     }
     if (graph) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        graphs_[0][std::size_t(g_idx)][std::size_t(T)]->launch(rt_.stream(0));
+        graphs_[0][std::size_t(l_idx)][std::size_t(g_idx)][std::size_t(T)]->launch(rt_.stream(0));
         if (tp2) {
             CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-            graphs_[1][std::size_t(g_idx)][std::size_t(T)]->launch(rt_.stream(1));
+            graphs_[1][std::size_t(l_idx)][std::size_t(g_idx)][std::size_t(T)]->launch(
+                rt_.stream(1));
         }
     } else {
         if (tp2) {
-            enqueue_step_tp2_eager(T, draft, raw_greedy);
+            enqueue_step_tp2_eager(T, draft, raw_greedy, effective_loop);
         } else {
             CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-            enqueue_step_rank0(T, rt_.stream(0), draft, raw_greedy);
+            enqueue_step_rank0(T, rt_.stream(0), draft, raw_greedy, effective_loop);
         }
     }
     for (int r = 0; r < rt_.tp_size(); ++r) {
@@ -1170,19 +1249,28 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     processed[0] = anchor;
     for (int32_t j = 0; j < r.accepted; ++j) processed[j + 1] = r.licensed[j];
     rt_.commit(std::span<const int32_t>(processed, std::size_t(r.accepted + 1)), slot);
+    if (effective_loop) {
+        rt_.mark_loop4hc_synced(slot);
+    }
     return r;
 }
 
-BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> batch) {
+BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> batch,
+                                           bool loop4hc_active) {
     ensure_paged_mode_graphs();
     const int32_t B = int32_t(batch.size());
     if (B < 1 || B > max_parallel_) {
         throw std::invalid_argument("step_batched: batch size out of range");
     }
+    const bool effective_loop = rt_.has_loop4hc() && loop4hc_active;
+    const int l_idx           = effective_loop ? 1 : 0;
     std::memset(batched_in_host_, 0, sizeof(BatchedStepInDev));
     for (int32_t b = 0; b < B; ++b) {
         const int32_t slot = batch[std::size_t(b)].slot;
         check_slot(slot);
+        if (effective_loop && rt_.loop4hc_needs_sync(slot)) {
+            rt_.sync_loop4hc_extra_passes(slot);
+        }
         const int32_t pos = rt_.position(slot);
         if (pos >= rt_.options().max_context) {
             throw std::length_error("step_batched: slot exceeds context capacity");
@@ -1194,12 +1282,13 @@ BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> bat
     }
 
     const bool tp2 = rt_.tp_size() == 2;
-    if (use_graphs_ && !batched_graphs_[0][std::size_t(B)]) {
+    if (use_graphs_ && !batched_graphs_[0][std::size_t(l_idx)][std::size_t(B)]) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
         {
-            auto& g = batched_graphs_[0][std::size_t(B)];
+            auto& g = batched_graphs_[0][std::size_t(l_idx)][std::size_t(B)];
             DecodeGraphDefinition def;
-            def.capture(rt_.stream(0), [&] { enqueue_batched_rank0(B, rt_.stream(0)); });
+            def.capture(rt_.stream(0),
+                        [&] { enqueue_batched_rank0(B, rt_.stream(0), effective_loop); });
             g = std::make_unique<DecodeGraphExecutable>();
             g->instantiate(def);
             g->upload(rt_.stream(0));
@@ -1207,9 +1296,10 @@ BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> bat
         }
         if (tp2) {
             CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-            auto& g = batched_graphs_[1][std::size_t(B)];
+            auto& g = batched_graphs_[1][std::size_t(l_idx)][std::size_t(B)];
             DecodeGraphDefinition def;
-            def.capture(rt_.stream(1), [&] { enqueue_batched_rank1(B, rt_.stream(1)); });
+            def.capture(rt_.stream(1),
+                        [&] { enqueue_batched_rank1(B, rt_.stream(1), effective_loop); });
             g = std::make_unique<DecodeGraphExecutable>();
             g->instantiate(def);
             g->upload(rt_.stream(1));
@@ -1230,17 +1320,17 @@ BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> bat
 
     if (use_graphs_) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        batched_graphs_[0][std::size_t(B)]->launch(rt_.stream(0));
+        batched_graphs_[0][std::size_t(l_idx)][std::size_t(B)]->launch(rt_.stream(0));
         if (tp2) {
             CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-            batched_graphs_[1][std::size_t(B)]->launch(rt_.stream(1));
+            batched_graphs_[1][std::size_t(l_idx)][std::size_t(B)]->launch(rt_.stream(1));
         }
     } else {
         if (tp2) {
-            enqueue_batched_tp2_eager(B);
+            enqueue_batched_tp2_eager(B, effective_loop);
         } else {
             CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-            enqueue_batched_rank0(B, rt_.stream(0));
+            enqueue_batched_rank0(B, rt_.stream(0), effective_loop);
         }
     }
 
@@ -1260,6 +1350,9 @@ BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> bat
         const int32_t slot = batch[std::size_t(b)].slot;
         const int32_t tok  = batch[std::size_t(b)].token;
         rt_.commit(std::span<const int32_t>(&tok, 1), slot);
+        if (effective_loop) {
+            rt_.mark_loop4hc_synced(slot);
+        }
         if (dflash_) rt_.note_dflash_tokens(std::span<const int32_t>(&tok, 1), slot);
         last_mtp_count_[std::size_t(slot)] = 0;
         last_mtp_[std::size_t(slot)].fill(0);

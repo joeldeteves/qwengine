@@ -13,6 +13,7 @@
 #include "model/config.h"
 #include "model/dflash_weights.h"
 #include "model/forward.h"
+#include "model/loop4hc_weights.h"
 #include "model/state.h"
 #include "model/vision_encoder.h"
 #include "model/vision_weights.h"
@@ -43,12 +44,21 @@ struct RuntimeOptions {
     bool mtp                         = true;
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head       = true;
+    int32_t dflash_hops              = 1;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
     int tp_size                      = 1;
     std::array<int, 2> devices       = {0, 1};
     int32_t max_parallel             = 1;
     bool load_vision                 = true;
+    // Loop4-HC v3.0 opt-in recurrent-depth sidecar (empty sidecar or passes == 1 => disabled).
+    std::string loop4hc_sidecar;
+    int32_t loop4hc_passes           = 1;
+    bool loop4hc_prompt_split        = false;
+    bool loop4hc_thinking_only       = false;
+    bool loop4hc_dflash_tap_pass0    = false;
+    float loop4hc_cd_omega           = 0.0f;
+    bool tp2_ar_bf16                 = false;
 };
 
 // Optional multimodal payload for one prefill chunk of T tokens:
@@ -97,6 +107,12 @@ public:
         return dflash_weights_[std::size_t(rank)];
     }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_[0].loaded(); }
+    [[nodiscard]] bool has_loop4hc() const noexcept {
+        return loop4hc_weights_[0].loaded() && options_.loop4hc_passes > 1;
+    }
+    [[nodiscard]] const Loop4HCWeights& loop4hc_weights(int rank = 0) const noexcept {
+        return loop4hc_weights_[std::size_t(rank)];
+    }
     [[nodiscard]] bool has_vision() const noexcept { return vision_encoder_ != nullptr; }
     [[nodiscard]] VisionEncoder* vision_encoder() const noexcept { return vision_encoder_.get(); }
     [[nodiscard]] int vision_device() const noexcept { return vision_device_; }
@@ -167,6 +183,17 @@ public:
     // Advance position/history after tokens were committed by a decode/verify step.
     void commit(std::span<const int32_t> tokens, int32_t slot = 0);
 
+    // Loop4-HC thinking-only state tracking: passes 1..T-1 are kept synced up to
+    // loop4hc_synced_pos_[slot]. Whenever a slot ran single-pass steps (synced < position) and
+    // later needs Loop4-HC passes, a page registration, prefill, or snapshot, fork the gap.
+    [[nodiscard]] bool loop4hc_needs_sync(int32_t slot = 0) const noexcept {
+        return has_loop4hc() && loop4hc_synced_pos_[std::size_t(slot)] < position_[std::size_t(slot)];
+    }
+    void mark_loop4hc_synced(int32_t slot = 0) noexcept {
+        loop4hc_synced_pos_[std::size_t(slot)] = position_[std::size_t(slot)];
+    }
+    void sync_loop4hc_extra_passes(int32_t slot = 0) const;
+
     // DFlash2 per-sequence recently-used out-of-draft-vocab token supplement (<= 512 ids).
     void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {}, int32_t slot = 0);
     void note_dflash_tokens(std::span<const int32_t> tokens, int32_t slot = 0);
@@ -205,6 +232,8 @@ private:
     std::array<cudaStream_t, 2> aux_stream_{nullptr, nullptr};  // short parallel branches inside a layer
     std::array<ModelWeights, 2> weights_{};
     std::array<DFlashWeights, 2> dflash_weights_{};
+    std::array<Loop4HCWeights, 2> loop4hc_weights_{};
+    std::array<cublasHandle_t, 2> loop4hc_cublas_{nullptr, nullptr};
     VisionWeights vision_weights_;
     std::unique_ptr<VisionEncoder> vision_encoder_;
     int vision_rank_   = 0;
@@ -216,10 +245,11 @@ private:
     MappedHostBuffer ple_buf_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::array<std::unique_ptr<Forward>, 2> forward_{};
-    std::array<io::NgramHistory, dims::kMaxStepTokens> history_{};
-    std::array<int32_t, dims::kMaxStepTokens> position_{};
-    std::array<int32_t, dims::kMaxStepTokens> mrope_pos_delta_{};
-    std::array<int32_t, dims::kMaxStepTokens> last_rows_{};
+    std::array<io::NgramHistory, dims::kMaxParallel> history_{};
+    std::array<int32_t, dims::kMaxParallel> position_{};
+    std::array<int32_t, dims::kMaxParallel> mrope_pos_delta_{};
+    std::array<int32_t, dims::kMaxParallel> last_rows_{};
+    mutable std::array<int32_t, dims::kMaxParallel> loop4hc_synced_pos_{};
     bool paged_mode_ = false;
     uint32_t seq_    = 0;
 

@@ -9,10 +9,12 @@
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
 #include "model/dflash_weights.h"
+#include "model/loop4hc_weights.h"
 #include "model/state.h"
 #include "model/weights.h"
 #include "model/workspace.h"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -58,6 +60,8 @@ struct StepIo {
     int32_t vis_count              = 0;
     const int32_t* vis_rows        = nullptr;  // device [vis_count]
     const __nv_bfloat16* vis_embeds = nullptr; // device BF16 [vis_count][2048]
+    // Optional Loop4-HC per-step override: 0 = use ForwardContext default, 1 = single-pass fast path.
+    int32_t loop_passes            = 0;
 };
 
 struct ForwardContext {
@@ -76,6 +80,14 @@ struct ForwardContext {
     cudaStream_t aux_stream              = nullptr;
     const RuntimeAblation* ablation      = nullptr;
     const DFlashWeights* dflash          = nullptr;
+    // Loop4-HC v3.0 recurrent-depth sidecar (loop4hc == nullptr or passes == 1 => disabled).
+    const Loop4HCWeights* loop4hc        = nullptr;
+    int32_t loop4hc_passes               = 1;
+    bool loop4hc_prompt_split            = false;
+    bool loop4hc_dflash_tap_pass0        = false;
+    float loop4hc_cd_omega               = 0.0f;
+    bool tp2_ar_bf16                     = false;
+    cublasHandle_t loop4hc_cublas        = nullptr;
     // TP2 communicator & rank metadata (tp_size == 1 leaves comm == nullptr).
     kernels::P2pComm* comm               = nullptr;
     int32_t tp_size                      = 1;
@@ -99,9 +111,19 @@ public:
     }
 
     void embed(const StepIo& io, cudaStream_t s);
-    void layer_attn(int32_t l, const StepIo& io, cudaStream_t s);
+    void layer_attn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
+                    bool capture_dflash_core = true);
     void layer_moe(int32_t l, const StepIo& io, cudaStream_t s);
-    void layer(int32_t l, const StepIo& io, cudaStream_t s);
+    void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
+               bool capture_dflash_core = true);
+    // Runs all 40 decoder layers (with Prelude -> Looped Core -> Coda when Loop4-HC is active).
+    void run_all_layers(const StepIo& io, cudaStream_t s);
+    // Loop4-HC bridge primitives (used by run_all_layers and run_all_layers_tp2).
+    void loop4hc_save_anchor(int32_t T, cudaStream_t s);
+    void loop4hc_save_tap(int32_t mixer_slot, int32_t pass, int32_t T, cudaStream_t s);
+    void loop4hc_apply_entry(int32_t pass, int32_t T, cudaStream_t s);
+    void loop4hc_apply_mixer(int32_t mixer_slot, int32_t pass, int32_t T, cudaStream_t s);
+    void loop4hc_apply_cd(int32_t T, cudaStream_t s);
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
                      cudaStream_t s);
     void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
@@ -126,7 +148,8 @@ public:
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
-                            cudaStream_t s, const int32_t* single_slot = nullptr);
+                            cudaStream_t s, const int32_t* single_slot = nullptr,
+                            int32_t hop_offset = 0);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
     cudaStream_t fork_background(cudaStream_t s);
@@ -143,7 +166,7 @@ private:
                   const Fp8Weight& down, cudaStream_t s);
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s);
     void ple(const StepIo& io, cudaStream_t s);
-    void gdn(int32_t l, const StepIo& io, cudaStream_t s);
+    void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
              cudaStream_t s);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s);
@@ -159,5 +182,10 @@ private:
     cudaEvent_t aux_join_ = nullptr;
     std::function<void(int32_t, int32_t, int32_t)> gr_read_hook_;
 };
+
+// Lockstep TP=2 execution of all 40 decoder layers (handles stock 0..39, Loop4-HC Prompt-Split,
+// and Loop4-HC Uniform / Decode / Verify / BatchedDecode).
+void run_all_layers_tp2(Forward& fwd0, Forward& fwd1, const StepIo& io0, const StepIo& io1,
+                        cudaStream_t s0, cudaStream_t s1, int dev0, int dev1);
 
 }  // namespace qwengine::model

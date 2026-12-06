@@ -19,7 +19,7 @@
 
 namespace qwengine::model {
 
-// QSA cache index: main QSA layers 0..9 (layer / 4), MTP = 10.
+// Base QSA cache counts (pass 0 main QSA layers 0..9, MTP = 10 when loop4hc_passes == 1).
 inline constexpr int32_t kQsaCaches = 11;
 inline constexpr int32_t kMtpCache = 10;
 
@@ -30,6 +30,10 @@ struct StateOptions {
   bool has_dflash = false;
   int32_t tp = 1;
   int32_t max_parallel = 1;  // concurrent sequence slots (1..8)
+  // Loop4-HC recurrent core geometry (loop4hc_passes == 1 => stock 30 GDN / 10 QSA layout).
+  int32_t loop4hc_passes = 1;
+  int32_t core_start = 12;
+  int32_t core_end = 28;
 };
 
 struct QsaLayerState {
@@ -79,6 +83,25 @@ class ModelState {
   [[nodiscard]] float* gdn_recurrent(int32_t gdn_layer, int32_t slot = 0) const;
   [[nodiscard]] __nv_bfloat16* gdn_conv(int32_t gdn_layer, int32_t slot = 0) const;
 
+  [[nodiscard]] int32_t loop4hc_passes() const noexcept { return options_.loop4hc_passes; }
+  [[nodiscard]] int32_t num_gdn_layers() const noexcept { return num_gdn_layers_; }
+  [[nodiscard]] int32_t num_main_qsa_caches() const noexcept { return num_main_qsa_; }
+  [[nodiscard]] int32_t num_qsa_caches() const noexcept { return num_qsa_caches_; }
+  [[nodiscard]] int32_t mtp_cache_index() const noexcept { return num_main_qsa_; }
+
+  // Virtual state indices for decoder layer `l` (0..39) on Loop4-HC pass `pass` (0..passes-1).
+  [[nodiscard]] int32_t virtual_gdn_layer(int32_t layer, int32_t pass = 0) const;
+  [[nodiscard]] int32_t virtual_qsa_cache(int32_t layer, int32_t pass = 0) const;
+
+  // Prompt-Split helper: copies core pass-0 QSA KV/block_keys (for pages covering [pos0, pos0+T)),
+  // QSA raw-key rings, and GDN recurrent/conv states for `slot` into extra passes 1..passes-1.
+  // When `host_page_table` is nullptr, logical pages map identically to physical pages.
+  void fork_core_pass0_to_extra_passes(int32_t slot, int32_t pos0, int32_t T,
+                                       const int32_t* host_page_table, int32_t page_table_len,
+                                       cudaStream_t stream) const;
+  void fork_core_pass0_to_extra_passes(int32_t slot, int32_t pos0, int32_t T, bool paged,
+                                       cudaStream_t stream) const;
+
   [[nodiscard]] const QsaLayerState& qsa(int32_t cache) const { return qsa_.at(std::size_t(cache)); }
   [[nodiscard]] __nv_bfloat16* qsa_ring(int32_t cache, int32_t slot = 0) const;
   [[nodiscard]] int3* mrope_ring_base() const noexcept { return mrope_ring_; }
@@ -113,17 +136,25 @@ class ModelState {
   StateOptions options_;
   int32_t capacity_ = 0;
   int32_t max_parallel_ = 1;
+  int32_t num_gdn_layers_ = kernels::gdn_dims::kLayers;
+  int32_t num_main_qsa_ = kMtpCache;
   int32_t num_qsa_caches_ = kQsaCaches;
+  int32_t core_gdn_base_ = 0;
+  int32_t core_gdn_count_ = 0;
+  int32_t core_qsa_base_ = 0;
+  int32_t core_qsa_count_ = 0;
   DeviceBuffer buffer_;  // when the state owns its memory
   unsigned char* base_ = nullptr;
   std::size_t bytes_ = 0;
   kernels::GdnStatePool gdn_pool_{};
   kernels::GdnRecords gdn_records_{};
   kernels::GdnStepControl* gdn_control_ = nullptr;
-  std::array<QsaLayerState, kQsaCaches> qsa_{};
+  std::vector<QsaLayerState> qsa_;
+  std::vector<std::size_t> qsa_kv_offsets_;
   int3* mrope_ring_ = nullptr;
   __nv_bfloat16* ple_state_ = nullptr;
   int32_t* page_table_ = nullptr;
+  std::vector<std::vector<int32_t>> host_page_tables_;
   std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_k_{};
   std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_v_{};
   unsigned char* dflash_ring_base_ = nullptr;

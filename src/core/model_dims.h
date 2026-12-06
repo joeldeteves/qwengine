@@ -73,8 +73,10 @@ inline constexpr int32_t kPleConvDilation = 3;
 inline constexpr int32_t kPleConvState = (kPleConvTaps - 1) * kPleConvDilation;  // 9
 inline constexpr int32_t kEosToken = 248044;
 
-// Decode/verify step widths captured as CUDA graphs (anchor + up to 7 drafts = 8 tokens).
-inline constexpr int32_t kMaxStepTokens = 8;
-inline constexpr int32_t kMaxGraphWidth = 8;
+// Maximum concurrent sequence slots for batched decode / paged KV.
+inline constexpr int32_t kMaxParallel = 8;
+// Decode/verify step widths captured as CUDA graphs (anchor + up to 15 drafts = 16 tokens).
+inline constexpr int32_t kMaxStepTokens = 16;
+inline constexpr int32_t kMaxGraphWidth = 16;
 
 }  // namespace qwengine::dims

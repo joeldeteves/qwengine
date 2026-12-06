@@ -75,3 +75,15 @@ target_link_libraries(test_vision PRIVATE
   CUDA::cudart
   CUDA::cublas)
 add_test(NAME vision COMMAND test_vision)
+
+add_executable(test_loop4hc test_loop4hc.cu)
+qwengine_internal_includes(test_loop4hc)
+target_link_libraries(test_loop4hc PRIVATE
+  qwengine_model
+  qwengine_kernels_loop4hc
+  qwengine_kernels_gdn
+  qwengine_kernels_qsa
+  qwengine_core
+  CUDA::cudart
+  CUDA::cublas)
+add_test(NAME loop4hc COMMAND test_loop4hc)

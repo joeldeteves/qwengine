@@ -399,7 +399,8 @@ __global__ void dflash_qk_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv
                                            __nv_bfloat16* __restrict__ q_out,
                                            __nv_bfloat16* __restrict__ k_out,
                                            __nv_bfloat16* __restrict__ v_out,
-                                           std::int32_t q_heads, std::int32_t kv_heads) {
+                                           std::int32_t q_heads, std::int32_t kv_heads,
+                                           std::int32_t hop_offset) {
     const int t      = static_cast<int>(blockIdx.x);
     const int head   = static_cast<int>(blockIdx.y);
     const int tid    = static_cast<int>(threadIdx.x); // 0..63
@@ -435,7 +436,7 @@ __global__ void dflash_qk_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv
     const float n0 = x0 * rstd * __bfloat162float(nw[tid]);
     const float n1 = x1 * rstd * __bfloat162float(nw[tid + 64]);
     float s, c;
-    rope_sincos(*frontier_dev + t, tid, s, c);
+    rope_sincos(*frontier_dev + hop_offset + t, tid, s, c);
 
     __nv_bfloat16* dst =
         is_q ? (q_out + static_cast<std::int64_t>(t) * q_dim + head * kDflashHeadDim)
@@ -463,7 +464,7 @@ __launch_bounds__(256) __global__
                                  bool is_causal, float* __restrict__ split_ws,
                                  const std::int32_t* __restrict__ single_slot,
                                  std::int64_t slot_stride_elems, std::int32_t q_heads,
-                                 std::int32_t kv_dim) {
+                                 std::int32_t kv_dim, std::int32_t hop_offset) {
     const std::int64_t slot_off =
         single_slot ? static_cast<std::int64_t>(*single_slot) * slot_stride_elems : 0;
     k_ring += slot_off;
@@ -477,7 +478,7 @@ __launch_bounds__(256) __global__
     const int qh1      = qh0 + 1;
 
     const std::int32_t frontier = *frontier_dev;
-    const std::int32_t lo_all   = max(0, frontier - (sliding_window - 1));
+    const std::int32_t lo_all   = max(0, frontier + hop_offset - (sliding_window - 1));
     const std::int32_t hi_all   = frontier + B - 1;
     const std::int32_t total_k  = hi_all - lo_all + 1;
     const std::int32_t per      = (total_k + kDflashAttnSplits - 1) / kDflashAttnSplits;
@@ -504,9 +505,9 @@ __launch_bounds__(256) __global__
         return;
     }
 
-    const std::int32_t p_q   = frontier + q_idx;
+    const std::int32_t p_q   = frontier + hop_offset + q_idx;
     const std::int32_t my_lo = max(0, p_q - (sliding_window - 1));
-    const std::int32_t my_hi = is_causal ? p_q : (frontier + B - 1);
+    const std::int32_t my_hi = is_causal ? (frontier + q_idx) : (frontier + B - 1);
 
     // Load both Q heads [q_idx, qh0/qh1, lane*4 .. +3] and pre-scale by 1/sqrt(128).
     constexpr float kScale = 0.08838834764831844f;  // 1 / sqrt(128)
@@ -655,7 +656,7 @@ __launch_bounds__(256, 2) __global__
                                     bool is_causal, float* __restrict__ split_ws,
                                     const std::int32_t* __restrict__ single_slot,
                                     std::int64_t slot_stride_elems, std::int32_t q_heads,
-                                    std::int32_t kv_dim) {
+                                    std::int32_t kv_dim, std::int32_t hop_offset) {
     const std::int64_t slot_off =
         single_slot ? static_cast<std::int64_t>(*single_slot) * slot_stride_elems : 0;
     k_ring += slot_off;
@@ -671,7 +672,7 @@ __launch_bounds__(256, 2) __global__
     const int qh_base  = kv_h * 8;
 
     const std::int32_t frontier = *frontier_dev;
-    const std::int32_t lo_all   = max(0, frontier - (sliding_window - 1));
+    const std::int32_t lo_all   = max(0, frontier + hop_offset - (sliding_window - 1));
     const std::int32_t hi_all   = frontier + B - 1;
     const std::int32_t total_k  = hi_all - lo_all + 1;
     const std::int32_t per      = (total_k + kDflashAttnSplits - 1) / kDflashAttnSplits;
@@ -695,9 +696,9 @@ __launch_bounds__(256, 2) __global__
         return;
     }
 
-    const std::int32_t p_q   = frontier + q_idx;
+    const std::int32_t p_q   = frontier + hop_offset + q_idx;
     const std::int32_t my_lo = max(0, p_q - (sliding_window - 1));
-    const std::int32_t my_hi = is_causal ? p_q : (frontier + B - 1);
+    const std::int32_t my_hi = is_causal ? (frontier + q_idx) : (frontier + B - 1);
 
     // Preload Q[q_idx, qh_base + g, 0..127] directly into 16 B-operand registers (zero smem).
     std::uint32_t qb[16] = {};
@@ -1280,7 +1281,8 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
     const __nv_bfloat16* __restrict__ succ_cb, const std::int32_t* __restrict__ anchor_dev,
     const std::int32_t* __restrict__ frontier_dev, const std::uint32_t* __restrict__ seq_dev,
     const SamplingConfig* __restrict__ cfg_ptr, std::int32_t slots,
-    std::int32_t* __restrict__ drafts_out, DraftDistribution* __restrict__ dists_out) {
+    std::int32_t* __restrict__ drafts_out, DraftDistribution* __restrict__ dists_out,
+    std::int32_t hop_offset) {
     const int r = static_cast<int>(threadIdx.x);  // 0..255 (full selector rank = 256)
 
     __shared__ float warp_smem[8];
@@ -1352,8 +1354,8 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
                         dists_out[i].probs[c] = probs[c];
                     }
                 }
-                const float u =
-                    sampling_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
+                const float u = sampling_uniform(cfg.seed, frontier + hop_offset + 1 + i,
+                                                 kSamplePurposeDraft, seq);
                 float cdf = 0.0f;
                 best      = kDflashSelectorTopK - 1;
                 for (int c = 0; c < kDflashSelectorTopK; ++c) {
@@ -1457,12 +1459,13 @@ void dflash_conv_finish_add_rmsnorm(const __nv_bfloat16* sub_out, const __nv_bfl
 void dflash_qk_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                          const __nv_bfloat16* k_norm_w, const std::int32_t* frontier_dev,
                          std::int32_t B, float eps, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
-                         __nv_bfloat16* v_out, cudaStream_t stream, std::int32_t tp) {
+                         __nv_bfloat16* v_out, cudaStream_t stream, std::int32_t tp,
+                         std::int32_t hop_offset) {
     const std::int32_t q_heads  = kDflashQHeads / tp;
     const std::int32_t kv_heads = kDflashKvHeads / tp;
     dflash_qk_norm_rope_kernel<<<dim3(unsigned(B), unsigned(q_heads + 2 * kv_heads)), 64, 0,
                                  stream>>>(qkv, q_norm_w, k_norm_w, frontier_dev, eps, q_out,
-                                           k_out, v_out, q_heads, kv_heads);
+                                           k_out, v_out, q_heads, kv_heads, hop_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1472,7 +1475,8 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                           std::int32_t B, std::int32_t sliding_window, std::int32_t ring_cap,
                           bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
                           cudaStream_t stream, const std::int32_t* single_slot,
-                          std::size_t slot_stride_elems, std::int32_t tp) {
+                          std::size_t slot_stride_elems, std::int32_t tp,
+                          std::int32_t hop_offset) {
     if ((ring_cap & (ring_cap - 1)) != 0) {
         throw std::invalid_argument("dflash_swa_attention: ring_cap must be power of 2");
     }
@@ -1483,12 +1487,12 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
         dflash_swa_split_tc_kernel<<<dim3(kDflashAttnSplits, unsigned(kv_heads)), 256, 0, stream>>>(
             q, k_block, v_block, k_ring, v_ring, frontier_dev, B, sliding_window, ring_cap - 1,
             is_causal, split_ws, single_slot, static_cast<std::int64_t>(slot_stride_elems),
-            q_heads, kv_dim);
+            q_heads, kv_dim, hop_offset);
     } else {
         dflash_swa_split_kernel<<<dim3(kDflashAttnSplits, unsigned(kv_heads), 4), 256, 0, stream>>>(
             q, k_block, v_block, k_ring, v_ring, frontier_dev, B, sliding_window, ring_cap - 1,
             is_causal, split_ws, single_slot, static_cast<std::int64_t>(slot_stride_elems),
-            q_heads, kv_dim);
+            q_heads, kv_dim, hop_offset);
     }
     CUDA_CHECK(cudaGetLastError());
     dflash_swa_merge_kernel<<<dim3(unsigned(q_heads), unsigned(B)), 32, 0, stream>>>(
@@ -1579,10 +1583,10 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const std::int32_t* frontier_dev, const std::uint32_t* seq_dev,
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, std::int32_t hop_offset) {
     dflash_select_candidates_kernel<<<1, 256, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
-        slots, drafts_out, dists_out);
+        slots, drafts_out, dists_out, hop_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 

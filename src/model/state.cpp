@@ -30,18 +30,61 @@ int32_t round_capacity(int32_t tokens) {
 }
 
 int32_t validate_parallel(int32_t max_parallel) {
-  if (max_parallel < 1 || max_parallel > dims::kMaxStepTokens) {
+  if (max_parallel < 1 || max_parallel > dims::kMaxParallel) {
     throw std::invalid_argument("max_parallel must be in [1, 8]");
   }
   return max_parallel;
 }
 
+struct CoreCounts {
+  int32_t passes = 1;
+  int32_t core_gdn_base = 0;
+  int32_t core_gdn_count = 0;
+  int32_t core_qsa_base = 0;
+  int32_t core_qsa_count = 0;
+  int32_t num_gdn = dims::kGdnLayers;
+  int32_t num_main_qsa = dims::kQsaLayers;
+};
+
+CoreCounts compute_core_counts(const StateOptions& o) {
+  if (o.loop4hc_passes < 1 || o.loop4hc_passes > 4) {
+    throw std::invalid_argument("loop4hc_passes must be in [1, 4]");
+  }
+  CoreCounts c;
+  c.passes = o.loop4hc_passes;
+  if (o.loop4hc_passes == 1) return c;
+  if (o.core_start < 0 || o.core_end <= o.core_start || o.core_end > dims::kLayers) {
+    throw std::invalid_argument("invalid Loop4-HC core layer range");
+  }
+  bool first_gdn = true;
+  bool first_qsa = true;
+  for (int32_t l = o.core_start; l < o.core_end; ++l) {
+    if (dims::is_qsa_layer(l)) {
+      if (first_qsa) {
+        c.core_qsa_base = dims::qsa_index(l);
+        first_qsa = false;
+      }
+      ++c.core_qsa_count;
+    } else {
+      if (first_gdn) {
+        c.core_gdn_base = dims::gdn_index(l);
+        first_gdn = false;
+      }
+      ++c.core_gdn_count;
+    }
+  }
+  c.num_gdn = dims::kGdnLayers + (o.loop4hc_passes - 1) * c.core_gdn_count;
+  c.num_main_qsa = dims::kQsaLayers + (o.loop4hc_passes - 1) * c.core_qsa_count;
+  return c;
+}
+
 struct Layout {
   std::size_t gdn_pool = 0, gdn_records = 0, gdn_control = 0;
+  CoreCounts core{};
   int32_t num_qsa = kQsaCaches;
   int32_t max_parallel = 1;
   int32_t num_pages = 0;
-  std::array<std::size_t, kQsaCaches> kv{}, ring{}, block_keys{};
+  std::vector<std::size_t> kv, ring, block_keys;
   std::size_t mrope_ring = 0, ple = 0, page_table = 0, dflash_ring = 0, dflash_slot_bytes = 0,
               total = 0;
   std::size_t gdn_pool_bytes = 0, kv_bytes = 0, ring_bytes = 0, block_keys_bytes = 0;
@@ -51,13 +94,17 @@ Layout layout(const StateOptions& o) {
   const int32_t cap = round_capacity(o.max_context);
   const int32_t slots = validate_parallel(o.max_parallel);
   Layout l;
-  l.num_qsa = o.has_mtp ? kQsaCaches : kMtpCache;
+  l.core = compute_core_counts(o);
+  l.num_qsa = l.core.num_main_qsa + (o.has_mtp ? 1 : 0);
   l.max_parallel = slots;
   l.num_pages = cap / kernels::kQsaKvPageTokens;
+  l.kv.resize(std::size_t(l.num_qsa));
+  l.ring.resize(std::size_t(l.num_qsa));
+  l.block_keys.resize(std::size_t(l.num_qsa));
   std::size_t off = 0;
-  l.gdn_pool_bytes = kernels::gdn_state_pool_bytes(slots, o.tp);
+  l.gdn_pool_bytes = kernels::gdn_state_pool_bytes(slots, o.tp, l.core.num_gdn);
   l.gdn_pool = off;    off = align_up(off + l.gdn_pool_bytes);
-  l.gdn_records = off; off = align_up(off + kernels::gdn_records_bytes(o.tp));
+  l.gdn_records = off; off = align_up(off + kernels::gdn_records_bytes(o.tp, l.core.num_gdn));
   l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
   l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap, o.tp);
   l.ring_bytes = align_up(static_cast<std::size_t>(slots) * kQsaRingSlotBytes);
@@ -119,13 +166,22 @@ ModelState::ModelState(const StateOptions& options, void* memory)
     base_ = static_cast<unsigned char*>(buffer_.p);
   }
   auto* base = base_;
+  num_gdn_layers_ = l.core.num_gdn;
+  num_main_qsa_ = l.core.num_main_qsa;
+  core_gdn_base_ = l.core.core_gdn_base;
+  core_gdn_count_ = l.core.core_gdn_count;
+  core_qsa_base_ = l.core.core_qsa_base;
+  core_qsa_count_ = l.core.core_qsa_count;
   gdn_pool_bytes_ = l.gdn_pool_bytes;
-  gdn_pool_ =
-      kernels::gdn_state_pool_bind(base + l.gdn_pool, l.gdn_pool_bytes, max_parallel_, options.tp);
-  gdn_records_ = kernels::gdn_records_bind(base + l.gdn_records,
-                                           kernels::gdn_records_bytes(options.tp), options.tp);
+  gdn_pool_ = kernels::gdn_state_pool_bind(base + l.gdn_pool, l.gdn_pool_bytes, max_parallel_,
+                                           options.tp, num_gdn_layers_);
+  gdn_records_ = kernels::gdn_records_bind(
+      base + l.gdn_records, kernels::gdn_records_bytes(options.tp, num_gdn_layers_), options.tp,
+      num_gdn_layers_);
   gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base + l.gdn_control);
   num_qsa_caches_ = l.num_qsa;
+  qsa_.resize(std::size_t(l.num_qsa));
+  qsa_kv_offsets_ = l.kv;
   for (int i = 0; i < l.num_qsa; ++i) {
     QsaLayerState& q = qsa_[std::size_t(i)];
     q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_,
@@ -181,6 +237,116 @@ void ModelState::reset_slot(int32_t slot, cudaStream_t stream) {
   }
 }
 
+int32_t ModelState::virtual_gdn_layer(int32_t layer, int32_t pass) const {
+  if (layer < 0 || layer >= dims::kLayers || dims::is_qsa_layer(layer)) {
+    throw std::out_of_range("virtual_gdn_layer: not a GDN layer");
+  }
+  const int32_t base_gi = dims::gdn_index(layer);
+  if (pass == 0) return base_gi;
+  if (pass < 0 || pass >= options_.loop4hc_passes || layer < options_.core_start ||
+      layer >= options_.core_end) {
+    throw std::out_of_range("virtual_gdn_layer: pass/layer out of core range");
+  }
+  return dims::kGdnLayers + (pass - 1) * core_gdn_count_ + (base_gi - core_gdn_base_);
+}
+
+int32_t ModelState::virtual_qsa_cache(int32_t layer, int32_t pass) const {
+  if (layer < 0 || layer >= dims::kLayers || !dims::is_qsa_layer(layer)) {
+    throw std::out_of_range("virtual_qsa_cache: not a QSA layer");
+  }
+  const int32_t base_qi = dims::qsa_index(layer);
+  if (pass == 0) return base_qi;
+  if (pass < 0 || pass >= options_.loop4hc_passes || layer < options_.core_start ||
+      layer >= options_.core_end) {
+    throw std::out_of_range("virtual_qsa_cache: pass/layer out of core range");
+  }
+  return dims::kQsaLayers + (pass - 1) * core_qsa_count_ + (base_qi - core_qsa_base_);
+}
+
+void ModelState::fork_core_pass0_to_extra_passes(int32_t slot, int32_t pos0, int32_t T,
+                                                 const int32_t* host_page_table,
+                                                 int32_t page_table_len,
+                                                 cudaStream_t stream) const {
+  if (options_.loop4hc_passes <= 1 || T <= 0) return;
+  if (slot < 0 || slot >= max_parallel_) throw std::out_of_range("slot out of range");
+
+  // 1. Copy GDN recurrent & conv state for all core GDN layers from pass 0 to passes 1..P-1.
+  const std::size_t rec_layer_bytes =
+      (options_.tp == 1 ? kernels::gdn_dims::Sharded<1>::kRecurrentLayerElems
+                        : kernels::gdn_dims::Sharded<2>::kRecurrentLayerElems) *
+      sizeof(float);
+  const std::size_t conv_layer_bytes =
+      (options_.tp == 1 ? kernels::gdn_dims::Sharded<1>::kConvLayerElems
+                        : kernels::gdn_dims::Sharded<2>::kConvLayerElems) *
+      sizeof(__nv_bfloat16);
+  for (int32_t p = 1; p < options_.loop4hc_passes; ++p) {
+    const int32_t dst_gdn_base = dims::kGdnLayers + (p - 1) * core_gdn_count_;
+    CUDA_CHECK(cudaMemcpyAsync(gdn_recurrent(dst_gdn_base, slot),
+                               gdn_recurrent(core_gdn_base_, slot),
+                               static_cast<std::size_t>(core_gdn_count_) * rec_layer_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(gdn_conv(dst_gdn_base, slot), gdn_conv(core_gdn_base_, slot),
+                               static_cast<std::size_t>(core_gdn_count_) * conv_layer_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+  }
+
+  // 2. Copy QSA raw-key rings, KV pages, and indexer block_keys for touched pages [pos0, pos0+T).
+  const int32_t first_lp = pos0 / kernels::kQsaKvPageTokens;
+  const int32_t last_lp = (pos0 + T - 1) / kernels::kQsaKvPageTokens;
+  const auto planes = kernels::qsa_kv_planes(options_.kv_format, capacity_, options_.tp);
+  const int32_t total_pages = num_pages();
+  const std::size_t bk_page_bytes =
+      static_cast<std::size_t>(kernels::kQsaKvPageTokens / 4) * 128 * sizeof(__nv_bfloat16);
+
+  for (int32_t i = 0; i < core_qsa_count_; ++i) {
+    const int32_t src_qi = core_qsa_base_ + i;
+    const unsigned char* src_kv_base = base_ + qsa_kv_offsets_[std::size_t(src_qi)];
+    const unsigned char* src_bk =
+        reinterpret_cast<const unsigned char*>(qsa_[std::size_t(src_qi)].block_keys);
+
+    for (int32_t p = 1; p < options_.loop4hc_passes; ++p) {
+      const int32_t dst_qi = dims::kQsaLayers + (p - 1) * core_qsa_count_ + i;
+      unsigned char* dst_kv_base = base_ + qsa_kv_offsets_[std::size_t(dst_qi)];
+      unsigned char* dst_bk =
+          reinterpret_cast<unsigned char*>(qsa_[std::size_t(dst_qi)].block_keys);
+
+      CUDA_CHECK(cudaMemcpyAsync(qsa_ring(dst_qi, slot), qsa_ring(src_qi, slot), kQsaRingSlotBytes,
+                                 cudaMemcpyDeviceToDevice, stream));
+
+      if (host_page_table == nullptr) {
+        const std::size_t page_count = static_cast<std::size_t>(last_lp - first_lp + 1);
+        for (const auto& pl : planes) {
+          if (pl.bytes == 0) continue;
+          const std::size_t page_bytes = pl.bytes / static_cast<std::size_t>(total_pages);
+          const std::size_t off = pl.offset + static_cast<std::size_t>(first_lp) * page_bytes;
+          CUDA_CHECK(cudaMemcpyAsync(dst_kv_base + off, src_kv_base + off,
+                                     page_count * page_bytes, cudaMemcpyDeviceToDevice, stream));
+        }
+        const std::size_t bk_off = static_cast<std::size_t>(first_lp) * bk_page_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(dst_bk + bk_off, src_bk + bk_off, page_count * bk_page_bytes,
+                                   cudaMemcpyDeviceToDevice, stream));
+      } else {
+        for (int32_t lp = first_lp; lp <= last_lp; ++lp) {
+          if (lp < 0 || lp >= page_table_len) {
+            throw std::out_of_range("fork_core_pass0_to_extra_passes: logical page out of range");
+          }
+          const int32_t phys = host_page_table[lp];
+          for (const auto& pl : planes) {
+            if (pl.bytes == 0) continue;
+            const std::size_t page_bytes = pl.bytes / static_cast<std::size_t>(total_pages);
+            const std::size_t off = pl.offset + static_cast<std::size_t>(phys) * page_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(dst_kv_base + off, src_kv_base + off, page_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+          }
+          const std::size_t bk_off = static_cast<std::size_t>(phys) * bk_page_bytes;
+          CUDA_CHECK(cudaMemcpyAsync(dst_bk + bk_off, src_bk + bk_off, bk_page_bytes,
+                                     cudaMemcpyDeviceToDevice, stream));
+        }
+      }
+    }
+  }
+}
+
 float* ModelState::gdn_recurrent(int32_t gdn_layer, int32_t slot) const {
   return kernels::gdn_recurrent_state(gdn_pool_, slot, gdn_layer);
 }
@@ -213,10 +379,28 @@ void ModelState::set_page_table(int32_t slot, const int32_t* host_pages, int32_t
                                 cudaStream_t stream) {
   if (slot < 0 || slot >= max_parallel_) throw std::out_of_range("slot out of range");
   if (count < 0 || count > num_pages()) throw std::out_of_range("page_table count out of range");
+  if (host_page_tables_.size() < static_cast<std::size_t>(max_parallel_)) {
+    host_page_tables_.resize(static_cast<std::size_t>(max_parallel_));
+  }
+  host_page_tables_[static_cast<std::size_t>(slot)].assign(host_pages, host_pages + count);
   if (count == 0) return;
   CUDA_CHECK(cudaMemcpyAsync(page_table_row(slot), host_pages,
                              static_cast<std::size_t>(count) * sizeof(int32_t),
                              cudaMemcpyHostToDevice, stream));
+}
+
+void ModelState::fork_core_pass0_to_extra_passes(int32_t slot, int32_t pos0, int32_t T, bool paged,
+                                                 cudaStream_t stream) const {
+  if (!paged) {
+    fork_core_pass0_to_extra_passes(slot, pos0, T, nullptr, 0, stream);
+    return;
+  }
+  if (slot < 0 || slot >= static_cast<int32_t>(host_page_tables_.size())) {
+    throw std::out_of_range("fork_core_pass0_to_extra_passes: host page table not set for slot");
+  }
+  const auto& pt = host_page_tables_[static_cast<std::size_t>(slot)];
+  fork_core_pass0_to_extra_passes(slot, pos0, T, pt.data(), static_cast<int32_t>(pt.size()),
+                                  stream);
 }
 
 __nv_bfloat16* ModelState::dflash_k_ring(int32_t layer, int32_t slot) const {
@@ -235,8 +419,10 @@ std::vector<ModelState::Region> ModelState::snapshot_regions(int32_t slot) const
   if (slot < 0 || slot >= max_parallel_) throw std::out_of_range("slot out of range");
   std::vector<Region> r;
   r.reserve(std::size_t(4 + num_qsa_caches_ + (options_.has_dflash ? 1 : 0)));
-  const std::size_t gdn_rec_bytes = kernels::gdn_state_slot_recurrent_bytes(options_.tp);
-  const std::size_t gdn_conv_bytes = kernels::gdn_state_slot_conv_bytes(options_.tp);
+  const std::size_t gdn_rec_bytes =
+      kernels::gdn_state_slot_recurrent_bytes(options_.tp, num_gdn_layers_);
+  const std::size_t gdn_conv_bytes =
+      kernels::gdn_state_slot_conv_bytes(options_.tp, num_gdn_layers_);
   r.push_back({reinterpret_cast<unsigned char*>(gdn_pool_.recurrent) +
                    static_cast<std::size_t>(slot) * gdn_rec_bytes,
                gdn_rec_bytes});

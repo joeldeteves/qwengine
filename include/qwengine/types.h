@@ -67,7 +67,7 @@ enum class SpeculativeBackend : std::uint8_t {
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::Auto;
-    // Upper bounds per source: MTP 1..3 drafts, prompt lookup 1..7 drafts. Zero = source maximum.
+    // Upper bounds per source: MTP 1..3 drafts, DFlash2 1..14, prompt lookup 1..15. Zero = source max.
     std::uint32_t max_mtp_drafts    = 0;
     std::uint32_t max_lookup_drafts = 0;
 };
@@ -92,6 +92,16 @@ struct EngineOptions {
     // When set with backend=Auto or backend=DFlash, DFlash2 replaces MTP.
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head = true;
+    std::uint32_t dflash_hops  = 1;
+    // Optional Loop4-HC v3.0 zero-LoRA recurrent-depth sidecar (file, dir, or "auto").
+    std::string loop4hc_sidecar;
+    // Recurrent passes (0 = auto: 3 when loop4hc_sidecar is set, 1 otherwise; explicit 1..4).
+    std::uint32_t loop4hc_passes = 0;
+    bool loop4hc_prompt_split      = false;
+    bool loop4hc_thinking_only     = false;
+    bool loop4hc_dflash_tap_pass0  = false;
+    float loop4hc_cd_omega         = 0.0f;
+    bool tp2_ar_bf16               = false;
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;
     int device                         = 0;

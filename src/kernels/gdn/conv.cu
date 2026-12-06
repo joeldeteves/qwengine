@@ -30,8 +30,8 @@ void require_common(const __nv_bfloat16* qkvz, const float* conv_w, const __nv_b
 void require_pool(const GdnStatePool& pool, std::int32_t layer, const GdnStepControl* control,
                   const char* op) {
     require(pool.tp == 1 || pool.tp == 2, op, "tp must be 1 or 2");
-    require(aligned(pool.conv, 4) && pool.slots > 0, op, "invalid state pool");
-    require(layer >= 0 && layer < gdn_dims::kLayers, op, "layer out of range");
+    require(aligned(pool.conv, 4) && pool.slots > 0 && pool.layers > 0, op, "invalid state pool");
+    require(layer >= 0 && layer < pool.layers, op, "layer out of range");
     require(aligned(control, 16), op, "invalid control pointer");
 }
 
@@ -44,8 +44,8 @@ void launch_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const Gd
                         cudaStream_t stream) {
     using D = gdn_dims::Sharded<TP>;
     CUDA_CHECK(pdl_launch(gdn::conv_decode_kernel<TP>, dim3(D::kConvChannels / kDecodeThreads),
-                          dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer, control,
-                          conv_out));
+                          dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer,
+                          pool.layers, control, conv_out));
 }
 
 template <int TP>
@@ -56,8 +56,8 @@ void launch_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
     using D = gdn_dims::Sharded<TP>;
     CUDA_CHECK(pdl_launch(gdn::conv_decode_batched_kernel<TP>,
                           dim3(D::kConvChannels / kDecodeThreads, static_cast<unsigned>(tokens)),
-                          dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer, slot_ids,
-                          conv_out));
+                          dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer,
+                          pool.layers, slot_ids, conv_out));
 }
 
 template <int TP>
@@ -71,7 +71,8 @@ void launch_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const Gd
     auto launch = [&](auto tag) {
         constexpr int ExactT = decltype(tag)::value;
         CUDA_CHECK(pdl_launch(gdn::conv_record_kernel<TP, ExactT>, grid, block, 0, stream, qkvz,
-                              conv_w, pool.conv, layer, control, records.conv, conv_out, tokens));
+                              conv_w, pool.conv, layer, pool.layers, control, records.conv,
+                              conv_out, tokens));
     };
     switch (tokens) {
     case 1: launch(std::integral_constant<int, 1>{}); break;
@@ -125,8 +126,8 @@ void gdn_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
     if (tokens <= 0) return;
     require_common(qkvz, conv_w, conv_out, kOp);
     require(pool.tp == 1 || pool.tp == 2, kOp, "tp must be 1 or 2");
-    require(aligned(pool.conv, 4) && pool.slots > 0, kOp, "invalid state pool");
-    require(layer >= 0 && layer < gdn_dims::kLayers, kOp, "layer out of range");
+    require(aligned(pool.conv, 4) && pool.slots > 0 && pool.layers > 0, kOp, "invalid state pool");
+    require(layer >= 0 && layer < pool.layers, kOp, "layer out of range");
     require(slot_ids != nullptr, kOp, "invalid slot_ids pointer");
     if (pool.tp == 1) {
         launch_conv_decode_batched<1>(qkvz, conv_w, pool, layer, slot_ids, tokens, conv_out, stream);
@@ -141,7 +142,7 @@ void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
     constexpr const char* kOp = "gdn_conv_record";
     require_common(qkvz, conv_w, conv_out, kOp);
     require_pool(pool, layer, control, kOp);
-    require(records.tp == pool.tp, kOp, "records tp mismatch");
+    require(records.tp == pool.tp && records.layers == pool.layers, kOp, "records geometry mismatch");
     require(aligned(records.conv, 4), kOp, "invalid conv record");
     require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
     if (pool.tp == 1) {

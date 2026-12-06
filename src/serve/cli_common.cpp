@@ -94,6 +94,35 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dflash_use_draft_head = true;
     } else if (arg == "--dflash-full-head") {
         options.dflash_use_draft_head = false;
+    } else if (arg == "--dflash-hops") {
+        options.dflash_hops = parse_u32(value("--dflash-hops"), "dflash-hops");
+        if (options.dflash_hops < 1 || options.dflash_hops > 2) {
+            throw std::invalid_argument("--dflash-hops must be 1 or 2");
+        }
+    } else if (arg == "--loop4hc-sidecar") {
+        options.loop4hc_sidecar = value("--loop4hc-sidecar");
+    } else if (arg == "--loop4hc-passes") {
+        options.loop4hc_passes = parse_u32(value("--loop4hc-passes"), "loop4hc-passes");
+        if (options.loop4hc_passes < 1 || options.loop4hc_passes > 4) {
+            throw std::invalid_argument("--loop4hc-passes must be in [1,4]");
+        }
+    } else if (arg == "--loop4hc-prompt-split") {
+        options.loop4hc_prompt_split = true;
+    } else if (arg == "--loop4hc-thinking-only") {
+        options.loop4hc_thinking_only = true;
+    } else if (arg == "--loop4hc-cd-omega") {
+        options.loop4hc_cd_omega =
+            parse_float_in(value("--loop4hc-cd-omega"), "loop4hc-cd-omega", -1.0F, 1.0F);
+    } else if (arg == "--loop4hc-dflash-tap") {
+        const std::string_view tap(value("--loop4hc-dflash-tap"));
+        if (tap == "final") options.loop4hc_dflash_tap_pass0 = false;
+        else if (tap == "pass0") options.loop4hc_dflash_tap_pass0 = true;
+        else throw std::invalid_argument("--loop4hc-dflash-tap expects 'final' or 'pass0'");
+    } else if (arg == "--tp2-ar") {
+        const std::string_view ar(value("--tp2-ar"));
+        if (ar == "fp32") options.tp2_ar_bf16 = false;
+        else if (ar == "bf16") options.tp2_ar_bf16 = true;
+        else throw std::invalid_argument("--tp2-ar expects 'fp32' or 'bf16'");
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
     } else if (arg == "--parallel") {
@@ -227,12 +256,32 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.vision.allow_remote_media && !vision::have_curl_support()) {
         throw std::invalid_argument("--allow-remote-media requires libcurl support in this build");
     }
+    if (options.dflash_hops < 1 || options.dflash_hops > 2) {
+        throw std::invalid_argument("--dflash-hops must be 1 or 2");
+    }
+    if (options.loop4hc_passes > 4) {
+        throw std::invalid_argument("--loop4hc-passes must be in [1,4]");
+    }
+    if (options.loop4hc_passes > 1 && options.loop4hc_sidecar.empty()) {
+        throw std::invalid_argument("--loop4hc-passes > 1 requires --loop4hc-sidecar PATH (or auto)");
+    }
+    if (options.loop4hc_cd_omega < -1.0F || options.loop4hc_cd_omega > 1.0F) {
+        throw std::invalid_argument("--loop4hc-cd-omega must be in [-1.0,1.0]");
+    }
 }
 
 std::string engine_flags_usage() {
     return "  --model-dir PATH          Qwen4-35B-A3B-NVFP4 directory (required; alias --pack)\n"
            "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
+           "  --dflash-hops 1|2         DFlash2 chained draft hops: 1 (7 drafts) or 2 (14 drafts, default 1)\n"
+           "  --loop4hc-sidecar PATH    Loop4-HC v3.0 zero-LoRA sidecar (file, dir, or 'auto')\n"
+           "  --loop4hc-passes N        Loop4-HC core passes, 1..4 (default 3 when sidecar set, 1 otherwise)\n"
+           "  --loop4hc-prompt-split    run 1 pass during prefill and N passes during decode (T_prompt=1 -> T_gen=N)\n"
+       "  --loop4hc-thinking-only   run N passes inside <think>...</think> and 1 pass after </think>\n"
+           "  --loop4hc-cd-omega F      LoopCD-Hidden extrapolation omega in [-1.0, 1.0] (default 0.0)\n"
+           "  --loop4hc-dflash-tap M    DFlash2 core tap source: final|pass0 (default final)\n"
+           "  --tp2-ar fp32|bf16        TP=2 decode/verify AllReduce wire precision (default fp32)\n"
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --parallel N              concurrent sequence slots, 1..8 (default 1)\n"
            "  --batch-min N             min decoding slots for batched decode, 0=auto or 2..8 (default 0)\n"

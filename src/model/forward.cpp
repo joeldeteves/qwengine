@@ -6,6 +6,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
+#include "kernels/loop4hc/loop4hc.h"
 #include "kernels/mtp/mtp.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
@@ -178,11 +179,11 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
     }
 }
 
-void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s) {
+void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass) {
     Workspace& ws       = *ctx_.ws;
     ModelState& st      = *ctx_.state;
     const GdnWeights& w = ctx_.weights->layer(l).gdn;
-    const int32_t gi    = dims::gdn_index(l);
+    const int32_t gi    = st.virtual_gdn_layer(l, loop_pass);
     const int32_t T     = io.T;
     const int32_t tp    = ctx_.tp_size;
     const cudaStream_t aux = fork_aux(io, s);
@@ -237,9 +238,15 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s) {
         target_X = ws.X_mtp;
     }
     if (tp == 2) {
-        float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/0);
-        dense(ws.normed, T, w.out, k::linear_store_f32(partial), s);
-        ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X, s);
+        if (ctx_.tp2_ar_bf16 && io.pass != Pass::Prefill) {
+            __nv_bfloat16* partial = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/0);
+            dense(ws.normed, T, w.out, k::linear_store_bf16(partial), s);
+            ctx_.comm->allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X, s);
+        } else {
+            float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/0);
+            dense(ws.normed, T, w.out, k::linear_store_f32(partial), s);
+            ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X, s);
+        }
     } else {
         dense(ws.normed, T, w.out, k::linear_gr_write(target_X, ws.inj), s);
     }
@@ -315,9 +322,15 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
         target_X = ws.X_mtp;
     }
     if (tp == 2) {
-        float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/0);
-        dense(ws.attn, T, w.o, k::linear_store_f32(partial), s);
-        ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X, s);
+        if (ctx_.tp2_ar_bf16 && io.pass != Pass::Prefill) {
+            __nv_bfloat16* partial = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/0);
+            dense(ws.attn, T, w.o, k::linear_store_bf16(partial), s);
+            ctx_.comm->allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X, s);
+        } else {
+            float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/0);
+            dense(ws.attn, T, w.o, k::linear_store_f32(partial), s);
+            ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X, s);
+        }
     } else {
         dense(ws.attn, T, w.o, k::linear_gr_write(target_X, ws.inj), s);
     }
@@ -369,11 +382,20 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s, tp);
         if (aux) join_aux(s);
         if (tp == 2) {
-            float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/1);
-            k::moe_down_partial_decode_f32(ws.moe_decode.act, T, ws.moe_decode.idx,
-                                           ws.moe_decode.wts, exp, ws.y_shared, partial,
-                                           /*pdl=*/false, s, tp);
-            ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/1, T, ws.inj, target_X, s);
+            if (ctx_.tp2_ar_bf16) {
+                __nv_bfloat16* partial = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/1);
+                k::moe_down_partial_decode_bf16(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                                ws.moe_decode.wts, exp, ws.y_shared, partial,
+                                                /*pdl=*/false, s, tp);
+                ctx_.comm->allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/1, T, ws.inj, target_X,
+                                                   s);
+            } else {
+                float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/1);
+                k::moe_down_partial_decode_f32(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                               ws.moe_decode.wts, exp, ws.y_shared, partial,
+                                               /*pdl=*/false, s, tp);
+                ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/1, T, ws.inj, target_X, s);
+            }
         } else {
             k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
                                        exp, ws.y_shared, ws.inj, target_X, /*pdl=*/!ablate_mlp, s,
@@ -389,12 +411,13 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
     }
 }
 
-void Forward::layer_attn(int32_t l, const StepIo& io, cudaStream_t s) {
+void Forward::layer_attn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass,
+                         bool capture_dflash_core) {
     Workspace& ws         = *ctx_.ws;
     const LayerWeights& L = ctx_.weights->layer(l);
     if (l == dims::kPleLayer) ple(io, s);
     gr_read(L.attn_gr, ws.X, io.T, s);
-    if (ctx_.dflash && ctx_.dflash->loaded()) {
+    if (ctx_.dflash && ctx_.dflash->loaded() && capture_dflash_core) {
         const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
         if (tap_slot >= 0) {
             const int32_t row_off = std::max<int32_t>(0, io.T - ws.dflash_max_ctx_rows);
@@ -406,9 +429,9 @@ void Forward::layer_attn(int32_t l, const StepIo& io, cudaStream_t s) {
         gr_read_hook_(l, 0, io.T);
     }
     if (L.qsa) {
-        qsa(L.attn, dims::qsa_index(l), l, ws.X, io, s);
+        qsa(L.attn, ctx_.state->virtual_qsa_cache(l, loop_pass), l, ws.X, io, s);
     } else {
-        gdn(l, io, s);
+        gdn(l, io, s, loop_pass);
     }
 }
 
@@ -423,15 +446,195 @@ void Forward::layer_moe(int32_t l, const StepIo& io, cudaStream_t s) {
     moe(L.moe, l, ws.X, io, s);
 }
 
-void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s) {
-    layer_attn(l, io, s);
+void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass,
+                    bool capture_dflash_core) {
+    layer_attn(l, io, s, loop_pass, capture_dflash_core);
     layer_moe(l, io, s);
+}
+
+void Forward::loop4hc_save_anchor(int32_t T, cudaStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    k::loop4hc_copy_stream(ws.X, ws.l4_anchor, T, s);
+}
+
+void Forward::loop4hc_save_tap(int32_t mixer_slot, int32_t pass, int32_t T, cudaStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    k::loop4hc_copy_stream(ws.X, ws.l4_taps[mixer_slot][pass], T, s);
+}
+
+void Forward::loop4hc_apply_entry(int32_t pass, int32_t T, cudaStream_t s) {
+    Workspace& ws               = *ctx_.ws;
+    const Loop4HCWeights& l4    = *ctx_.loop4hc;
+    const int32_t exit_slot     = l4.num_mixers() - 1;
+    const float* prev_exits[k::kLoop4HCMaxPasses] = {};
+    for (int32_t j = 0; j < pass; ++j) prev_exits[j] = ws.l4_taps[exit_slot][j];
+    k::loop4hc_workspace_entry(ws.l4_anchor, prev_exits, pass, l4.entry_weights(pass), T, ws.X,
+                               ws.l4_scratch, ctx_.loop4hc_cublas, s);
+}
+
+void Forward::loop4hc_apply_mixer(int32_t mixer_slot, int32_t pass, int32_t T, cudaStream_t s) {
+    Workspace& ws            = *ctx_.ws;
+    const Loop4HCWeights& l4 = *ctx_.loop4hc;
+    const float* prev_taps[k::kLoop4HCMaxPasses] = {};
+    for (int32_t j = 0; j < pass; ++j) prev_taps[j] = ws.l4_taps[mixer_slot][j];
+    k::loop4hc_cross_pass_mixer(ws.X, prev_taps, pass, l4.mixer_weights(mixer_slot, pass), T, ws.X,
+                                ws.l4_scratch, ctx_.loop4hc_cublas, s);
+}
+
+void Forward::loop4hc_apply_cd(int32_t T, cudaStream_t s) {
+    if (ctx_.loop4hc_cd_omega == 0.0f) return;
+    Workspace& ws            = *ctx_.ws;
+    const Loop4HCWeights& l4 = *ctx_.loop4hc;
+    const int32_t exit_slot  = l4.num_mixers() - 1;
+    k::loop4hc_cd_hidden(ws.X, ws.l4_taps[exit_slot][0], ctx_.loop4hc_cd_omega,
+                         l4.config().rms_eps, T, ws.X, s);
+}
+
+void Forward::run_all_layers(const StepIo& io, cudaStream_t s) {
+    const int32_t T_passes = io.loop_passes > 0 ? io.loop_passes : ctx_.loop4hc_passes;
+    if (!ctx_.loop4hc || !ctx_.loop4hc->loaded() || T_passes <= 1) {
+        for (int32_t l = 0; l < dims::kLayers; ++l) layer(l, io, s);
+        return;
+    }
+    const Loop4HCWeights& l4 = *ctx_.loop4hc;
+    const Loop4HCConfig& cfg = l4.config();
+
+    if (io.pass == Pass::Prefill && ctx_.loop4hc_prompt_split) {
+        for (int32_t l = 0; l < dims::kLayers; ++l) layer(l, io, s, 0, /*capture_dflash_core=*/true);
+        const int32_t pos0 = io.last_position - io.T + 1;
+        ctx_.state->fork_core_pass0_to_extra_passes(io.slot, pos0, io.T,
+                                                    io.page_table.tables != nullptr, s);
+        return;
+    }
+
+    // Prelude: L0 .. core_start - 1 (once, pass 0).
+    for (int32_t l = 0; l < cfg.core_start; ++l) layer(l, io, s, 0, true);
+    loop4hc_save_anchor(io.T, s);
+
+    const bool tap_pass0 = ctx_.loop4hc_dflash_tap_pass0;
+
+    // Core Pass 0: core_start .. core_end - 1.
+    for (int32_t l = cfg.core_start; l < cfg.core_end; ++l) {
+        layer(l, io, s, 0, /*capture_dflash_core=*/tap_pass0);
+        const int32_t ms = l4.mixer_slot_for_layer(l);
+        if (ms >= 0) loop4hc_save_tap(ms, 0, io.T, s);
+    }
+
+    // Core Extra Passes: p = 1 .. T_passes - 1.
+    for (int32_t p = 1; p < T_passes; ++p) {
+        loop4hc_apply_entry(p, io.T, s);
+        const bool is_final = (p == T_passes - 1);
+        for (int32_t l = cfg.core_start; l < cfg.core_end; ++l) {
+            layer(l, io, s, p, /*capture_dflash_core=*/!tap_pass0 && is_final);
+            const int32_t ms = l4.mixer_slot_for_layer(l);
+            if (ms >= 0) {
+                loop4hc_apply_mixer(ms, p, io.T, s);
+                if (!is_final) loop4hc_save_tap(ms, p, io.T, s);
+            }
+        }
+    }
+
+    loop4hc_apply_cd(io.T, s);
+
+    // Coda: core_end .. 39 (once, pass 0).
+    for (int32_t l = cfg.core_end; l < dims::kLayers; ++l) layer(l, io, s, 0, true);
+}
+
+void run_all_layers_tp2(Forward& fwd0, Forward& fwd1, const StepIo& io0, const StepIo& io1,
+                        cudaStream_t s0, cudaStream_t s1, int dev0, int dev1) {
+    const auto& ctx0 = fwd0.context();
+
+    auto run_layer_lockstep = [&](int32_t l, int32_t pass, bool capture_dflash_core) {
+        CUDA_CHECK(cudaSetDevice(dev0));
+        fwd0.layer_attn(l, io0, s0, pass, capture_dflash_core);
+        CUDA_CHECK(cudaSetDevice(dev1));
+        fwd1.layer_attn(l, io1, s1, pass, capture_dflash_core);
+        CUDA_CHECK(cudaSetDevice(dev0));
+        fwd0.layer_moe(l, io0, s0);
+        CUDA_CHECK(cudaSetDevice(dev1));
+        fwd1.layer_moe(l, io1, s1);
+    };
+
+    const int32_t T_passes = io0.loop_passes > 0 ? io0.loop_passes : ctx0.loop4hc_passes;
+    if (!ctx0.loop4hc || !ctx0.loop4hc->loaded() || T_passes <= 1) {
+        for (int32_t l = 0; l < dims::kLayers; ++l) run_layer_lockstep(l, 0, true);
+        return;
+    }
+
+    const Loop4HCWeights& l4 = *ctx0.loop4hc;
+    const Loop4HCConfig& cfg = l4.config();
+
+    if (io0.pass == Pass::Prefill && ctx0.loop4hc_prompt_split) {
+        for (int32_t l = 0; l < dims::kLayers; ++l) run_layer_lockstep(l, 0, true);
+        const int32_t pos0 = io0.last_position - io0.T + 1;
+        CUDA_CHECK(cudaSetDevice(dev0));
+        ctx0.state->fork_core_pass0_to_extra_passes(io0.slot, pos0, io0.T,
+                                                    io0.page_table.tables != nullptr, s0);
+        CUDA_CHECK(cudaSetDevice(dev1));
+        fwd1.context().state->fork_core_pass0_to_extra_passes(io1.slot, pos0, io1.T,
+                                                               io1.page_table.tables != nullptr,
+                                                               s1);
+        return;
+    }
+
+    // Prelude.
+    for (int32_t l = 0; l < cfg.core_start; ++l) run_layer_lockstep(l, 0, true);
+    CUDA_CHECK(cudaSetDevice(dev0));
+    fwd0.loop4hc_save_anchor(io0.T, s0);
+    CUDA_CHECK(cudaSetDevice(dev1));
+    fwd1.loop4hc_save_anchor(io1.T, s1);
+
+    const bool tap_pass0 = ctx0.loop4hc_dflash_tap_pass0;
+
+    // Core Pass 0.
+    for (int32_t l = cfg.core_start; l < cfg.core_end; ++l) {
+        run_layer_lockstep(l, 0, /*capture_dflash_core=*/tap_pass0);
+        const int32_t ms = l4.mixer_slot_for_layer(l);
+        if (ms >= 0) {
+            CUDA_CHECK(cudaSetDevice(dev0));
+            fwd0.loop4hc_save_tap(ms, 0, io0.T, s0);
+            CUDA_CHECK(cudaSetDevice(dev1));
+            fwd1.loop4hc_save_tap(ms, 0, io1.T, s1);
+        }
+    }
+
+    // Core Extra Passes.
+    for (int32_t p = 1; p < T_passes; ++p) {
+        CUDA_CHECK(cudaSetDevice(dev0));
+        fwd0.loop4hc_apply_entry(p, io0.T, s0);
+        CUDA_CHECK(cudaSetDevice(dev1));
+        fwd1.loop4hc_apply_entry(p, io1.T, s1);
+
+        const bool is_final = (p == T_passes - 1);
+        for (int32_t l = cfg.core_start; l < cfg.core_end; ++l) {
+            run_layer_lockstep(l, p, /*capture_dflash_core=*/!tap_pass0 && is_final);
+            const int32_t ms = l4.mixer_slot_for_layer(l);
+            if (ms >= 0) {
+                CUDA_CHECK(cudaSetDevice(dev0));
+                fwd0.loop4hc_apply_mixer(ms, p, io0.T, s0);
+                if (!is_final) fwd0.loop4hc_save_tap(ms, p, io0.T, s0);
+                CUDA_CHECK(cudaSetDevice(dev1));
+                fwd1.loop4hc_apply_mixer(ms, p, io1.T, s1);
+                if (!is_final) fwd1.loop4hc_save_tap(ms, p, io1.T, s1);
+            }
+        }
+    }
+
+    if (ctx0.loop4hc_cd_omega != 0.0f) {
+        CUDA_CHECK(cudaSetDevice(dev0));
+        fwd0.loop4hc_apply_cd(io0.T, s0);
+        CUDA_CHECK(cudaSetDevice(dev1));
+        fwd1.loop4hc_apply_cd(io1.T, s1);
+    }
+
+    // Coda.
+    for (int32_t l = cfg.core_end; l < dims::kLayers; ++l) run_layer_lockstep(l, 0, true);
 }
 
 void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s) {
     Workspace& ws           = *ctx_.ws;
     const MtpWeights& m     = ctx_.weights->mtp();
-    const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
+    const QsaLayerState& st = ctx_.state->qsa(ctx_.state->mtp_cache_index());
     if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
     const int32_t T        = io.T;
@@ -462,7 +665,7 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
         pt.single_slot = io.single_slot;
         pt.slot_ids    = nullptr;
     } else {
-        ring = ctx_.state->qsa_ring(kMtpCache, io.slot);
+        ring = ctx_.state->qsa_ring(ctx_.state->mtp_cache_index(), io.slot);
     }
     k::QsaRopeView rope = io.rope;
     if (rope.mrope_positions != nullptr && rope.mrope_ring == nullptr) {
@@ -497,7 +700,7 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
 void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s) {
     Workspace& ws           = *ctx_.ws;
     const MtpWeights& m     = ctx_.weights->mtp();
-    const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
+    const QsaLayerState& st = ctx_.state->qsa(ctx_.state->mtp_cache_index());
     const QsaWeights& w     = m.attn;
     const int32_t max_blocks = ctx_.state->max_blocks();
     k::PageTableView pt     = io.page_table;
@@ -543,7 +746,7 @@ void Forward::mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s) {
     }
     k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);
     gr_read(m.attn_gr, ws.X_mtp, T, s);
-    qsa(m.attn, kMtpCache, -1, ws.X_mtp, io, s);
+    qsa(m.attn, ctx_.state->mtp_cache_index(), -1, ws.X_mtp, io, s);
     gr_read(m.mlp_gr, ws.X_mtp, T, s);
     moe(m.moe, -1, ws.X_mtp, io, s);
 }
@@ -551,7 +754,7 @@ void Forward::mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s) {
 void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream_t s) {
     Workspace& ws           = *ctx_.ws;
     const MtpWeights& m     = ctx_.weights->mtp();
-    const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
+    const QsaLayerState& st = ctx_.state->qsa(ctx_.state->mtp_cache_index());
     if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
     const int32_t T = io.T;
@@ -573,7 +776,7 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
                                   ws.k, s, io.page_table, rope);
     k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data,
-                       ctx_.state->qsa_ring(kMtpCache, io.slot), st.block_keys, ws.q_idx, s,
+                       ctx_.state->qsa_ring(ctx_.state->mtp_cache_index(), io.slot), st.block_keys, ws.q_idx, s,
                        io.page_table, rope);
 }
 
@@ -636,7 +839,8 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                  const int32_t* add_count_dev, const uint32_t* seq_dev,
                                  const k::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                                  k::DraftDistribution* dists_out, bool use_draft_head,
-                                 cudaStream_t s, const int32_t* single_slot) {
+                                 cudaStream_t s, const int32_t* single_slot,
+                                 int32_t hop_offset) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("dflash_draft_block: DFlash2 is not loaded");
     }
@@ -648,9 +852,12 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     constexpr int32_t B     = k::kDflashBlockSize;
     constexpr int32_t S     = k::kDflashDraftSlots;
 
+    // Hop 0 computes ws.dflash_frontier = pos0 + add_count; chained hops (hop_offset > 0) keep
+    // ws.dflash_frontier pointing at the materialized target context boundary.
     k::dflash_embed_block(ctx_.weights->embedding().device, anchor_dev, cfg.mask_token_id,
                           df.layer(0).input_layernorm, B, cfg.rms_norm_eps, ws.dflash_x,
-                          ws.dflash_n, pos0_dev, add_count_dev, ws.dflash_frontier, s);
+                          ws.dflash_n, pos0_dev, add_count_dev,
+                          hop_offset == 0 ? ws.dflash_frontier : nullptr, s);
 
     const std::size_t slot_stride = single_slot ? st.dflash_slot_stride_elems() : 0;
     for (int32_t l = 0; l < k::kDflashLayers; ++l) {
@@ -661,11 +868,12 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                ws.dflash_conv_in, s);
         dense(ws.dflash_conv_in, B, L.qkv_proj, k::linear_store_bf16(ws.dflash_qkv), s);
         k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
-                               cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v, s, tp);
+                               cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v, s, tp,
+                               hop_offset);
         k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v, st.dflash_k_ring(l, 0),
                                 st.dflash_v_ring(l, 0), ws.dflash_frontier, B, cfg.sliding_window,
                                 k::kDflashRingCapacity, cfg.is_causal, ws.dflash_attn_out,
-                                ws.dflash_attn_ws, s, single_slot, slot_stride, tp);
+                                ws.dflash_attn_ws, s, single_slot, slot_stride, tp, hop_offset);
         if (tp == 2) {
             __nv_bfloat16* partial = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/0);
             dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(partial), s);
@@ -780,7 +988,7 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                 df.selector().predecessor_codebook,
                                 df.selector().successor_codebook, anchor_dev, ws.dflash_frontier,
-                                seq_dev, sampling_cfg, S, drafts_out, dists_out, s);
+                                seq_dev, sampling_cfg, S, drafts_out, dists_out, s, hop_offset);
 }
 
 }  // namespace qwengine::model

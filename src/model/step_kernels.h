@@ -14,6 +14,7 @@
 namespace qwengine::model {
 
 inline constexpr int32_t kStepMaxTokens = dims::kMaxStepTokens;
+inline constexpr int32_t kStepMaxParallel = dims::kMaxParallel;
 inline constexpr int32_t kMtpDrafts = 3;
 
 // Device-resident step inputs, refreshed from device-mapped host memory at the start of every graph.
@@ -33,16 +34,16 @@ static_assert(sizeof(StepInDev) % 16 == 0, "StepInDev must be 16-byte aligned");
 
 // Device-resident batched decode inputs (B independent sequence slots, 1 token per slot).
 struct alignas(16) BatchedStepInDev {
-  int32_t tokens[kStepMaxTokens];      // [B]
-  int32_t positions[kStepMaxTokens];   // [B]
-  int32_t slot_ids[kStepMaxTokens];    // [B]
-  int32_t rope_deltas[kStepMaxTokens]; // [B] M-RoPE scalar position delta per slot
+  int32_t tokens[kStepMaxParallel];      // [B]
+  int32_t positions[kStepMaxParallel];   // [B]
+  int32_t slot_ids[kStepMaxParallel];    // [B]
+  int32_t rope_deltas[kStepMaxParallel]; // [B] M-RoPE scalar position delta per slot
 };
 static_assert(sizeof(BatchedStepInDev) % 16 == 0, "BatchedStepInDev must be 16-byte aligned");
 
 // Device-resident batched decode outputs (one sampled token per active slot).
 struct alignas(16) BatchedStepOutDev {
-  int32_t sampled[kStepMaxTokens];    // [B]
+  int32_t sampled[kStepMaxParallel];    // [B]
   int32_t _pad[4];
 };
 static_assert(sizeof(BatchedStepOutDev) % 16 == 0, "BatchedStepOutDev must be 16-byte aligned");

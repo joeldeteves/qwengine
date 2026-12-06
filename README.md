@@ -9,13 +9,14 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 - **Direct Hugging Face safetensors loading**: ~4.0 s cold load on RTX 5090 (~8–9 s on RTX A6000) with no repack step, keeping `embed_tokens` in VRAM when `>= 4 GiB` headroom is available.
 - **Blackwell + Ampere support (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`)**: Preserves native Blackwell PTX (`cvt.rn.bf16x2.e2m1x2`, `cvt.rn.f16x2.e4m3x2`, SM_90+ PDL, and Thread Block Clusters) on `sm_120a` while providing exact branchless FP16-product NVFP4/FP8 codecs and automatic SM_90+ fallbacks for Ampere (`sm_80`/`sm_86`) GPUs.
 - **Native DFlash2 block-diffusion speculative decoding (`--dflash-dir`)**: 5-layer parallel 7-token drafter (`block_size = 8`) with 10 MiB sliding-window KV ring (`window = 2048`), dynamic 2-tap grouped convolutions, B=8 shared-KV split-K attention, Tensor Core SwiGLU MLP, lazy rank-256 candidate selector, and an L2-resident 32K draft head + per-sequence 512-token supplement (default on; opt out with `--dflash-full-head`). Replaces MTP when enabled, using **0.44 GiB less VRAM** at 256K context (`23.85 GiB` total).
-- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell PTX on `sm_120a` or branchless FP16-product unpack on Ampere (`sm_80`/`sm_86`), with double-buffered `T=1..8` expert deduplication.
+- **Loop4-HC v3.0 zero-LoRA looped-transformer sidecar (`--loop4hc-sidecar`)**: Runs `1..4` recurrent core passes across layers `12..28` (`64.82 MiB` FP32 sidecar) with coalesced multi-token FP32/TF32 bridge kernels, `--loop4hc-prompt-split` (`T_prompt=1 -> T_gen=N`), and `--loop4hc-thinking-only` (full `T=3` looped reasoning inside `<think>...</think>`, fast single-pass `T=1` output after `</think>` with lazy multi-turn core-state fork sync). Reaches **518.8 tok/s** on `coding-turn1`, **672–674 tok/s** on math reasoning, and **1,014–1,052 tok/s** on verbatim code edits on dual RTX A6000 TP=2.
+- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell PTX on `sm_120a` or branchless FP16-product unpack on Ampere (`sm_80`/`sm_86`), with single-read expert deduplication across `T = 1..16` (paired 8-token MMA tiles for `T = 9..16`).
 - **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
 - **Long context on single GPUs**: Fits **256K context** (`k8v8`) in **23.85 GiB** VRAM on 32 GB GPUs, and full **1M context (`--ctx 1048576`)** on 48 GB Ampere GPUs (`~33.3 GiB` total VRAM with `--kv k8v8`, or `~43.2 GiB` with unquantized `--kv bf16`).
-- **Single-process Tensor Parallelism (`--tp 2 --devices 0,1`)**: Shards MoE experts, GDN heads, QSA heads + KV cache, DFlash2 drafter + 32K/48K draft head, and `lm_head` across two P2P-capable GPUs inside one process (zero NCCL / MPI dependency) using single-flag posted-write (push) P2P AllReduce, distributed logit argmax/top-20 reduction, and dual-GPU CUDA Graphs (`T = 1..8`). Cuts per-GPU VRAM nearly in half (`~11.6 GiB/GPU` at 8K ctx with DFlash2; `~14.9 GiB/GPU` at 512K ctx) while reaching **616.7 tok/s** on `coding-turn1` greedy (**+40.3%** over initial TP=2) and **440.5 tok/s** in full `--dense bf16 --kv bf16`.
+- **Single-process Tensor Parallelism (`--tp 2 --devices 0,1`)**: Shards MoE experts, GDN heads, QSA heads + KV cache, DFlash2 drafter + 32K/48K draft head, and `lm_head` across two P2P-capable GPUs inside one process (zero NCCL / MPI dependency) using single-flag posted-write (push) P2P AllReduce (register-cached up to `T = 16`), distributed logit argmax/top-20 reduction, and dual-GPU CUDA Graphs (`T = 1..16`). Cuts per-GPU VRAM nearly in half (`~11.6 GiB/GPU` at 8K ctx with DFlash2; `~14.9 GiB/GPU` at 512K ctx) while reaching **616.7 tok/s** on `coding-turn1` greedy (**+40.3%** over initial TP=2) and **440.5 tok/s** in full `--dense bf16 --kv bf16`.
 - **Unified Paged KV Pool & Concurrent Batched Decode (`--parallel 1..8`)**: Unified 64-token physical KV + indexer page pool with hash-keyed refcounted prefix page sharing (APC) and coupled recurrent checkpoints. Preserves full single-request `--ctx` capacity and full **DFlash2/MTP** CUDA-Graph speed at `B = 1` while automatically switching to **true batched decode CUDA Graphs** for `B = 2..8` across both TP=1 and TP=2 (up to **1,215.8 tok/s** aggregate at `B = 8` in `qwengine-profile` on dual RTX A6000 TP=2).
-- **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
+- **CUDA-graphed decode & verify (`T = 1..16`)**: Cost-model speculation over DFlash2 (`--dflash-hops 1` default = 7 drafts; optional `2` = 14 drafts) / MTP (up to 3 drafts) and wide prompt lookup (up to 15 drafts, `T = 16` verify with `T > 8` MMA-tile latency modeling), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
 - **Native Image & Video Vision (`model.visual.*`)**: Loads all 333 BF16 ViT weights (`851.8 MiB`, 27 blocks, 2D axial RoPE, bilinear `pos_embed`, spatial `2×2` merger) directly from the existing Qwen4 safetensors checkpoint with zero conversion. Supports 3D interleaved M-RoPE across QSA, indexer, and DFlash2, inline base64 images & video frame arrays, encoded video containers (`.mp4`/`.webm`/`.mkv` via `ffmpeg`/`ffprobe`), opt-in SSRF-guarded remote URLs (`--allow-remote-media`), anti-injection token expansion, and SHA-256 content-hashed multimodal APC prefix caching.
 - **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming multimodal `/v1/chat/completions` (text, `image_url`/`image`, `video_url`/`video`), `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
@@ -91,6 +92,22 @@ Measured streaming 256 output tokens per request (`temperature = 0.7`) with a sh
 
 - Unified paged KV pool keeps total KV VRAM identical to `--parallel 1` (one active request can still consume the full `--ctx`); per-slot recurrent/ring state adds only **~40 MiB/GPU per slot** (`~+140 MiB/GPU` at `--parallel 4`, `~+290 MiB/GPU` at `--parallel 8`).
 - On high-acceptance greedy/structured prompts, single-slot `B = 1` DFlash2 on dual RTX A6000 TP=2 reaches **420–580 tok/s** (and **438.4 tok/s** on `coding-turn1`); open-ended sampled prose (`temperature = 0.7`) runs ~190 tok/s at `B = 1` and scales to **629.6 tok/s** aggregate at `B = 8`.
+
+#### Loop4-HC v3.0 (`T=3` Core Passes) + DFlash2 + `T=16` Lookup (Dual RTX A6000 TP=2)
+
+Measured on dual PCIe RTX A6000 (`--tp 2 --devices 0,1`, `dense=fp8`, DFlash2 `--dflash-hops 1`, `--loop4hc-passes 3 --loop4hc-prompt-split`):
+
+| Workload | Baseline (`T=3` prompt-split) | Optimized (`--loop4hc-thinking-only` + `T=16` lookup) | Notes |
+|---|---:|---:|---|
+| `coding-turn1` (`parallel=1`, `-n 1536`, `k8v8`) | 278.5 tok/s | **518.8 tok/s** | `+86.3%` (`283.2 tok/s` full `T=3`) |
+| `coding-turn2` (`parallel=1`, `-n 1536`, `k8v8`) | 210.7 tok/s | **411.2 tok/s** | `+95.1%` (`219.9 tok/s` full `T=3`) |
+| `coding-turn1 / turn2` (`parallel=4`, `-n 512`, `k8v8`) | — | **495.8 / 488.2 tok/s** | `12.75 GiB/GPU` VRAM (`ctx=32768`) |
+| Math reasoning (greedy, exact `n=23`) | — | **672–674 tok/s** (CLI) / **632.3 tok/s** (HTTP `kv=bf16`) | `5.91 tok/round` |
+| Verbatim code-edit (`T=16` `PromptLookup`) | 850.0 tok/s (`T=8` cap) | **1,014.4 tok/s** (CLI) / **1,051.8 tok/s** (HTTP decode) | `14.0 tok/round`, `+19.3%` over `T=8` |
+| Live 4-way concurrent HTTP (`parallel=8`, `kv=bf16`, `256K` ctx) | — | **554.8 tok/s** aggregate | `139–142 tok/s/user` (`active=4`) |
+
+- Full `T=3` Loop4-HC CUDA-graph verify latency (`qwengine-profile --tp 2`, DFlash2 `hops=1`): **9,536 us** (`T=1`), **13,623–13,769 us** (`T=8`, down from `15,041 us`, `-9.4%`), **17,703 us** (`T=12`), **19,550 us** (`T=16`).
+- `--loop4hc-thinking-only` runs full `T=3` looped reasoning inside `<think>...</think>` and switches to `T=1` single-pass output after `</think>` with dual-mode CUDA graphs and lazy multi-turn core-state fork sync (`loop4hc_synced_pos_`).
 
 ## Requirements
 
@@ -238,6 +255,35 @@ To split weights and KV cache across two P2P-capable GPUs (e.g. dual RTX A6000 o
   --kv k8v8
 ```
 
+To enable a Loop4-HC v3.0 zero-LoRA sidecar with full `T=3` looped thinking and fast single-pass output (`--loop4hc-thinking-only`):
+
+```bash
+./build-sm86/apps/qwengine-serve \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --dflash-dir /path/to/qwen4-dflash2 \
+  --loop4hc-sidecar /path/to/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors \
+  --loop4hc-passes 3 \
+  --loop4hc-prompt-split \
+  --loop4hc-thinking-only \
+  --tp 2 \
+  --devices 0,1 \
+  --parallel 8 \
+  --host 127.0.0.1 \
+  --port 8004 \
+  --ctx 262144 \
+  --kv bf16
+```
+
+Additional Loop4-HC / speculation / TP=2 flags:
+- `--loop4hc-sidecar PATH`: Load a Loop4-HC v3.0 zero-LoRA FP32 sidecar (`64.82 MiB/GPU`).
+- `--loop4hc-passes N`: Core loop passes `1..4` (default `3` when sidecar is set).
+- `--loop4hc-prompt-split`: Run `1` pass during prefill and `N` passes during generation (`T_prompt=1 -> T_gen=N`).
+- `--loop4hc-thinking-only`: Run `N` passes inside `<think>...</think>` and `1` pass after `</think>`.
+- `--loop4hc-cd-omega F`: Optional LoopCD-Hidden extrapolation weight in `[-1.0, 1.0]` (default `0.0`).
+- `--loop4hc-dflash-tap final|pass0`: DFlash2 core tap source (default `final`).
+- `--tp2-ar fp32|bf16`: TP=2 decode/verify AllReduce wire precision (default `fp32`).
+- `--dflash-hops 1|2`: DFlash2 chained draft hops (`1` = 7 drafts default; `2` = 14 drafts).
+
 Exposes:
 - `GET /health`
 - `GET /v1/models`
@@ -260,12 +306,12 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
 - **Exact branchless FP8 & NVFP4 codecs (`src/kernels/common/fp4_fp8_codec.cuh`)**: On `sm_80`/`sm_86`, `E4M3FN -> half2/bf16x2` and `E2M1 <-> half2/bf16x2/float` use branchless integer bit-manipulation and FP16-product arithmetic instead of slow CUDA software fallbacks, while `sm_89+` / `sm_100+` continue compiling to native PTX instructions.
 - **Ampere Tensor-Core decode/verify kernels**: Zero-shared-memory K-permuted `mma.sync.m16n8k16` BF16 Tensor-Core kernels for FP8 (`fp8_reg_mma.cuh`) and BF16 (`bf16_reg_mma.cuh`) linear projections at `T = 4..16`, parallel `gr_norm` + Split-K BF16-MMA `gr_down_inject` (`gr.cu`), hybrid streaming Direct-FP16 NVFP4 MoE MMA (`moe_decode.cu`), and Tensor-Core DFlash2 sliding-window attention (`dflash.cu`).
 - **SM_90+ feature guards**: Programmatic Dependent Launch (`pdl.cuh`, `moe_decode.cu`) compiles to no-ops below `sm_90`, and the `A8W8` FP8-activation path (`launch_fp8_a8`, requiring `sm_89+`) is compile-time guarded.
-- **Validation**: All 7 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`, `vision`) pass on `sm_86` (single- and dual-GPU), including 27-layer `Qwen3VLVisionModel` PyTorch FP32 oracle parity (`cos = 0.9989–0.9998`).
+- **Validation**: All 8 `ctest` suites (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`, `vision`, `loop4hc`) pass on `sm_86` (single- and dual-GPU), including `M = 1..16` TP=1/TP=2 NVFP4 MoE accuracy, Loop4-HC kernel/multi-pass parity, and 27-layer `Qwen3VLVisionModel` PyTorch FP32 oracle parity (`cos = 0.9989–0.9998`).
 
 ## Tensor Parallelism (`--tp 2`) & Concurrent Batching (`--parallel N`)
 
 ### Single-Process TP=2 (`--tp 2 --devices D0,D1`)
-- **Zero external collectives**: Runs both GPUs inside one process using direct CUDA P2P (`P2pComm`) with single-flag posted-write (push) FP32/BF16 AllReduce, distributed logit argmax/top-20 reduction, and lockstep dual-GPU CUDA Graphs (`T = 1..8`). No NCCL or MPI required.
+- **Zero external collectives**: Runs both GPUs inside one process using direct CUDA P2P (`P2pComm`) with single-flag posted-write (push) FP32/BF16 AllReduce (register-cached up to `T = 16`), distributed logit argmax/top-20 reduction, and lockstep dual-GPU CUDA Graphs (`T = 1..16`, decoupled from `kMaxParallel = 8`). No NCCL or MPI required.
 - **Sharding layout**:
   - **MoE routed & shared experts**: Column/row split across ranks (`inter = 256/rank`, `8.44 GiB/GPU` NVFP4 experts).
   - **GDN linear attention**: Head-sharded (`8` QK heads, `16` V heads per rank; `30.7 MiB/GPU` recurrent+conv state per slot).
@@ -278,7 +324,7 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
 - **Unified 64-token physical page pool**: All concurrent slots draw dynamically from one shared QSA KV + indexer `block_keys` pool sized to `--ctx`. A single active request can still use the full `--ctx` (e.g. 512K tokens) with zero static context fragmentation; each additional slot adds only **~40 MiB/GPU** of recurrent/ring state (GDN, PLE conv, QSA raw-key rings, DFlash2 ring, and device page table).
 - **Refcounted Prefix Page Sharing (APC)**: Complete 64-token pages are hashed (`RollingHash64` + exact token verification) and shared read-only across concurrent slots (`++refcount`) with LRU eviction and coupled pinned-host recurrent checkpoints (`--snapshots`). Shared system prompts and multi-turn histories reuse cached KV pages across slots without duplicating KV VRAM.
 - **Dual-Mode CUDA Graphs (`B=1` speculative + `B=2..N` true batched decode)**:
-  - At `B = 1` (or `B < --batch-min`), the scheduler runs slot-indexed **DFlash2 / MTP CUDA Graphs** (`T = 1..8`) at full single-user speed.
+  - At `B = 1` (or `B < --batch-min`), the scheduler runs slot-indexed **DFlash2 / MTP / PromptLookup CUDA Graphs** (`T = 1..16`) at full single-user speed (and dual-mode `T=3` / `T=1` graphs when `--loop4hc-thinking-only` is active).
   - At `B >= --batch-min` (default `--batch-min 0` → `2`), the scheduler switches automatically to **true batched decode CUDA Graphs** (`B = 2..8`) across TP=1 and TP=2, updating every slot's DFlash2/MTP KV ring at the tail of each batched step so transitions back to `B = 1` DFlash2 are immediate and bit-exact.
   - Long prompts are interleaved via **Sarathi-style chunked prefill** so active decoding requests keep streaming while new requests prefill.
 - **Key flags**:

@@ -6,6 +6,7 @@
 // scratch after the main layers finished.
 #include "core/arena.h"
 #include "kernels/linear/linear.h"
+#include "kernels/loop4hc/loop4hc.h"
 #include "kernels/moe/moe.h"
 
 #include <cuda_bf16.h>
@@ -20,8 +21,10 @@ struct WorkspaceOptions {
   int32_t logit_rows = 16;     // rows of the FP32 logits buffer (>= 16)
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
-  bool has_dflash = false;     // allocate DFlash2 tap + block scratch
-  int32_t tp = 1;              // tensor-parallel factor (1 or 2)
+  bool has_dflash = false;           // allocate DFlash2 tap + block scratch
+  int32_t tp = 1;                    // tensor-parallel factor (1 or 2)
+  int32_t loop4hc_passes = 1;        // Loop4-HC recurrent passes (1 = disabled)
+  bool loop4hc_prompt_split = false; // Prompt-Split only needs decode/verify tap rows (16)
 };
 
 struct Workspace {
@@ -120,6 +123,14 @@ struct Workspace {
   void* attn_ws = nullptr;     std::size_t attn_ws_bytes = 0;
   void* sample_ws = nullptr;   std::size_t sample_ws_bytes = 0;
   void* accept_ws = nullptr;   std::size_t accept_ws_bytes = 0;
+
+  // Loop4-HC v3.0 recurrent-depth buffers (allocated only when options.loop4hc_passes > 1).
+  int32_t l4_tap_rows = 0;
+  float* l4_anchor = nullptr;  // [l4_tap_rows][8192]
+  // [mixer_slot 0..3][pass 0..passes-2] each FP32 [l4_tap_rows][8192]; mixer 3 (L27) holds exit m_p.
+  float* l4_taps[kernels::kLoop4HCMaxMixers][kernels::kLoop4HCMaxPasses] = {};
+  kernels::Loop4HCScratch l4_scratch{};
+  std::size_t l4_scratch_bytes = 0;
 };
 
 class WorkspaceBuffer {
