@@ -263,3 +263,68 @@ After Iteration 5, DFlash2 ran exclusively on rank 0 (`~941 us` serialized per v
   - `coding-turn2` greedy (DFlash2): `449.86` → **`445.19 ± 0.17 tok/s`** (`+35.6%` vs baseline, `2.71 a/r`)
   - `coding-turn1` sampled (DFlash2): **`474.91 ± 45.72 tok/s`** (**`+17.9%` vs baseline**, `3.13 a/r`)
   - `coding-turn2` sampled (DFlash2): **`338.73 ± 33.69 tok/s`** (**`+33.5%` vs baseline**, `1.95 DF / 4.00 lkp`)
+
+---
+
+## Iteration 7 — High-Precision Parity (`--dense bf16` DFlash2 + Ampere BF16 Tensor-Core MMA + `--kv bf16`) & Batched Decode
+
+### Motivation
+- `--dense bf16` with DFlash2 previously crashed immediately (`unregistered N=32768 K=2048 StoreF32`), failed to gather `draft_head_.bf16`, and fell back to scalar CUDA-core GEMV for `T=4..16` (~10–13 ms/step).
+- `qwengine-profile` previously lacked `--parallel <N>` batched decode coverage and hung on TP=2 when MTP was enabled in `profile_step_breakdown`.
+- Even on the default `--dense fp8` path, BF16-weighted layers (`moe.router` `N=257 K=2048`, `qsa.idx_qk` `N=512 K=2048`) still fell back to scalar CUDA-core BF16 GEMV at `T=4..16`.
+
+### Changes Implemented
+1. **`--dense bf16` DFlash2 & Draft-Head Support (`src/model/step_kernels.{h,cu}`, `src/model/weights.cpp`, `src/kernels/linear/linear_bf16.cu`):**
+   - Added `gather_bf16_rows_kernel` / `gather_bf16_rows` and updated `ModelWeights::build_draft_head` to populate `draft_head_.bf16` whenever `lm_head_.bf16 != nullptr` (both TP=1 and TP=2 sharded `lm_head`).
+   - Registered all missing TP=1 and TP=2 DFlash2 / draft-head shapes in `linear_bf16.cu`: `{32768, 2048, F}`, `{49152, 2048, F}`, `{16384, 2048, F}`, `{24576, 2048, F}`, `{256, 2048, S}`, `{1280, 2048, S}`, `{2048, 1024, S}`, `{6144, 2048, SwiGlu}`, `{2048, 3072, S}`.
+2. **Ampere `sm_86` Zero-Smem K-Permuted BF16 Tensor-Core MMA (`src/kernels/linear/bf16/bf16_reg_mma.cuh`, `src/kernels/linear/linear_bf16.cu`):**
+   - Added a zero-shared-memory `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` kernel for `QWENGINE_MIN_ARCH < 90` when `4 <= T <= 16`, `w.n >= 256`, and `(w.k % 256) == 0`, supporting every epilogue (`StoreBf16`, `StoreF32`, `GrWrite`, `SwiGlu`, `SharedScale`, `SiluQuarter`, `GrMix`) and odd row counts (e.g. `moe.router` `N=257`).
+   - Accelerates BOTH `--dense bf16` (every projection at `T=4..16`) AND `--dense fp8` (`moe.router` and `qsa.idx_qk` BF16 projections, cutting another **-181 us** at `T=8`!).
+   - *A/B Experiment (Reverted):* Tested adding `ld.global.cs.L2::256B.v4.u32` streaming prefetch hint on both `fp8_reg_mma.cuh` and `bf16_reg_mma.cuh`; it regressed `T=8` by **+122 us** (FP8) and **+657 us** (`--dense bf16`) due to L2 over-fetching / bandwidth amplification on RTX A6000 GDDR6, so reverted to `ld.global.cs.v4.u32`.
+3. **Profiler & Unit Test Additions (`apps/profile/qwengine_profile.cpp`, `tests/test_ple_and_kernels.cu`):**
+   - Routed DFlash2 projections in `qwengine-profile` through `dense_fp8_t` (respecting `--dense bf16`), guarded MTP profiling in `profile_step_breakdown` to `tp == 1`, and added `--parallel <N>` batched decode profiling (`B=2, 4, 8`).
+   - Added `test_bf16_reg_mma_epilogues()` to `tests/test_ple_and_kernels.cu` verifying `StoreBf16`, `StoreF32` (including odd-row `N=257`), `SwiGlu` (`[6144, 2048]`), `SharedScale`, `GrMix`, and TP=2 DFlash2 shapes across `T ∈ {4, 5, 8, 9, 16}` against `T=1` GEMV.
+
+### Verification & Results
+- **Unit tests (`ctest`):** **7/7 passed** (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`, `vision`).
+- **Determinism & Precision Parity (TP=2, 160 generated tokens):**
+  - `fp8 + k8v8` DFlash2 CUDA-graph vs eager (`--no-cuda-graph`): **160/160 exact match**.
+  - `fp8 + k8v8` DFlash2 `draft_head` (32K) vs `--dflash-full-head` (248K): **160/160 exact match**.
+  - `dense=bf16 + kv=bf16` DFlash2 CUDA-graph vs eager (`--no-cuda-graph`): **160/160 exact match**.
+  - `none` (`T=1` GEMV) vs `DFlash2` (`T=4..8` Tensor-Core MMA): exact prefix match (`48/160` on FP8, `24/160` on BF16) before expected 1-ULP FP32 reduction-order tie-break.
+- **CUDA-Graph Step Latency (`qwengine-profile --tp 2 --pos 1024 --ctx 32768`, DFlash2):**
+  - `fp8 + k8v8`: `T=1` **`5,564.7 us`**, `T=4` **`6,827.7 us`**, `T=5` **`7,037.0 us`**, `T=8` **`7,553.9 us`** (`-181.2 us` vs Iter 6, **`-2,395.9 us` / `-24.1%` vs baseline**).
+  - `dense=bf16 + kv=bf16`: `T=1` **`7,794.4 us`**, `T=4` **`9,514.8 us`**, `T=8` **`10,343.8 us`**.
+- **Batched Decode (`qwengine-profile --tp 2 --pos 1024 --ctx 32768 --kv k8v8 --parallel 8`, CUDA-graph):**
+  - `B=2`: **`5,205.2 us/step`** → **`384.23 agg tok/s`** (`192.12 tok/s/user`)
+  - `B=4`: **`5,704.9 us/step`** → **`701.15 agg tok/s`** (`175.29 tok/s/user`)
+  - `B=8`: **`6,580.1 us/step`** → **`1,215.79 agg tok/s`** (`151.97 tok/s/user`)
+- **End-to-End `qwengine-bench` (`--tp 2 --ctx 32768 --prefill-chunk 4096`):**
+  - `coding-turn1` greedy (`fp8 + k8v8`, DFlash2): **`616.71 ± 0.78 tok/s`** (`4.02 a/r`, **`+40.3%` vs baseline**!)
+  - `coding-turn2` greedy (`fp8 + k8v8`, DFlash2): **`440.78 ± 0.29 tok/s`** (`2.64 a/r`, **`+34.3%` vs baseline**)
+  - `coding-turn1` sampled (`fp8 + k8v8`, DFlash2): **`426.10 ± 16.29 tok/s`**
+  - `coding-turn2` sampled (`fp8 + k8v8`, DFlash2): **`378.14 ± 12.24 tok/s`** (**`+49.1%` vs baseline**)
+  - `coding-turn1` greedy (`fp8 + kv=bf16`, DFlash2): **`577.74 ± 0.16 tok/s`** (`3.83 a/r`)
+  - `coding-turn2` greedy (`fp8 + kv=bf16`, DFlash2): **`398.32 ± 0.31 tok/s`** (`2.61 a/r`)
+  - `coding-turn1` greedy (`dense=bf16 + kv=bf16`, DFlash2): **`440.45 ± 0.31 tok/s`** (`3.74 a/r` — **faster in full BF16 than the original FP8+K8V8 baseline of `439.55 tok/s`!**)
+  - `coding-turn2` greedy (`dense=bf16 + kv=bf16`, DFlash2): **`329.35 ± 0.01 tok/s`** (`2.52 a/r` — **also faster in full BF16 than the original FP8+K8V8 baseline of `328.30 tok/s`!**)
+
+---
+
+## Final Summary: Baseline (Iter 0) → Final (Iter 7) on 2× RTX A6000 (`sm_86`) TP=2
+
+| Metric / Workload | Baseline (Iter 0) | Final (Iter 7) | Improvement |
+|---|---:|---:|---:|
+| `qwengine-profile` `T=1` (`fp8+k8v8`, DFlash2) | `6,241.0 us` | **`5,564.7 us`** | **-10.8% (`-676 us`)** |
+| `qwengine-profile` `T=4` (`fp8+k8v8`, DFlash2) | `7,810.1 us` | **`6,827.7 us`** | **-12.6% (`-982 us`)** |
+| `qwengine-profile` `T=5` (`fp8+k8v8`, DFlash2) | `8,993.3 us` | **`7,037.0 us`** | **-21.8% (`-1,956 us`, cliff eliminated)** |
+| `qwengine-profile` `T=8` (`fp8+k8v8`, DFlash2) | `9,949.8 us` | **`7,553.9 us`** | **-24.1% (`-2,396 us`)** |
+| `pp1024+tg256` (`spec=none`, `fp8+k8v8`) | `187.01 tok/s` | **`204.63 tok/s`** | **+9.4%** |
+| `coding-turn1` greedy (`fp8+k8v8`, DFlash2) | `439.55 tok/s` | **`616.71 tok/s`** | **+40.3%** |
+| `coding-turn2` greedy (`fp8+k8v8`, DFlash2) | `328.30 tok/s` | **`440.78 tok/s`** | **+34.3%** |
+| `coding-turn2` sampled (`fp8+k8v8`, DFlash2) | `253.66 tok/s` | **`378.14 tok/s`** | **+49.1%** |
+| `coding-turn1` greedy (`fp8+kv=bf16`, DFlash2) | *(not measured)* | **`577.74 tok/s`** | **Zero KV quant error** |
+| `coding-turn1` greedy (`dense=bf16+kv=bf16`, DFlash2) | *CRASH* | **`440.45 tok/s`** | **Fixed + faster than FP8 baseline!** |
+| `coding-turn2` greedy (`dense=bf16+kv=bf16`, DFlash2) | *CRASH* | **`329.35 tok/s`** | **Fixed + faster than FP8 baseline!** |
+| Batched decode `B=8` (`fp8+k8v8`, CUDA-graph) | *(unprofiled)* | **`1,215.79 agg tok/s`** | **`151.97 tok/s/user` (`6.58 ms/step`)** |
+| `ctest` suite | `7/7 passed` | **`7/7 passed`** | **Expanded FP8/BF16 MMA + TP=2 BF16 AR tests** |

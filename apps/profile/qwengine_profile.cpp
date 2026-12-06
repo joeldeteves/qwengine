@@ -97,13 +97,18 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
 
     auto fp8 = [](const Fp8Weight& w) -> k::Fp8RowWeight { return {w.codes, w.scales, w.n, w.k}; };
     auto bf16 = [](const Bf16Weight& w) -> k::Bf16Weight { return {w.data, w.n, w.k}; };
-    auto dense_fp8 = [&](const __nv_bfloat16* x, const Fp8Weight& w, const k::LinearEpilogueParams& ep) {
+    auto dense_fp8_t = [&](const __nv_bfloat16* x, int32_t rows, const Fp8Weight& w,
+                           const k::LinearEpilogueParams& ep) {
         if (rt.options().dense_bf16) {
-            k::linear_bf16(x, T, {w.bf16, w.n, w.k}, ep, fwd.context().cublas, ws.linear_ws,
+            k::linear_bf16(x, rows, {w.bf16, w.n, w.k}, ep, fwd.context().cublas, ws.linear_ws,
                            ws.linear_ws_bytes, s);
         } else {
-            k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, rt.options().fp8_path);
+            k::linear_fp8(x, rows, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s,
+                          rt.options().fp8_path);
         }
+    };
+    auto dense_fp8 = [&](const __nv_bfloat16* x, const Fp8Weight& w, const k::LinearEpilogueParams& ep) {
+        dense_fp8_t(x, T, w, ep);
     };
     auto dense_bf16 = [&](const __nv_bfloat16* x, const Bf16Weight& w, const k::LinearEpilogueParams& ep) {
         k::linear_bf16(x, T, bf16(w), ep, fwd.context().cublas, ws.linear_ws, ws.linear_ws_bytes, s);
@@ -276,16 +281,14 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             for (int32_t l = 0; l < k::kDflashLayers; ++l) {
                 const auto& L = df.layer(l);
                 us["21_df_conv_prep_x10"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_n, B, fp8(L.attention_conv.kernel_projection),
-                                  k::linear_store_bf16(ws.dflash_conv_proj), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    dense_fp8_t(ws.dflash_n, B, L.attention_conv.kernel_projection,
+                                k::linear_store_bf16(ws.dflash_conv_proj));
                     k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj,
                                            L.attention_conv.base_kernel, B, ws.dflash_conv_in, s);
                 });
                 us["22_df_qkv_rope_x5"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.qkv_proj),
-                                  k::linear_store_bf16(ws.dflash_qkv), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    dense_fp8_t(ws.dflash_conv_in, B, L.qkv_proj,
+                                k::linear_store_bf16(ws.dflash_qkv));
                     k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
                                            cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v,
                                            s, rt.tp_size());
@@ -299,28 +302,24 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                             rt.tp_size());
                 });
                 us["24_df_oproj_fin_x5"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
-                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    dense_fp8_t(ws.dflash_attn_out, B, L.o_proj,
+                                k::linear_store_bf16(ws.dflash_sub_out));
                     k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
                                                       L.attention_conv.base_kernel, ws.dflash_x,
                                                       L.post_attention_layernorm, B, 0,
                                                       cfg.rms_norm_eps, ws.dflash_n, s);
                 });
                 us["21_df_conv_prep_x10"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_n, B, fp8(L.mlp_conv.kernel_projection),
-                                  k::linear_store_bf16(ws.dflash_conv_proj), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    dense_fp8_t(ws.dflash_n, B, L.mlp_conv.kernel_projection,
+                                k::linear_store_bf16(ws.dflash_conv_proj));
                     k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel,
                                            B, ws.dflash_conv_in, s);
                 });
                 us["25_df_mlp_x5"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.gate_up_proj),
-                                  k::linear_swiglu(ws.dflash_mlp_h), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
-                    k::linear_fp8(ws.dflash_mlp_h, B, fp8(L.down_proj),
-                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    dense_fp8_t(ws.dflash_conv_in, B, L.gate_up_proj,
+                                k::linear_swiglu(ws.dflash_mlp_h));
+                    dense_fp8_t(ws.dflash_mlp_h, B, L.down_proj,
+                                k::linear_store_bf16(ws.dflash_sub_out));
                     const bool last = (l + 1 == k::kDflashLayers);
                     k::dflash_conv_finish_add_rmsnorm(
                         ws.dflash_sub_out, ws.dflash_conv_proj, L.mlp_conv.base_kernel, ws.dflash_x,
@@ -343,7 +342,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                ws.linear_ws_bytes, s);
             });
         }
-        if (rt.options().mtp) {
+        if (rt.options().mtp && tp == 1) {
             us["18_mtp_layer_x3"] += timer.measure_us(s, [&] {
                 StepIo mio = io;
                 fwd.mtp_layer(ws.X, mio, s);
@@ -414,6 +413,8 @@ int main(int argc, char** argv) {
                 if (d == "fp8") opt.dense_bf16 = false;
                 else if (d == "bf16") opt.dense_bf16 = true;
                 else throw std::invalid_argument("unknown --dense: " + std::string(d));
+            } else if (a == "--parallel" && i + 1 < argc) {
+                opt.max_parallel = std::stoi(argv[++i]);
             } else throw std::invalid_argument("unknown arg: " + std::string(a));
         }
 
@@ -469,6 +470,43 @@ int main(int argc, char** argv) {
                 measure_width(6);
                 measure_width(7);
             }
+        }
+
+        if (opt.max_parallel >= 2) {
+            rt.set_paged_mode(true);
+            const int32_t pages_per_slot = (ctx_pos + 128 + 63) / 64;
+            std::vector<int32_t> b_sizes;
+            for (int32_t b : {2, 4, 8}) {
+                if (b <= opt.max_parallel) b_sizes.push_back(b);
+            }
+            for (int32_t B : b_sizes) {
+                std::vector<BatchedSlotInput> batch(static_cast<std::size_t>(B));
+                for (int32_t s_id = 0; s_id < B; ++s_id) {
+                    std::vector<int32_t> pt(static_cast<std::size_t>(pages_per_slot));
+                    for (int32_t p = 0; p < pages_per_slot; ++p) pt[std::size_t(p)] = s_id * pages_per_slot + p;
+                    rt.set_slot_page_table(s_id, pt);
+                    rt.reset_slot(s_id);
+                    rt.prefill(prompt, nullptr, std::nullopt, s_id);
+                    batch[std::size_t(s_id)] = {s_id, 100};
+                }
+                for (int w = 0; w < 8; ++w) {
+                    auto br = runner.step_batched(batch);
+                    for (int32_t s_id = 0; s_id < B; ++s_id) batch[std::size_t(s_id)].token = br.sampled[std::size_t(s_id)];
+                }
+                double sum_b = 0.0;
+                for (int i = 0; i < 40; ++i) {
+                    auto br = runner.step_batched(batch);
+                    sum_b += br.seconds;
+                    for (int32_t s_id = 0; s_id < B; ++s_id) batch[std::size_t(s_id)].token = br.sampled[std::size_t(s_id)];
+                }
+                const double us_step = sum_b / 40.0 * 1e6;
+                const double agg_tps = (40.0 * double(B)) / sum_b;
+                std::cout << "CUDA-graph batched B=" << B << " decode: " << us_step
+                          << " us/step (" << agg_tps << " agg tok/s, " << (agg_tps / double(B))
+                          << " tok/s/user)\n";
+            }
+            rt.set_paged_mode(false);
+            runner.reset_graphs();
         }
 
         // 2. Stage-by-stage breakdown (both TP=1 and TP=2, including P2P all-reduce & logit gather)

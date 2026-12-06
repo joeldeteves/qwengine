@@ -190,6 +190,11 @@ void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, 
                      cudaStream_t s, const uint8_t* src_codes_hi = nullptr,
                      const __nv_bfloat16* src_scales_hi = nullptr, int32_t split_row = 0);
 
+// BF16 mirror of gather_fp8_rows for `--dense bf16` draft heads (rows >= split_row read from peer).
+void gather_bf16_rows(const __nv_bfloat16* src, const int32_t* vocab, int32_t rows, int32_t k,
+                      __nv_bfloat16* dst, cudaStream_t s, const __nv_bfloat16* src_hi = nullptr,
+                      int32_t split_row = 0);
+
 // Runtime directional ablation (rank-1 or rank-2 when dir2/weight2 non-null) on a 4-stream GR delta:
 //   X[t][s] += delta[t][s] - (*w1) * dot(d1, delta) * d1 - (*w2) * dot(d2, delta) * d2
 void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,

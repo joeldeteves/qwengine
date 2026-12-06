@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "kernels/common/math.h"
 #include "kernels/linear/bf16/bf16_gemv.cuh"
+#include "kernels/linear/bf16/bf16_reg_mma.cuh"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/linear_output.cuh"
 #include "kernels/linear/linear_params.h"
@@ -91,9 +92,33 @@ void launch_gemv_tokens(const __nv_bfloat16* x, std::int32_t tokens, const Bf16W
     }
 }
 
+#if QWENGINE_MIN_ARCH < 90
+template <int TileTokens, int Warps, LinearEpilogue Kind>
+void launch_reg_mma(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                    const LinearEpilogueParams& ep, cudaStream_t stream) {
+    using Traits         = EpilogueTraits<Kind>;
+    constexpr bool kPair = Traits::kPair;
+    const int blocks     = kPair ? div_up(w.n / 2, 8) : div_up(w.n, 16);
+    CUDA_CHECK(pdl_launch(
+        detail::bf16_reg_mma_kernel<TileTokens, Warps, typename Traits::Output, kPair>,
+        dim3(blocks), dim3(Warps * 32), 0, stream, x, w.data, w.n, w.k, tokens,
+        Traits::make(ep, w.n)));
+}
+#endif
+
 template <int R, int RW, int KS, LinearEpilogue Kind, int R1 = R>
 void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                  const LinearEpilogueParams& ep, cudaStream_t stream) {
+#if QWENGINE_MIN_ARCH < 90
+    if (tokens >= 4 && tokens <= 16 && w.n >= 256 && (w.k % 256) == 0) {
+        if (w.n <= 1024) {
+            if (tokens <= 8) return launch_reg_mma<8, 8, Kind>(x, tokens, w, ep, stream);
+            return launch_reg_mma<16, 8, Kind>(x, tokens, w, ep, stream);
+        }
+        if (tokens <= 8) return launch_reg_mma<8, 4, Kind>(x, tokens, w, ep, stream);
+        return launch_reg_mma<16, 4, Kind>(x, tokens, w, ep, stream);
+    }
+#endif
     if (tokens == 1) return launch_gemv_tokens<1, R1, RW, KS, Kind>(x, tokens, w, ep, stream);
     if (tokens == 2) return launch_gemv_tokens<2, R, RW, KS, Kind>(x, tokens, w, ep, stream);
     if (tokens == 3) return launch_gemv_tokens<3, R, RW, KS, Kind>(x, tokens, w, ep, stream);
@@ -174,6 +199,17 @@ const std::array kEntries{
               launch_epilogue<LinearEpilogue::SharedScale>},
     Bf16Entry{124160, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
     Bf16Entry{32, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
+    // Draft heads (TP1 and TP2 sharded) + TP2 sharded DFlash2 projections:
+    Bf16Entry{32768, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{49152, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{16384, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{24576, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{256, 2048, S, launch_gemv<2, 1, 8, S, 1>, nullptr},
+    Bf16Entry{1280, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
+    Bf16Entry{2048, 1024, S, launch_gemv<2, 2, 2, S>, nullptr},
+    Bf16Entry{6144, 2048, LinearEpilogue::SwiGlu, launch_gemv<2, 2, 2, LinearEpilogue::SwiGlu>,
+              launch_epilogue<LinearEpilogue::SwiGlu>},
+    Bf16Entry{2048, 3072, S, launch_gemv<2, 2, 2, S>, nullptr},
 };
 
 const Bf16Entry* find_entry(std::int32_t n, std::int32_t k, LinearEpilogue epilogue) {

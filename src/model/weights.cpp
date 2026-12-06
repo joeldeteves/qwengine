@@ -989,22 +989,31 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
                                     const Fp8Weight* lm_head_peer, bool peer_is_lo) {
     if (vocab.empty()) return;
     const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
+    const Fp8Weight* lo     = (lm_head_peer && peer_is_lo) ? lm_head_peer : &lm_head_;
+    const Fp8Weight* hi     = (lm_head_peer && peer_is_lo) ? &lm_head_ : lm_head_peer;
+    const bool has_bf16     = lo->bf16 != nullptr && (!hi || hi->bf16 != nullptr);
     const std::uint64_t cb  = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
     const std::uint64_t sb  = align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));
     const std::uint64_t vb  = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
-    draft_                  = DeviceBuffer(cb + sb + vb);
-    auto* base              = static_cast<std::uint8_t*>(draft_.p);
-    auto* codes             = base;
-    auto* scales            = reinterpret_cast<__nv_bfloat16*>(base + cb);
-    auto* d_voc             = reinterpret_cast<std::int32_t*>(base + cb + sb);
+    const std::uint64_t bb =
+        has_bf16 ? align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden) * sizeof(__nv_bfloat16))
+                 : 0;
+    draft_       = DeviceBuffer(cb + sb + vb + bb);
+    auto* base   = static_cast<std::uint8_t*>(draft_.p);
+    auto* codes  = base;
+    auto* scales = reinterpret_cast<__nv_bfloat16*>(base + cb);
+    auto* d_voc  = reinterpret_cast<std::int32_t*>(base + cb + sb);
+    auto* bf16_p = has_bf16 ? reinterpret_cast<__nv_bfloat16*>(base + cb + sb + vb) : nullptr;
     CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
-    const Fp8Weight* lo = (lm_head_peer && peer_is_lo) ? lm_head_peer : &lm_head_;
-    const Fp8Weight* hi = (lm_head_peer && peer_is_lo) ? &lm_head_ : lm_head_peer;
     gather_fp8_rows(lo->codes, lo->scales, d_voc, rows, kHidden, codes, scales, stream,
                     hi ? hi->codes : nullptr, hi ? hi->scales : nullptr, lo->n);
+    if (has_bf16) {
+        gather_bf16_rows(lo->bf16, d_voc, rows, kHidden, bf16_p, stream, hi ? hi->bf16 : nullptr,
+                         lo->n);
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    draft_head_  = {codes, scales, nullptr, rows, kHidden};
+    draft_head_  = {codes, scales, bf16_p, rows, kHidden};
     draft_vocab_ = d_voc;
 }
 
