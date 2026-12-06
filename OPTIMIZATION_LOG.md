@@ -1,0 +1,89 @@
+# qwengine Performance & Precision Optimization Log
+
+**Target Hardware (`llamatron`):**
+- **GPUs:** 2× NVIDIA RTX A6000 (Ampere `sm_86`, 48 GiB GDDR6 each, `768 GB/s` peak/GPU, 84 SMs/GPU, 250 W limit / 300 W max)
+- **Interconnect:** PCIe Gen3 x16 across dual-socket Intel Xeon Gold 6136 UPI (`SYS`, P2P `OK`)
+- **Host:** 48 logical CPUs (2×12C/24T, 2 NUMA nodes), 215 GiB RAM (models resident in `/tmp` tmpfs)
+- **Toolchain:** CUDA 13.2 (`/usr/local/cuda-13.2/bin/nvcc`), driver `595.99.02`, build dir `/tmp/qwengine-build` (`sm_86`)
+- **Live Co-Location:** `inkling-vllm.service` (~27.7 GiB/GPU) stays running; `qwengine.service` (~16.4 GiB/GPU) paused only during benchmark windows and restarted afterward.
+- **Models:** `/tmp/qwengine-models/Qwen4-35B-A3B-NVFP4` + `/tmp/qwengine-models/Qwen4-35B-A3B-Dflash2`
+- **Base Commit:** `7cbcfc6` (`feat(vision): add native Qwen4 image and video vision support`)
+
+---
+
+## Iteration 0 — Baseline Benchmarks & TP=2 X-Ray Micro-Profile
+
+### Validation Status
+- `ctest --test-dir /tmp/qwengine-build --output-on-failure`: **7/7 passed** (`nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`, `vision`, 7.63s).
+
+### Baseline End-to-End Benchmarks (`--tp 2 --devices 0,1 --ctx 32768 --prefill-chunk 4096`)
+
+| Benchmark | Config | Prefill (tok/s) | Decode (tok/s) | Acceptance | VRAM/GPU |
+|---|---|---:|---:|---|---:|
+| `pp1024+tg256` | `spec=none, dense=fp8, kv=k8v8` | 4,577.1 ± 9.9 | **187.01 ± 0.04** | — | 11.93 GiB |
+| `pp4096+tg256` | `spec=none, dense=fp8, kv=k8v8` | 4,981.0 ± 0.9 | **181.24 ± 0.01** | — | 11.93 GiB |
+| `pp1024+tg256` | `spec=none, dense=bf16, kv=k8v8` | 4,684.2 ± 9.9 | **139.89 ± 0.08** | — | 14.50 GiB |
+| `coding-turn1` (greedy) | `spec=auto (DFlash2), dense=fp8, kv=k8v8` | 1,043.0 ± 8.0 | **439.55 ± 0.36** | 3.57 a/r | 12.54 GiB |
+| `coding-turn2` (greedy) | `spec=auto (DFlash2), dense=fp8, kv=k8v8` | 3,117.7 ± 2.1 | **328.30 ± 0.08** | 2.46 a/r | 12.54 GiB |
+| `coding-turn1` (sampled) | `spec=auto (DFlash2), dense=fp8, kv=k8v8` | 1,051.9 ± 0.3 | **402.85 ± 20.14** | 3.41 a/r | 12.54 GiB |
+| `coding-turn2` (sampled) | `spec=auto (DFlash2), dense=fp8, kv=k8v8` | 3,114.9 ± 2.0 | **253.66 ± 35.09** | 1.74 DF / 4.0 lkp | 12.54 GiB |
+| `coding-turn1` (greedy) | `spec=auto (DFlash2), dense=bf16, kv=bf16` | *CRASH* | *CRASH* | `unregistered N=32768 K=2048 StoreF32` | 14.95 GiB |
+
+### Baseline CUDA-Graph Step Latency (`qwengine-profile --tp 2 --pos 1024 --ctx 32768`, DFlash2 loaded)
+
+| Width | `kv=k8v8` (us/step) | `kv=bf16` (us/step) | Delta vs prev `T` |
+|---|---:|---:|---:|
+| `T=1` (decode + DFlash2) | **6,241.0 us** (160.2 tok/s) | **6,186.0 us** (161.7 tok/s) | — |
+| `T=2` verify + DFlash2 | **6,794.9 us** | **6,788.4 us** | +554 us |
+| `T=3` verify + DFlash2 | **7,423.8 us** | **7,411.5 us** | +629 us |
+| `T=4` verify + DFlash2 | **7,810.1 us** | **7,817.2 us** | +386 us |
+| **`T=5` verify + DFlash2** | **8,993.3 us** | **8,967.2 us** | **+1,183 us CLIFF!** |
+| `T=6` verify + DFlash2 | **9,360.9 us** | **9,380.7 us** | +368 us |
+| `T=7` verify + DFlash2 | **9,678.9 us** | **9,700.4 us** | +318 us |
+| `T=8` verify + DFlash2 | **9,949.8 us** (100.5 steps/s) | **9,960.1 us** | +271 us |
+
+### Baseline TP=2 Stage-by-Stage Waterfall (`pos=1024`, `dense=fp8`, `kv=k8v8`)
+
+| Stage | `T=1` (us) | `T=4` (us) | `T=5` (us) | `T=8` (us) | Notes / Bottleneck |
+|---|---:|---:|---:|---:|---|
+| `03a+10a gr_norm_down (x80)` | 1,196.6 | 1,254.2 | 1,377.5 | **1,513.9** | Unfused `gr_norm` (1..8 CTAs) + `n256_k8192` SIMT; 160 MB floor = 208 us! |
+| `p2p_ar_f32 (x80)` | 716.8 | 974.7 | 1,154.7 | **1,372.2** | Non-posted PCIe+UPI READS, 4-CTA barrier, full FP32 partials |
+| `19..27 DFlash2 (5L + head)` | 1,028.0 | 1,022.2 | 1,018.4 | **1,017.7** | Runs 100% on GPU 0 (GPU 1 idle); `df_mlp` = 358 us (`C8` SIMT) |
+| `13+14 MoE up + down (x40)` | 922.5 | 973.0 | 986.1 | **1,016.3** | `sm_86` `e2m1x2->half2->float2->bf16x2->mma.bf16` (extra F2F/CVT) |
+| `04a gdn_qkvz (x30)` | 723.8 | 756.3 | 800.1 | **804.1** | `C4 -> C8` SIMT jump at `T=5` |
+| `03b+10b gr_up (x80)` | 647.0 | 663.4 | 768.9 | **775.8** | `C4 -> C8` SIMT jump (`+106 us` at `T=5`); 160 MB floor = 208 us |
+| `11a+11b router + route (x40)` | 498.2 | 522.6 | 533.0 | **555.4** | `moe_route` = 245 us for 1..8 warps! |
+| `12 moe_shared (x40)` | 384.3 | 464.3 | 563.6 | **555.2** | 60 MB weights taking 555 us (`+100 us` at `T=5`), overlapped on `aux_stream` |
+| `05b+09 outproj/oproj (x40)` | 447.4 | 480.4 | 553.0 | **546.7** | `C4 -> C8` SIMT jump (`+73 us` at `T=5`); 160 MB floor = 208 us |
+| `p2p_gather_logits_f32 (x1)` | 67.6 | 262.9 | 332.8 | **536.4** | Copies 3.97 MB FP32 logits across PCIe Gen3+UPI for argmax/top-20! |
+| `05 gdn_conv_rec_norm (x30)` | 400.2 | 459.5 | 487.2 | **521.9** | GDN conv + gating + recurrent + norm |
+| `16 lm_head (shard 124K)` | 367.2 | 371.9 | 372.4 | **375.1** | 254 MB FP8 -> 331 us GDDR6 floor (already ~88% of peak BW!) |
+| `06 qsa_qkv_idx (x10)` | 252.9 | 268.0 | 301.9 | **327.6** | `C4 -> C8` SIMT jump at `T=5` |
+| `08 qsa_score_attn (x10)` | 215.1 | 221.5 | 226.6 | **251.5** | Sparse attention + indexer topk |
+| `04b gdn_ab (x30)` | 138.9 | 158.0 | 155.4 | **206.9** | Overlapped on `aux_stream` |
+| `07 qsa_rope_kv_idxprep (x10)` | 112.2 | 121.7 | 126.8 | **137.4** | QK norm + RoPE + KV append + indexer prep |
+
+### Key Baseline Insights
+1. **Top 5 bottlenecks at `T=8` account for >6.2 ms of the 9.95 ms step:**
+   - Unfused Ampere `gr_norm_down`: **1,514 us** (vs 208 us BW floor!)
+   - Pull-based FP32 P2P AllReduce (×80): **1,372 us**
+   - DFlash2 on single GPU 0: **1,018 us**
+   - NVFP4 MoE up+down (`sm_86` software decode -> `bf16` MMA): **1,016 us**
+   - Full-vocab P2P logit gather: **536 us**
+   - Plus `C4 -> C8` SIMT cliff across FP8 projections at `T=5`: **~400+ us**!
+2. **`--kv bf16` is essentially FREE vs `--kv k8v8`** at `pos=1024` (`6,186 us` vs `6,241 us` at `T=1`, `9,960 us` vs `9,950 us` at `T=8`) with zero KV quantization error!
+3. **`--dense bf16` + DFlash2** currently fails due to missing `32768×2048 StoreF32` entry in `linear_bf16.cu` and lacks Tensor Core MMA for `T=2..8`.
+
+---
+
+## Planned 10-Iteration Roadmap
+1. **Iter 1:** Distributed TP=2 Logit Argmax & Top-K Gather (eliminate `536 us` PCIe logit transfer, 100% bit-exact)
+2. **Iter 2:** Posted-Write (Push) P2P AllReduce + Single-Flag Barrier + BF16 Partial Precision Audit (attack `1,372 us`)
+3. **Iter 3:** Cluster-Free Fused Ampere `gr_norm_down` Kernel (attack `1,514 us`)
+4. **Iter 4:** Eliminate `T=4 -> T=5` Cliff — Ampere `sm_86` FP8 Tensor Core `Tile8` / Direct-FP16 MMA Dispatch
+5. **Iter 5:** Ampere `sm_86` NVFP4 MoE Direct-FP16 MMA + Producer-Fused P2P Push (attack `1,016 us`)
+6. **Iter 6:** Fuse `router_gemv` + `moe_route_decode` & Optimize GDN/Aux Overlaps (attack `555 + 522 us`)
+7. **Iter 7:** Accelerate DFlash2 on Ampere + TP=2 Overlap (attack `1,018 us`)
+8. **Iter 8:** Adaptive DFlash2 Verification Width / Speculation Cost-Model Tuning (fix low-acceptance sampled regression)
+9. **Iter 9:** High-Precision Parity (`--dense bf16` DFlash2 fix + BF16 Tensor Core small-T + `--kv bf16` long-context audit)
+10. **Iter 10:** Continuous Batching (`B=2..8`) Optimization + Full Edge-Case & Stability Verification

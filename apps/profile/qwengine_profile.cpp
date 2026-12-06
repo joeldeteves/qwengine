@@ -59,11 +59,13 @@ struct Timer {
 };
 
 void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
-    cudaStream_t s  = rt.stream();
-    Workspace& ws   = rt.ws();
-    ModelState& st  = rt.state();
-    Forward& fwd    = rt.forward();
-    const auto& wts = rt.weights();
+    const int tp    = rt.tp_size();
+    CUDA_CHECK(cudaSetDevice(rt.device(0)));
+    cudaStream_t s  = rt.stream(0);
+    Workspace& ws   = rt.ws(0);
+    ModelState& st  = rt.state(0);
+    Forward& fwd    = rt.forward(0);
+    const auto& wts = rt.weights(0);
 
     // Prepare T dummy tokens at current position
     std::vector<int32_t> h_toks(T, 100);
@@ -82,19 +84,26 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
     Timer timer;
     std::map<std::string, double> us;
 
-    // Warmup 2 full passes
-    for (int w = 0; w < 2; ++w) {
-        fwd.embed(io, s);
-        for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
-        fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
-        fwd.lm_head(ws.mix, T, ws.logits, s);
-        CUDA_CHECK(cudaStreamSynchronize(s));
+    // Warmup 2 full passes on single GPU (TP2 was already warmed by CUDA-graph runs)
+    if (tp == 1) {
+        for (int w = 0; w < 2; ++w) {
+            fwd.embed(io, s);
+            for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+            fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
+            fwd.lm_head(ws.mix, T, ws.logits, s);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+        }
     }
 
     auto fp8 = [](const Fp8Weight& w) -> k::Fp8RowWeight { return {w.codes, w.scales, w.n, w.k}; };
     auto bf16 = [](const Bf16Weight& w) -> k::Bf16Weight { return {w.data, w.n, w.k}; };
     auto dense_fp8 = [&](const __nv_bfloat16* x, const Fp8Weight& w, const k::LinearEpilogueParams& ep) {
-        k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, rt.options().fp8_path);
+        if (rt.options().dense_bf16) {
+            k::linear_bf16(x, T, {w.bf16, w.n, w.k}, ep, fwd.context().cublas, ws.linear_ws,
+                           ws.linear_ws_bytes, s);
+        } else {
+            k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, rt.options().fp8_path);
+        }
     };
     auto dense_bf16 = [&](const __nv_bfloat16* x, const Bf16Weight& w, const k::LinearEpilogueParams& ep) {
         k::linear_bf16(x, T, bf16(w), ep, fwd.context().cublas, ws.linear_ws, ws.linear_ws_bytes, s);
@@ -119,8 +128,13 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
 
             // Attention GR read (split into gr_norm_down vs gr_up)
             us["03a_attn_gr_down_x40"] += timer.measure_us(s, [&] {
-                k::gr_norm_down(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data,
-                                L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                if (rt.options().dense_bf16) {
+                    k::gr_norm(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data, ws.Xn, ws.inj, s);
+                    dense_fp8(ws.Xn, L.attn_gr.down, k::linear_silu_quarter(ws.r));
+                } else {
+                    k::gr_norm_down(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data,
+                                    L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                }
             });
             us["03b_attn_gr_up_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.r, L.attn_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
@@ -146,7 +160,11 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                      ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
                 });
                 us["09_qsa_oproj_x10"] += timer.measure_us(s, [&] {
-                    dense_fp8(ws.attn, qw.o, k::linear_gr_write(ws.X, ws.inj));
+                    if (tp == 2) {
+                        dense_fp8(ws.attn, qw.o, k::linear_store_f32(rt.comm()->partial_f32(0, 0)));
+                    } else {
+                        dense_fp8(ws.attn, qw.o, k::linear_gr_write(ws.X, ws.inj));
+                    }
                 });
             } else {
                 const GdnWeights& gw = L.gdn;
@@ -160,24 +178,33 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                 us["05_gdn_conv_rec_norm_x30"] += timer.measure_us(s, [&] {
                     if (T == 1) {
                         k::gdn_conv_decode(ws.qkvz, gw.conv.data, st.gdn_pool(), gi, st.gdn_control(), ws.conv_out, s);
-                        k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s);
+                        k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s, tp);
                         k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(), ws.core, s);
                     } else {
                         k::gdn_conv_record(ws.qkvz, gw.conv.data, st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.conv_out, s);
-                        k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s);
+                        k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s, tp);
                         k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.core, s);
                     }
-                    k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, gw.norm.data, ws.normed, T, s);
+                    k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels / tp, dims::kGdnQkvzRows / tp, gw.norm.data, ws.normed, T, s, tp);
                 });
                 us["05b_gdn_outproj_x30"] += timer.measure_us(s, [&] {
-                    dense_fp8(ws.normed, gw.out, k::linear_gr_write(ws.X, ws.inj));
+                    if (tp == 2) {
+                        dense_fp8(ws.normed, gw.out, k::linear_store_f32(rt.comm()->partial_f32(0, 0)));
+                    } else {
+                        dense_fp8(ws.normed, gw.out, k::linear_gr_write(ws.X, ws.inj));
+                    }
                 });
             }
 
             // MLP GR read (split into gr_norm_down vs gr_up)
             us["10a_mlp_gr_down_x40"] += timer.measure_us(s, [&] {
-                k::gr_norm_down(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data,
-                                L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                if (rt.options().dense_bf16) {
+                    k::gr_norm(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data, ws.Xn, ws.inj, s);
+                    dense_fp8(ws.Xn, L.mlp_gr.down, k::linear_silu_quarter(ws.r));
+                } else {
+                    k::gr_norm_down(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data,
+                                    L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                }
             });
             us["10b_mlp_gr_up_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.r, L.mlp_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
@@ -196,11 +223,17 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                           k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows));
             });
             us["13_moe_up_x40"] += timer.measure_us(s, [&] {
-                k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, L.experts, ws.moe_decode.act, false, s);
+                k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, L.experts, ws.moe_decode.act, false, s, tp);
             });
             us["14_moe_down_x40"] += timer.measure_us(s, [&] {
-                k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
-                                           L.experts, ws.y_shared, ws.inj, ws.X, false, s);
+                if (tp == 2) {
+                    k::moe_down_partial_decode_f32(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                                   ws.moe_decode.wts, L.experts, ws.y_shared,
+                                                   rt.comm()->partial_f32(0, 1), false, s, tp);
+                } else {
+                    k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
+                                               L.experts, ws.y_shared, ws.inj, ws.X, false, s);
+                }
             });
         }
 
@@ -208,7 +241,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
         });
         us["16_lm_head"] += timer.measure_us(s, [&] {
-            fwd.lm_head(ws.mix, T, ws.logits, s);
+            fwd.lm_head(ws.mix, T, tp == 2 && T > 1 ? ws.logits_shard : ws.logits, s);
         });
         if (wts.draft_head().codes) {
             us["17_draft_head_x3"] += timer.measure_us(s, [&] {
@@ -374,6 +407,11 @@ int main(int argc, char** argv) {
                 else if (kv == "k8v4") opt.kv = k::QsaKvFormat::K8V4;
                 else if (kv == "bf16") opt.kv = k::QsaKvFormat::BF16;
                 else throw std::invalid_argument("unknown --kv: " + std::string(kv));
+            } else if (a == "--dense" && i + 1 < argc) {
+                std::string_view d(argv[++i]);
+                if (d == "fp8") opt.dense_bf16 = false;
+                else if (d == "bf16") opt.dense_bf16 = true;
+                else throw std::invalid_argument("unknown --dense: " + std::string(d));
             } else throw std::invalid_argument("unknown arg: " + std::string(a));
         }
 
@@ -431,16 +469,109 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 2. Stage-by-stage breakdown (single-GPU only; TP2 runs peer-synchronized streams)
-        if (rt.tp_size() == 1) {
+        // 2. Stage-by-stage breakdown (both TP=1 and TP=2, including P2P all-reduce & logit gather)
+        auto run_breakdown = [&](int32_t T_bd) {
             rt.reset_sequence();
             rt.prefill(prompt);
-            profile_step_breakdown(rt, rt.has_dflash() ? 8 : 1, iters);
-            if (!rt.has_dflash()) {
-                rt.reset_sequence();
-                rt.prefill(prompt);
-                profile_step_breakdown(rt, 4, iters);
+            profile_step_breakdown(rt, T_bd, iters);
+            if (rt.tp_size() == 2) {
+                cudaStream_t s0 = rt.stream(0);
+                cudaStream_t s1 = rt.stream(1);
+                Workspace& ws0  = rt.ws(0);
+                Workspace& ws1  = rt.ws(1);
+                constexpr int kReps = 40;
+                // Warmup + measure 80x P2P allreduce_gr_write_f32 back-to-back on both GPUs
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                rt.comm()->barrier(0, 0, s0);
+                CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                rt.comm()->barrier(1, 0, s1);
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                Timer p2p_timer;
+                for (int w = 0; w < 4; ++w) {
+                    CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                    rt.comm()->allreduce_gr_write_f32(0, w & 1, T_bd, ws0.inj, ws0.X, s0);
+                    CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                    rt.comm()->allreduce_gr_write_f32(1, w & 1, T_bd, ws1.inj, ws1.X, s1);
+                }
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                CUDA_CHECK(cudaStreamSynchronize(s0));
+                CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                CUDA_CHECK(cudaStreamSynchronize(s1));
+
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                CUDA_CHECK(cudaEventRecord(p2p_timer.a, s0));
+                for (int r = 0; r < kReps; ++r) {
+                    CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                    rt.comm()->allreduce_gr_write_f32(0, r & 1, T_bd, ws0.inj, ws0.X, s0);
+                    CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                    rt.comm()->allreduce_gr_write_f32(1, r & 1, T_bd, ws1.inj, ws1.X, s1);
+                }
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                CUDA_CHECK(cudaEventRecord(p2p_timer.b, s0));
+                CUDA_CHECK(cudaEventSynchronize(p2p_timer.b));
+                CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                CUDA_CHECK(cudaStreamSynchronize(s1));
+                float ar_ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ar_ms, p2p_timer.a, p2p_timer.b));
+                const double ar_one_us = (double(ar_ms) * 1000.0) / double(kReps);
+
+                // Measure P2P gather_logits_hi_f32
+                const int32_t half = dims::kVocab / 2;
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                CUDA_CHECK(cudaEventRecord(p2p_timer.a, s0));
+                for (int r = 0; r < kReps; ++r) {
+                    CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                    rt.comm()->gather_logits_hi_f32(1, T_bd, half, half, dims::kVocab,
+                                                    ws1.logits_shard, ws0.logits, s1);
+                    CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                    rt.comm()->gather_logits_hi_f32(0, T_bd, half, half, dims::kVocab,
+                                                    T_bd == 1 ? nullptr : ws0.logits_shard,
+                                                    ws0.logits, s0);
+                }
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                CUDA_CHECK(cudaEventRecord(p2p_timer.b, s0));
+                CUDA_CHECK(cudaEventSynchronize(p2p_timer.b));
+                CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                CUDA_CHECK(cudaStreamSynchronize(s1));
+                float gl_ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&gl_ms, p2p_timer.a, p2p_timer.b));
+                const double gl_one_us = (double(gl_ms) * 1000.0) / double(kReps);
+
+                // Also measure BF16 AR for direct comparison
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                CUDA_CHECK(cudaEventRecord(p2p_timer.a, s0));
+                for (int r = 0; r < kReps; ++r) {
+                    CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                    rt.comm()->allreduce_gr_write_bf16(0, r & 1, T_bd, ws0.inj, ws0.X, s0);
+                    CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                    rt.comm()->allreduce_gr_write_bf16(1, r & 1, T_bd, ws1.inj, ws1.X, s1);
+                }
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+                CUDA_CHECK(cudaEventRecord(p2p_timer.b, s0));
+                CUDA_CHECK(cudaEventSynchronize(p2p_timer.b));
+                CUDA_CHECK(cudaSetDevice(rt.device(1)));
+                CUDA_CHECK(cudaStreamSynchronize(s1));
+                float ar16_ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ar16_ms, p2p_timer.a, p2p_timer.b));
+                const double ar16_one_us = (double(ar16_ms) * 1000.0) / double(kReps);
+                CUDA_CHECK(cudaSetDevice(rt.device(0)));
+
+                std::cout << "  --- TP2 P2P Comm (T=" << T_bd << ", avg over " << kReps << " reps) ---\n"
+                          << "  p2p_ar_f32 (x80)            " << std::setw(8) << (ar_one_us * 80.0)
+                          << " us (" << ar_one_us << " us/AR)\n"
+                          << "  p2p_ar_bf16 (x80 ref)       " << std::setw(8) << (ar16_one_us * 80.0)
+                          << " us (" << ar16_one_us << " us/AR)\n"
+                          << "  p2p_gather_logits_f32 (x1)  " << std::setw(8) << gl_one_us << " us\n";
             }
+        };
+        if (rt.tp_size() == 1) {
+            run_breakdown(rt.has_dflash() ? 8 : 1);
+            if (!rt.has_dflash()) run_breakdown(4);
+        } else {
+            run_breakdown(1);
+            run_breakdown(4);
+            run_breakdown(5);
+            run_breakdown(8);
         }
         return 0;
     } catch (const std::exception& e) {
