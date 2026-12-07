@@ -205,25 +205,19 @@ Because of this, online **W4A4** Blackwell benchmarks (SGLang/vLLM) do not map 1
 - **Longer chat/SWE/agentic Hessian calibration:** Although both checkpoints share the same BF16 dense weights, identical per-matrix `weight_scale_2`, and the same ModelOpt `local_hessian` commit, `37–43%` of deep-layer group-16 FP8 scales differ (`5.2%` -> `8.3%` dequantized weight RMS divergence from layer 0 to layer 35). Integral calibrated on `512 × 4,096` chat-templated code/math/SWE/agentic/tool-calling documents (vs RadixArk's `512 × 2,048` zero-padded Nemotron-v3 chunks), better conditioning sparse 256-expert Hessians for multi-thousand-token `reasoning_effort: high` and Loop4-HC `T=3` rollouts.
 - **Official Qwen FP8 PLE table:** Integral copies the 20.5B FP8-E4M3 PLE n-gram table byte-for-byte from `Qwen/Qwen4-35B-A3B-FP8` rather than re-quantizing it through ModelOpt (`~2.8%` of `shard_0` bytes differ vs RadixArk at the same global `weight_scale`).
 
-For long-context `reasoning_effort: high`, agentic coding, and Loop4-HC workloads in `qwengine`, **`Integral-Inference/Qwen4-35B-A3B-NVFP4`** (or [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), which preserves Integral's routed experts and PLE table byte-for-byte) is generally recommended over `RadixArk/Qwen4-35B-A3B-NVFP4`.
+For long-context `reasoning_effort: high`, agentic coding, and Loop4-HC workloads in `qwengine`, **`Integral-Inference/Qwen4-35B-A3B-NVFP4`** (or [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), which preserves Integral's routed experts and PLE table byte-for-byte) paired with `--dense fp8 --kv bf16` and **Loop4-HC v3.0** (`--loop4hc-passes 3 --loop4hc-prompt-split --loop4hc-thinking-only`) is the strongest tested configuration:
 
-#### Highest-Fidelity Option: Cholesky-GPTQ Experts + Lossless BF16 Spine (`--experts-dir`)
+- **Loop4-HC beats unlooped dense precision:** `--dense fp8` with Loop4-HC (`T=3`, `prompt-split`, `thinking-only`) consistently outperforms unlooped `--dense fp8` on multi-step reasoning while keeping high decode throughput and lower VRAM usage.
+- **Native `Integral-Inference` experts outperform grafted Cholesky-GPTQ experts:** Although [`Enntity/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Enntity/Qwen4-35B-A3B-NVFP4) scores slightly better on single-step W4A16 perplexity via full-matrix FP64 Cholesky GPTQ (`act_order`, `damp=0.01`, `block=128`), grafting its routed experts onto `Integral-Inference`'s BF16 spine via `--experts-dir` **degraded real-world quality** relative to keeping `Integral-Inference`'s native experts. Direct tensor diffs show an `8.5%–11.8%` dequantized weight RMS shift (`26%–57%` differing group-16 scales across layers 0–35); cross-column GPTQ error compensation solved against a different (`MXFP8`-dense, unlooped) upstream distribution does not transfer cleanly when grafted across checkpoints or iterated under Loop4-HC.
 
-While `RadixArk`, `Integral-Inference`, and `ProCreations` all use ModelOpt's scale/rounding-only `local_hessian` solver (and `Avifenesh` uses diagonal imatrix), [`Enntity/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Enntity/Qwen4-35B-A3B-NVFP4) quantizes all 30,720 routed expert matrices with **true full-matrix FP64 Cholesky inverse-Hessian GPTQ** (`act_order`, `damp=0.01`, `block=128`, wide-range MSE `0.80–1.75×`, 654K tokens across 8 domains — `+0.00393 nats/token` vs official FP8 in W4A16). Stock `Enntity` quantizes its 250 dense projections to `MXFP8`, but with `--experts-dir` you can download **only its 5 routed-expert shards (`~19 GB`)** and graft them directly onto the untouched BF16 dense spine + official Qwen FP8 PLE in `--model-dir` with **zero extra VRAM and zero speed loss**:
+#### Experimental Expert Override (`--experts-dir`)
+
+`--experts-dir PATH` remains supported for benchmarking or experimenting with alternative NVFP4 routed-expert packs (full checkpoints or partial expert-only `.safetensors` shards) while keeping dense BF16 weights, PLE, vision, and MTP from `--model-dir`, with zero extra VRAM and zero speed loss:
 
 ```bash
-hf download Enntity/Qwen4-35B-A3B-NVFP4 \
-  model-00014-of-00018.safetensors \
-  model-00015-of-00018.safetensors \
-  model-00016-of-00018.safetensors \
-  model-00017-of-00018.safetensors \
-  model-00018-of-00018.safetensors \
-  --local-dir /path/to/qwen4-enntity-experts
-
-# Pass alongside --model-dir (e.g. Integral-Inference/Qwen4-35B-A3B-NVFP4):
 ./build-sm86/apps/qwengine-serve \
   --model-dir /path/to/qwen4-nvfp4 \
-  --experts-dir /path/to/qwen4-enntity-experts \
+  --experts-dir /path/to/alt-nvfp4-experts \
   --dflash-dir /path/to/qwen4-dflash2 ...
 ```
 
@@ -316,7 +310,7 @@ Additional Loop4-HC / speculation / TP=2 flags:
 - `--loop4hc-thinking-only`: Run `N` passes inside `<think>...</think>` and `1` pass after `</think>`.
 - `--loop4hc-cd-omega F`: Optional LoopCD-Hidden extrapolation weight in `[-1.0, 1.0]` (default `0.0`).
 - `--loop4hc-dflash-tap final|pass0`: DFlash2 core tap source (default `final`).
-- `--experts-dir PATH`: Override directory (full checkpoint or partial expert-only `.safetensors` shards) supplying the 40×256 NVFP4 routed experts while keeping dense BF16 weights, PLE, vision, and MTP from `--model-dir` (e.g., pairing `Enntity/Qwen4-35B-A3B-NVFP4` Cholesky-GPTQ experts with a lossless BF16 dense spine).
+- `--experts-dir PATH`: Optional override directory (full checkpoint or partial expert-only `.safetensors` shards) supplying the 40×256 NVFP4 routed experts while keeping dense BF16 weights, PLE, vision, and MTP from `--model-dir` (experimental; native `Integral-Inference` experts are recommended over grafted Cholesky-GPTQ experts).
 - `--tp2-ar fp32|bf16`: TP=2 decode/verify AllReduce wire precision (default `fp32`).
 - `--dflash-hops 1|2`: DFlash2 chained draft hops (`1` = 7 drafts default; `2` = 14 drafts).
 
