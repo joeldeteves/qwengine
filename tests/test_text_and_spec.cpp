@@ -3,6 +3,8 @@
 #include "engine/speculation.h"
 #include "qwengine/types.h"
 #include "serve/cli_common.h"
+#include "serve/translate.h"
+#include "text/chat_template.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
 
@@ -26,10 +28,55 @@ void require(bool cond, const char* msg) {
 void test_reasoning_effort_and_cli() {
     require(parse_reasoning_effort("xhigh") == ReasoningEffort::XHigh, "parse xhigh");
     require(parse_reasoning_effort("high") == ReasoningEffort::High, "parse high");
+    require(parse_reasoning_effort("medium") == ReasoningEffort::Medium, "parse medium");
     require(parse_reasoning_effort("low") == ReasoningEffort::Low, "parse low");
     require(parse_reasoning_effort("off") == ReasoningEffort::None, "parse off");
     require(parse_reasoning_effort("none") == ReasoningEffort::None, "parse none");
     require(reasoning_effort_name(ReasoningEffort::None) == "off", "name off");
+
+    // Chat template rewrites medium -> low for both typed options and chat_template_kwargs.
+    auto tpl = text::CompiledChatTemplate::resolve(
+        "Reasoning effort is set to {{ reasoning_effort }}.");
+    const std::vector<ChatMessage> msgs = {{ChatRole::User, "hi"}};
+    {
+        text::ChatRenderOptions opt;
+        opt.reasoning_effort = ReasoningEffort::Medium;
+        auto rendered        = tpl.render(msgs, opt);
+        require(rendered.text == "Reasoning effort is set to low.",
+                "typed medium effort should render as low");
+    }
+    {
+        text::ChatRenderOptions opt;
+        opt.chat_template_kwargs_json = R"({"reasoning_effort":"medium"})";
+        auto rendered                 = tpl.render(msgs, opt);
+        require(rendered.text == "Reasoning effort is set to low.",
+                "kwargs medium effort should render as low");
+    }
+    {
+        text::ChatRenderOptions opt;
+        opt.reasoning_effort          = ReasoningEffort::Medium;
+        opt.chat_template_kwargs_json = R"({"reasoning_effort":"low"})";
+        auto rendered                 = tpl.render(msgs, opt);
+        require(rendered.text == "Reasoning effort is set to low.",
+                "typed medium + kwargs low should not conflict");
+    }
+    {
+        serve::ServeOptions server;
+        serve::GenerationRequest req;
+        req.reasoning_effort = ReasoningEffort::Medium;
+        auto sem             = serve::resolve_prompt_semantics(req, server);
+        require(sem.reasoning_effort == ReasoningEffort::Low,
+                "serve resolve_prompt_semantics should map medium -> low");
+        require(sem.enable_thinking == true, "medium effort should enable thinking");
+    }
+    {
+        serve::ServeOptions server;
+        serve::GenerationRequest req;
+        req.chat_template_kwargs_json = R"({"reasoning_effort":"medium"})";
+        auto sem                      = serve::resolve_prompt_semantics(req, server);
+        require(sem.reasoning_effort == ReasoningEffort::Low,
+                "serve kwargs medium should map -> low");
+    }
 
     EngineOptions opts;
     const char* argv[] = {"--model-dir", "/tmp/fake", "--prefill-chunk", "512", "--ctx", "8192",

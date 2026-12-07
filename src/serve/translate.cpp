@@ -133,13 +133,16 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     };
     auto thinking = merge_boolean("enable_thinking", request.enable_thinking);
     auto preserve = merge_boolean("preserve_thinking", request.preserve_thinking);
-    auto effort   = request.reasoning_effort;
+    auto normalize_effort = [](std::optional<qwengine::ReasoningEffort> e) {
+        return e == qwengine::ReasoningEffort::Medium ? qwengine::ReasoningEffort::Low : e;
+    };
+    auto effort   = normalize_effort(request.reasoning_effort);
     if (kwargs.contains("reasoning_effort") && !kwargs["reasoning_effort"].is_null()) {
         if (!kwargs["reasoning_effort"].is_string())
             invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
                                   "invalid_template_option");
-        const auto nested =
-            parse_reasoning_effort(kwargs["reasoning_effort"].get<std::string>());
+        const auto nested = normalize_effort(
+            parse_reasoning_effort(kwargs["reasoning_effort"].get<std::string>()));
         if (!nested)
             invalid_prompt_option("invalid reasoning_effort", "reasoning_effort",
                                   "invalid_template_option");

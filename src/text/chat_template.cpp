@@ -1,6 +1,6 @@
 // Modified for qwengine from cinference:src/models/qwen3_5/frontend/chat_template.cpp @ 383e5db. See NOTICE.
 // qwengine changes: text-only rendering; Developer lowered to the template's system role;
-// reasoning_effort validated against the Qwen4 template set {xhigh, high, low, off} (+ none).
+// reasoning_effort validated against the Qwen4 template set {xhigh, high, low, off} (+ none->off, medium->low).
 #include "text/chat_template.h"
 
 #include "text/prompt_layout.h"
@@ -62,11 +62,19 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     for (const char* name : {"enable_thinking", "preserve_thinking", "reasoning_effort"}) {
         if (context.contains(name) && context[name].is_null()) context.erase(name);
     }
+    if (context.contains("reasoning_effort") && context["reasoning_effort"].is_string()) {
+        auto& effort = context["reasoning_effort"];
+        if (effort == "none") effort = "off";
+        else if (effort == "medium") effort = "low";
+    }
     if (options.enable_thinking) merge_option(context, "enable_thinking", *options.enable_thinking);
     if (options.preserve_thinking)
         merge_option(context, "preserve_thinking", *options.preserve_thinking);
     if (options.reasoning_effort) {
-        const auto name = reasoning_effort_name(*options.reasoning_effort);
+        const auto effective = *options.reasoning_effort == ReasoningEffort::Medium
+                                   ? ReasoningEffort::Low
+                                   : *options.reasoning_effort;
+        const auto name = reasoning_effort_name(effective);
         if (name.empty()) throw std::invalid_argument("invalid reasoning effort");
         merge_option(context, "reasoning_effort", name);
     }
@@ -78,12 +86,11 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (context.contains("reasoning_effort")) {
         auto& effort = context["reasoning_effort"];
         if (!effort.is_string() ||
-            (effort != "none" && effort != "off" && effort != "low" && effort != "high" &&
-             effort != "xhigh")) {
+            (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh")) {
             throw std::invalid_argument("unsupported reasoning_effort; supported values are "
-                                        "xhigh, high (default), low, and off (or none)");
+                                        "xhigh, high (default), low, off (or none), and medium "
+                                        "(mapped to low)");
         }
-        if (effort == "none") effort = "off";
         const bool thinking = effort != "off";
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");

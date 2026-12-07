@@ -313,7 +313,7 @@ struct ChatMessage {
 };
 
 // Full OpenAI-style enum. The Qwen4 template accepts xhigh, high (default), low and off;
-// None ("none" / "off") disables thinking; other values are rejected by the frontend.
+// None ("none" / "off") disables thinking, Medium maps to Low; other values are rejected by the frontend.
 enum class ReasoningEffort : std::uint8_t {
     None,
     Minimal,

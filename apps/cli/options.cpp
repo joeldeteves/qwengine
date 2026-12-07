@@ -18,12 +18,12 @@ std::uint32_t parse_u32(const char* text, const char* label, bool allow_zero = f
 }
 
 ReasoningEffort parse_cli_reasoning_effort(std::string_view text) {
-    // The Qwen4 template accepts xhigh/high/low/off; none is accepted as an alias for off.
+    // The Qwen4 template accepts xhigh/high/low/off; none -> off, medium -> low.
     if (text == "xhigh") return ReasoningEffort::XHigh;
     if (text == "high") return ReasoningEffort::High;
-    if (text == "low") return ReasoningEffort::Low;
+    if (text == "low" || text == "medium") return ReasoningEffort::Low;
     if (text == "off" || text == "none") return ReasoningEffort::None;
-    throw std::invalid_argument("invalid --reasoning-effort (expected xhigh|high|low|off): " +
+    throw std::invalid_argument("invalid --reasoning-effort (expected xhigh|high|medium|low|off): " +
                                 std::string(text));
 }
 
