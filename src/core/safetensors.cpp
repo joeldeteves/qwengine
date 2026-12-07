@@ -289,8 +289,29 @@ SafetensorsModel::SafetensorsModel(const std::filesystem::path& path) {
         } else if (fs::exists(path / "model.safetensors")) {
             single = path / "model.safetensors";
         } else {
-            throw std::runtime_error("safetensors model " + path.string() +
-                                     ": neither model.safetensors.index.json nor model.safetensors");
+            std::vector<fs::path> shards;
+            for (const auto& entry : fs::directory_iterator(path)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
+                    shards.push_back(entry.path());
+                }
+            }
+            std::sort(shards.begin(), shards.end());
+            if (shards.empty()) {
+                throw std::runtime_error(
+                    "safetensors model " + path.string() +
+                    ": neither model.safetensors.index.json nor any .safetensors files");
+            }
+            for (const auto& shard : shards) {
+                files_.push_back(std::make_unique<SafetensorsFile>(shard));
+                const SafetensorsFile& f = *files_.back();
+                for (const SafetensorsTensor& t : f.tensors()) {
+                    if (!index_.emplace(t.name, SafetensorsRef{&f, &t}).second) {
+                        throw std::runtime_error("safetensors model " + path.string() +
+                                                 ": duplicate tensor " + t.name);
+                    }
+                }
+            }
+            return;
         }
     } else if (path.extension() == ".json") {
         index_path = path;

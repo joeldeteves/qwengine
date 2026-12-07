@@ -36,6 +36,7 @@ namespace qwengine::model {
 
 struct RuntimeOptions {
     std::filesystem::path model_dir;
+    std::filesystem::path experts_dir;
     int32_t max_context              = 131072;
     int32_t prefill_chunk            = 4096;
     kernels::QsaKvFormat kv          = kernels::QsaKvFormat::K8V8;

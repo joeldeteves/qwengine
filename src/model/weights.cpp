@@ -595,6 +595,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     // 3. Load 40 main layers' NVFP4 routed experts (interleaving gate/up rows into w13,
     //    sharding intermediate dimension by `tp` across ranks).
     {
+        const SafetensorsModel& exp_model =
+            options.experts_model != nullptr ? *options.experts_model : model;
         PinnedHostBuffer layer_host(EL.total);
         auto* h_layer      = static_cast<std::uint8_t*>(layer_host.data());
         auto* d_exps       = static_cast<std::uint8_t*>(w.experts_.p);
@@ -645,22 +647,22 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                         const int e = next_e.fetch_add(1, std::memory_order_relaxed);
                         if (e >= kExperts) break;
                         const std::string ep = lpfx + std::to_string(e) + ".";
-                        read_u8_range(model, ep + "gate_proj.weight", full_gate_c,
+                        read_u8_range(exp_model, ep + "gate_proj.weight", full_gate_c,
                                       std::uint64_t(rank) * loc_gate_c, loc_gate_c, gc.data(),
                                       local_bytes);
-                        read_u8_range(model, ep + "up_proj.weight", full_gate_c,
+                        read_u8_range(exp_model, ep + "up_proj.weight", full_gate_c,
                                       std::uint64_t(rank) * loc_gate_c, loc_gate_c, uc.data(),
                                       local_bytes);
-                        read_u8_range(model, ep + "gate_proj.weight_scale", full_gate_s,
+                        read_u8_range(exp_model, ep + "gate_proj.weight_scale", full_gate_s,
                                       std::uint64_t(rank) * loc_gate_s, loc_gate_s, gs.data(),
                                       local_bytes);
-                        read_u8_range(model, ep + "up_proj.weight_scale", full_gate_s,
+                        read_u8_range(exp_model, ep + "up_proj.weight_scale", full_gate_s,
                                       std::uint64_t(rank) * loc_gate_s, loc_gate_s, us.data(),
                                       local_bytes);
                         h_w13_gf[e] =
-                            read_scalar_f32(model, ep + "gate_proj.weight_scale_2", local_bytes);
+                            read_scalar_f32(exp_model, ep + "gate_proj.weight_scale_2", local_bytes);
                         h_w13_uf[e] =
-                            read_scalar_f32(model, ep + "up_proj.weight_scale_2", local_bytes);
+                            read_scalar_f32(exp_model, ep + "up_proj.weight_scale_2", local_bytes);
 
                         // Interleave gate row i -> 2i, up row i -> 2i+1.
                         std::uint8_t* c_dst = h_w13_c + std::uint64_t(e) * w13_code_exp;
@@ -679,15 +681,16 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                         }
 
                         if (tp == 1) {
-                            read_u8_range(model, ep + "down_proj.weight", full_w2_c, 0, full_w2_c,
-                                          h_w2_c + std::uint64_t(e) * loc_w2_c, local_bytes);
-                            read_u8_range(model, ep + "down_proj.weight_scale", full_w2_s, 0,
+                            read_u8_range(exp_model, ep + "down_proj.weight", full_w2_c, 0,
+                                          full_w2_c, h_w2_c + std::uint64_t(e) * loc_w2_c,
+                                          local_bytes);
+                            read_u8_range(exp_model, ep + "down_proj.weight_scale", full_w2_s, 0,
                                           full_w2_s, h_w2_s + std::uint64_t(e) * loc_w2_s,
                                           local_bytes);
                         } else {
-                            read_u8_range(model, ep + "down_proj.weight", full_w2_c, 0, full_w2_c,
-                                          w2c_full.data(), local_bytes);
-                            read_u8_range(model, ep + "down_proj.weight_scale", full_w2_s, 0,
+                            read_u8_range(exp_model, ep + "down_proj.weight", full_w2_c, 0,
+                                          full_w2_c, w2c_full.data(), local_bytes);
+                            read_u8_range(exp_model, ep + "down_proj.weight_scale", full_w2_s, 0,
                                           full_w2_s, w2s_full.data(), local_bytes);
                             std::uint8_t* dc = h_w2_c + std::uint64_t(e) * loc_w2_c;
                             std::uint8_t* ds = h_w2_s + std::uint64_t(e) * loc_w2_s;
@@ -703,7 +706,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                             }
                         }
                         h_w2_f[e] =
-                            read_scalar_f32(model, ep + "down_proj.weight_scale_2", local_bytes);
+                            read_scalar_f32(exp_model, ep + "down_proj.weight_scale_2", local_bytes);
                     }
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(err_mu);

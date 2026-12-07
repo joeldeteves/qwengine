@@ -119,11 +119,15 @@ struct EmbeddingTable {
 };
 
 struct WeightsOptions {
-    bool dense_bf16       = false;
-    bool load_mtp_experts = true;
-    int read_threads      = 8;
-    int tp_size           = 1;
-    int tp_rank           = 0;
+    bool dense_bf16                       = false;
+    bool load_mtp_experts                 = true;
+    int read_threads                      = 8;
+    int tp_size                           = 1;
+    int tp_rank                           = 0;
+    // Optional override source for the 40 layers of NVFP4 routed experts.
+    // When non-null, routed experts are loaded from *experts_model while dense/PLE/embed/MTP
+    // weights stay on the primary model.
+    const SafetensorsModel* experts_model = nullptr;
 };
 
 struct WeightsLoadStats {

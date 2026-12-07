@@ -93,6 +93,12 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
 
         SafetensorsModel sf(options_.model_dir);
+        std::optional<SafetensorsModel> experts_sf;
+        if (!options_.experts_dir.empty()) {
+            experts_sf.emplace(options_.experts_dir);
+            spdlog::info("loading 40x256 NVFP4 routed experts from {}",
+                         options_.experts_dir.string());
+        }
         for (int r = 0; r < tp_size_; ++r) {
             CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
             WeightsOptions wopt;
@@ -101,6 +107,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             wopt.read_threads     = options_.read_threads;
             wopt.tp_size          = tp_size_;
             wopt.tp_rank          = r;
+            wopt.experts_model    = experts_sf ? &*experts_sf : nullptr;
             weights_[std::size_t(r)] = ModelWeights::load(sf, stream_[std::size_t(r)], wopt);
         }
 

@@ -2,7 +2,11 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "core/safetensors.h"
 #include "io/ple_store.h"
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 #include "kernels/gr/gr.h"
 #include "kernels/linear/linear.h"
 #include "kernels/ple/ple.h"
@@ -654,6 +658,74 @@ void test_bf16_reg_mma_epilogues() {
     std::cout << "  linear_bf16 reg_mma all epilogues (StoreBf16/StoreF32/SwiGlu/SharedScale/GrMix/odd-N) OK\n";
 }
 
+void write_synthetic_safetensors(const std::filesystem::path& path, const std::string& tensor_name,
+                                 float value) {
+    const std::string header = "{\"" + tensor_name +
+                               "\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]}}";
+    const std::uint64_t hlen = static_cast<std::uint64_t>(header.size());
+    std::ofstream out(path, std::ios::binary);
+    require(static_cast<bool>(out), "failed to open synthetic safetensors for write");
+    out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    out.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    require(static_cast<bool>(out), "failed to write synthetic safetensors");
+}
+
+void test_safetensors_multishard_dir() {
+    namespace fs = std::filesystem;
+    const fs::path base =
+        fs::temp_directory_path() / ("qwengine_test_st_" + std::to_string(::getpid()));
+    fs::remove_all(base);
+    fs::create_directories(base);
+
+    // 1) Empty directory throws cleanly
+    bool threw_empty = false;
+    try {
+        SafetensorsModel m(base);
+        (void)m;
+    } catch (const std::runtime_error&) {
+        threw_empty = true;
+    }
+    require(threw_empty, "empty directory must throw");
+
+    // 2) Multi-shard directory without index JSON loads and resolves all shards
+    write_synthetic_safetensors(base / "shard-00014.safetensors",
+                                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2",
+                                0.125f);
+    write_synthetic_safetensors(base / "shard-00015.safetensors",
+                                "model.language_model.layers.39.mlp.experts.255.down_proj.weight_scale_2",
+                                0.375f);
+    {
+        SafetensorsModel m(base);
+        require(m.files().size() == 2, "expected 2 shards");
+        require(m.size() == 2, "expected 2 tensors");
+        float v0 = 0.0f, v1 = 0.0f;
+        const auto r0 =
+            m.at("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2");
+        const auto r1 =
+            m.at("model.language_model.layers.39.mlp.experts.255.down_proj.weight_scale_2");
+        r0.file->read(*r0.tensor, &v0);
+        r1.file->read(*r1.tensor, &v1);
+        require(v0 == 0.125f && v1 == 0.375f, "multi-shard tensor values mismatch");
+    }
+
+    // 3) Duplicate tensor across shards throws cleanly
+    write_synthetic_safetensors(base / "shard-00016.safetensors",
+                                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2",
+                                0.5f);
+    bool threw_dup = false;
+    try {
+        SafetensorsModel m(base);
+        (void)m;
+    } catch (const std::runtime_error&) {
+        threw_dup = true;
+    }
+    require(threw_dup, "duplicate tensor across shards must throw");
+
+    fs::remove_all(base);
+    std::cout << "  safetensors multi-shard directory scan + duplicate/empty checks OK\n";
+}
+
 }  // namespace
 
 int main() {
@@ -663,6 +735,7 @@ int main() {
     test_gr_norm_down_equivalence();
     test_fp8_reg_mma_epilogues();
     test_bf16_reg_mma_epilogues();
+    test_safetensors_multishard_dir();
     std::cout << "PASS\n";
     return 0;
 }

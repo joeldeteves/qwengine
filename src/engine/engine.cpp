@@ -445,6 +445,7 @@ void Engine::Impl::start_runtime() {
                                  options.speculative.backend == SpeculativeBackend::Mtp);
     model::RuntimeOptions ro;
     ro.model_dir             = options.model_dir;
+    ro.experts_dir           = options.experts_dir;
     ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
     ro.dflash_use_draft_head = options.dflash_use_draft_head;
     ro.loop4hc_sidecar       = options.loop4hc_sidecar;

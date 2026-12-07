@@ -88,6 +88,8 @@ std::uint32_t parse_u32(const char* text, const char* label) {
 bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOptions& options) {
     if (arg == "--model-dir" || arg == "--pack") {
         options.model_dir = value(arg == "--pack" ? "--pack" : "--model-dir");
+    } else if (arg == "--experts-dir") {
+        options.experts_dir = value("--experts-dir");
     } else if (arg == "--dflash-dir") {
         options.dflash_dir = value("--dflash-dir");
     } else if (arg == "--dflash-draft-head") {
@@ -272,6 +274,7 @@ void validate_engine_options(const EngineOptions& options) {
 
 std::string engine_flags_usage() {
     return "  --model-dir PATH          Qwen4-35B-A3B-NVFP4 directory (required; alias --pack)\n"
+           "  --experts-dir PATH        override directory/shards for 40x256 NVFP4 routed experts\n"
            "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
            "  --dflash-hops 1|2         DFlash2 chained draft hops: 1 (7 drafts) or 2 (14 drafts, default 1)\n"

@@ -88,6 +88,9 @@ struct VisionOptions {
 
 struct EngineOptions {
     std::filesystem::path model_dir;
+    // Optional override directory (or shard set) supplying the 40x256 NVFP4 routed experts,
+    // while dense BF16 weights, PLE, vision, and MTP remain loaded from model_dir.
+    std::filesystem::path experts_dir;
     // Optional DFlash2 block-diffusion draft checkpoint directory.
     // When set with backend=Auto or backend=DFlash, DFlash2 replaces MTP.
     std::filesystem::path dflash_dir;

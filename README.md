@@ -294,6 +294,7 @@ Additional Loop4-HC / speculation / TP=2 flags:
 - `--loop4hc-thinking-only`: Run `N` passes inside `<think>...</think>` and `1` pass after `</think>`.
 - `--loop4hc-cd-omega F`: Optional LoopCD-Hidden extrapolation weight in `[-1.0, 1.0]` (default `0.0`).
 - `--loop4hc-dflash-tap final|pass0`: DFlash2 core tap source (default `final`).
+- `--experts-dir PATH`: Override directory (full checkpoint or partial expert-only `.safetensors` shards) supplying the 40×256 NVFP4 routed experts while keeping dense BF16 weights, PLE, vision, and MTP from `--model-dir` (e.g., pairing `Enntity/Qwen4-35B-A3B-NVFP4` Cholesky-GPTQ experts with a lossless BF16 dense spine).
 - `--tp2-ar fp32|bf16`: TP=2 decode/verify AllReduce wire precision (default `fp32`).
 - `--dflash-hops 1|2`: DFlash2 chained draft hops (`1` = 7 drafts default; `2` = 14 drafts).
 
