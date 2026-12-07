@@ -425,3 +425,25 @@ In controlled `reasoning_effort: high` testing on `qwengine` (`--kv bf16`, Loop4
 5. **Why teacher-forced KLD understates the gap under `reasoning_effort: high` + Loop4-HC `T=3`:**
    - Teacher-forced KLD measures single-step log-probability drift given a ground-truth BF16 prefix and is heavily weighted by high-entropy prose/phrasing tokens on general eval sets.
    - Autoregressive `reasoning_effort: high` generates multi-thousand-token chains of thought, and **Loop4-HC `T=3`** feeds each thinking token through the `16` core MoE layers **3 times** (`72` effective MoE layers per thinking token across a recurrent residual loop). Protecting the chat/coding/reasoning expert subspaces in W4A16 matters far more for long-horizon autoregressive stability than W4A4 general-text KLD.
+
+### Broader NVFP4 Landscape & Cholesky-GPTQ Expert Grafting (`--experts-dir`)
+
+Auditing the broader `Qwen4-35B-A3B` NVFP4 ecosystem specifically for `qwengine`'s W4A16 execution model revealed an important algorithmic separation:
+
+| Checkpoint | Expert Quantizer | Calibration | Dense Spine | `qwengine` Compatibility | Key Takeaway |
+|---|---|---|---|---|---|
+| `RadixArk/Qwen4-35B-A3B-NVFP4` | ModelOpt `local_hessian` | `512 × 2,048` Nemotron-v3 | BF16 | Drop-in | Solid W4A4 baseline; ModelOpt-requantized PLE (`2.8%` `shard_0` diff vs official FP8). |
+| `Integral-Inference/Qwen4-35B-A3B-NVFP4` | ModelOpt `local_hessian` + `fp8_scale_sweep` | `512 × 4,096` chat-templated code/SWE/math/agentic | BF16 | Drop-in | Better W4A16 coding/reasoning than RadixArk once W4A4 `input_scale` clipping is bypassed; official FP8 PLE. |
+| `ProCreations/Qwen4-35B-A3B-NVFP4` | ModelOpt `local_hessian` + `fp8_scale_sweep` | `192 × 2,048` Qwen4 BF16 self-distilled | BF16 | Drop-in | Same scale-only `local_hessian` class as Integral; `0.997×` BF16 token-length parity, `0.01865` Agentic KLD (W4A8). |
+| `Avifenesh/Qwen4-35B-A3B-NVFP4` | `llama.cpp` NVFP4 imatrix + MSE search + pow2 prescale | `400` text/code chunks | BF16 | Drop-in *(with `--dflash-dir`)* | Purpose-built W4A16 (`0.030` code KL); ablations also showed 8-bit dense projections nearly double code KL drift vs BF16 dense. |
+| `IteraCompute/Qwen4-35B-A3B-NVFP4` | Weight-only MSE (`20.48 dB` SQNR) | None (data-free) | BF16 | `compressed-tensors` naming | High raw SQNR, but lacks Hessian/imatrix weighting across sparse experts. |
+| **`Enntity/Qwen4-35B-A3B-NVFP4`** | **Full FP64 Cholesky inverse-Hessian GPTQ** (`act_order`, `damp=0.01`, `block=128`) + wide MSE (`0.80–1.75×`) | `869` seqs (`654K` tokens across 8 domains: tool-calling, reasoning, code, math, science, multilingual) | `MXFP8` (250 projs) | **Drop-in experts via `--experts-dir`** | **Only stock-base build with cross-column GPTQ error compensation**: `+0.00393 nats/tok` vs official FP8 in W4A16, tying Official FP8 (`10/12`) on RigMark coding/quality. |
+
+#### Implementation & Verification (`--experts-dir`)
+- Header inspection confirmed all 122,880 routed-expert tensors in `Enntity/Qwen4-35B-A3B-NVFP4` reside in 5 shards (`model-00014-of-00018.safetensors` .. `model-00018-of-00018.safetensors`, `~19.58 GB`) with identical dtypes/shapes (`U8 [512,1024]` / `[2048,256]`, `F8_E4M3 [512,128]` / `[2048,32]`, `F32 []`) alongside 500 `MXFP8` dense tensors.
+- Added multi-shard directory scanning to `SafetensorsModel` (`src/core/safetensors.cpp`) and `WeightsOptions::experts_model` / `--experts-dir PATH` (`src/model/weights.{h,cpp}`, `src/model/runtime.{h,cpp}`, `src/serve/cli_common.cpp`, `apps/profile/qwengine_profile.cpp`), loading Enntity's 30,720 Cholesky-GPTQ routed experts while keeping the lossless BF16 dense spine, official Qwen FP8 PLE table, vision tower, and DFlash2 from `--model-dir` — strictly avoiding Enntity's MXFP8 dense quantization loss.
+- **Verified on dual RTX A6000 TP=2 (`--ctx 524288 --kv bf16 --parallel 8`, Loop4-HC `T=3` prompt-split + thinking-only, DFlash2):**
+  - `ctest`: **`8/8` passed** (`14.90s`), including new multi-shard/duplicate/empty `SafetensorsModel` tests.
+  - Cold TP=2 load: **`11.2 s`** (`8.44 GiB/GPU` NVFP4 experts, **0 extra VRAM** vs `Integral-Inference`).
+  - Live warm HTTP (`reasoning_effort: high`, greedy): math (`n^2 + n + 41` -> `40`) at **`580.5 tok/s`**; C++20 `merge_intervals` (with `long long` overflow guard on `hi + 1`) at **`643.8 tok/s`** (`584` tokens, `364` `T=3` reasoning + `220` `T=1` code, `477/790` draft accepts).
+- **Additional precision lever:** On deployments with `>= 1.5 GiB/GPU` spare VRAM headroom, stacking `--dense bf16` on top of `--experts-dir` eliminates the remaining FP8-row dense-projection quantization error across all 72 effective Loop4-HC layers (at ~20–25% lower decode throughput).

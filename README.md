@@ -205,7 +205,29 @@ Because of this, online **W4A4** Blackwell benchmarks (SGLang/vLLM) do not map 1
 - **Longer chat/SWE/agentic Hessian calibration:** Although both checkpoints share the same BF16 dense weights, identical per-matrix `weight_scale_2`, and the same ModelOpt `local_hessian` commit, `37–43%` of deep-layer group-16 FP8 scales differ (`5.2%` -> `8.3%` dequantized weight RMS divergence from layer 0 to layer 35). Integral calibrated on `512 × 4,096` chat-templated code/math/SWE/agentic/tool-calling documents (vs RadixArk's `512 × 2,048` zero-padded Nemotron-v3 chunks), better conditioning sparse 256-expert Hessians for multi-thousand-token `reasoning_effort: high` and Loop4-HC `T=3` rollouts.
 - **Official Qwen FP8 PLE table:** Integral copies the 20.5B FP8-E4M3 PLE n-gram table byte-for-byte from `Qwen/Qwen4-35B-A3B-FP8` rather than re-quantizing it through ModelOpt (`~2.8%` of `shard_0` bytes differ vs RadixArk at the same global `weight_scale`).
 
-For long-context `reasoning_effort: high`, agentic coding, and Loop4-HC workloads in `qwengine`, **`Integral-Inference/Qwen4-35B-A3B-NVFP4`** (or [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), which preserves Integral's routed experts and PLE table byte-for-byte) is generally recommended over `RadixArk/Qwen4-35B-A3B-NVFP4`. See [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md#checkpoint-precision-study--nvfp4-w4a16-integral-inference-vs-radixark) for the full tensor-level comparison.
+For long-context `reasoning_effort: high`, agentic coding, and Loop4-HC workloads in `qwengine`, **`Integral-Inference/Qwen4-35B-A3B-NVFP4`** (or [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), which preserves Integral's routed experts and PLE table byte-for-byte) is generally recommended over `RadixArk/Qwen4-35B-A3B-NVFP4`.
+
+#### Highest-Fidelity Option: Cholesky-GPTQ Experts + Lossless BF16 Spine (`--experts-dir`)
+
+While `RadixArk`, `Integral-Inference`, and `ProCreations` all use ModelOpt's scale/rounding-only `local_hessian` solver (and `Avifenesh` uses diagonal imatrix), [`Enntity/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Enntity/Qwen4-35B-A3B-NVFP4) quantizes all 30,720 routed expert matrices with **true full-matrix FP64 Cholesky inverse-Hessian GPTQ** (`act_order`, `damp=0.01`, `block=128`, wide-range MSE `0.80–1.75×`, 654K tokens across 8 domains — `+0.00393 nats/token` vs official FP8 in W4A16). Stock `Enntity` quantizes its 250 dense projections to `MXFP8`, but with `--experts-dir` you can download **only its 5 routed-expert shards (`~19 GB`)** and graft them directly onto the untouched BF16 dense spine + official Qwen FP8 PLE in `--model-dir` with **zero extra VRAM and zero speed loss**:
+
+```bash
+hf download Enntity/Qwen4-35B-A3B-NVFP4 \
+  model-00014-of-00018.safetensors \
+  model-00015-of-00018.safetensors \
+  model-00016-of-00018.safetensors \
+  model-00017-of-00018.safetensors \
+  model-00018-of-00018.safetensors \
+  --local-dir /path/to/qwen4-enntity-experts
+
+# Pass alongside --model-dir (e.g. Integral-Inference/Qwen4-35B-A3B-NVFP4):
+./build-sm86/apps/qwengine-serve \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --experts-dir /path/to/qwen4-enntity-experts \
+  --dflash-dir /path/to/qwen4-dflash2 ...
+```
+
+See [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md#checkpoint-precision-study--nvfp4-w4a16-integral-inference-vs-radixark) for the full tensor-level and candidate-checkpoint study.
 
 Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for llama.cpp / Ollama / LM Studio are available at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
 
@@ -385,7 +407,7 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
 ## Credits
 
 - **Upstream Engine**: [satellitedown/qwengine](https://github.com/satellitedown/qwengine) for the original Blackwell `Qwen4-35B-A3B` inference engine.
-- **Original NVFP4 Quantization**: [Integral Inference](https://huggingface.co/Integral-Inference) for the Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) quantization that [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) is built on.
+- **NVFP4 Quantizations**: [Integral Inference](https://huggingface.co/Integral-Inference) for [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) (base of [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated)), [RadixArk](https://huggingface.co/RadixArk) for [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and [`Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), and [Enntity](https://huggingface.co/Enntity) for the FP64-Cholesky GPTQ routed experts in [`Enntity/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Enntity/Qwen4-35B-A3B-NVFP4).
 - **Loop4-HC v3.0 Looped-Transformer Architecture & Sidecars**: [0xBakeer](https://huggingface.co/0xBakeer) for the [`Loop4-HC v3.0 Qwen4-35B-A3B`](https://huggingface.co/collections/0xBakeer/loop4-hc-v30-qwen4-35b-a3b) zero-LoRA looped-transformer architecture and weights.
 - **Base Model**: [Qwen](https://huggingface.co/Qwen) for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
 
