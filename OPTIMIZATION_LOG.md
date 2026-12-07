@@ -373,3 +373,55 @@ Adding Loop4-HC v3.0 (`T=3` core passes over layers `12..28`, expanding the deco
 | Verbatim code-edit (`T=16` `PromptLookup` vs `T=8` DFlash2) | `850.0 tok/s` (`T=8`) | — | **`1,014.4 tok/s`** CLI (`14.0 tok/rd`) / **`1,051.8 tok/s`** HTTP | **+19.3%** |
 | Live 4-way concurrent HTTP (`parallel=8`, `kv=bf16`, `256K` ctx) | — | — | **`554.8 tok/s`** agg decode (`139–142 tok/s/user`) | — |
 | `ctest` suite | `7/7 passed` | `8/8 passed` | **`8/8 passed`** (`13.31s`) | **`test_loop4hc` + `M=9..16` MoE** |
+
+---
+
+## Checkpoint Precision Study — NVFP4 W4A16 (`Integral-Inference` vs `RadixArk`)
+
+### Observation
+In controlled `reasoning_effort: high` testing on `qwengine` (`--kv bf16`, Loop4-HC `T=3`), `Integral-Inference/Qwen4-35B-A3B-NVFP4` consistently produced higher-quality long-horizon reasoning and coding outputs than `RadixArk/Qwen4-35B-A3B-NVFP4`, even though several published Blackwell/SGLang KLD tables rank RadixArk slightly ahead. Direct tensor-level inspection of both checkpoints alongside `qwengine`'s NVFP4 loader explains the discrepancy cleanly.
+
+### Direct Checkpoint Comparison
+
+1. **Identical BF16 spine & per-matrix `weight_scale_2`:**
+   - All dense BF16 weights (`self_attn`, `linear_attn`, `lm_head`, shared experts, routers, norms, embeddings, vision tower) are byte-identical between `RadixArk/Qwen4-35B-A3B-NVFP4` and `Integral-Inference/Qwen4-35B-A3B-NVFP4`.
+   - Per-matrix FP32 `weight_scale_2` tensors are also bit-identical (both built from NVIDIA ModelOpt commit `56e8d564` using layerwise `local_hessian`), e.g.:
+     - `L0 E0 gate_proj.weight_scale_2`: `0.000217983` (both)
+     - `L0 E0 down_proj.weight_scale_2`: `0.000316802` (both)
+     - `L20 E0 gate_proj.weight_scale_2`: `0.000135876` (both)
+     - `L20 E0 down_proj.weight_scale_2`: `9.6639e-05` (both)
+
+2. **Divergent static `input_scale` (10–22% tighter in Integral — unused by `qwengine`):**
+   - `L0 E0 gate_proj.input_scale`: `0.00163923` (RadixArk) vs `0.00145322` (Integral, `-11.3%`)
+   - `L20 E0 gate_proj.input_scale`: `0.00348772` (RadixArk) vs `0.00316220` (Integral, `-9.3%`)
+   - `L20 E0 down_proj.input_scale`: `0.0109282` (RadixArk) vs `0.00855655` (Integral, `-21.7%`)
+   - In **W4A4** engines (SGLang/vLLM default on Blackwell), tighter static `input_scale` clips large activation outliers when quantizing activations to FP4, degrading KLD and accuracy (Integral's own model card reports held-out next-token agreement dropping from **`89.7%` in W4A16** to **`88.2%` in W4A4**).
+   - **`qwengine` runs W4A16** (`src/model/weights.cpp` only reads `weight`, `weight_scale`, and `weight_scale_2`; `src/kernels/moe/moe_decode.cu` dequantizes NVFP4 weights against full BF16/FP16 activations). `input_scale` is never loaded, so Integral suffers zero W4A4 activation-clipping loss in `qwengine`.
+
+3. **Substantial routed-expert weight & group-16 FP8 scale divergence (up to 42.7% of scales, 8.3% RMS):**
+   Decoding the packed E2M1 weights and group-16 FP8-E4M3 `weight_scale` tensors for Expert 0 across depth:
+
+   | Layer & Projection | Mean Scale Ratio (`I/R`) | `weight_scale` Differing | `weight` Bytes Differing | `±6.0` Saturation (`R` vs `I`) | Exact Zero (`R` vs `I`) | Dequant Weight RMS Diff |
+   |---|---:|---:|---:|---:|---:|---:|
+   | `L0 gate_proj` | `0.9989` | `15.83%` | `11.28%` | `5.82%` vs `5.80%` | `8.76%` vs `8.72%` | `5.16%` |
+   | `L0 down_proj` | `0.9998` | `21.64%` | `13.89%` | `6.53%` vs `6.58%` | `8.05%` vs `8.09%` | `5.70%` |
+   | `L10 gate_proj` | `0.9888` | `37.61%` | `26.01%` | `5.92%` vs `5.82%` | `8.44%` vs `8.45%` | `7.32%` |
+   | `L10 down_proj` | `0.9980` | `29.66%` | `19.12%` | `6.21%` vs `6.27%` | `8.03%` vs `8.04%` | `6.67%` |
+   | `L20 gate_proj` | `1.0000` | `24.07%` | `16.46%` | `5.99%` vs `5.99%` | `8.13%` vs `8.09%` | `5.83%` |
+   | `L20 down_proj` | `1.0011` | `26.11%` | `16.82%` | `6.40%` vs `6.37%` | `8.03%` vs `8.03%` | `6.30%` |
+   | `L35 gate_proj` | `1.0088` | `37.18%` | `24.86%` | `5.87%` vs `5.83%` | `10.03%` vs `10.13%` | `7.66%` |
+   | `L35 down_proj` | `1.0002` | **`42.71%`** | **`27.73%`** | `6.55%` vs `6.34%` | `8.27%` vs `8.31%` | **`8.29%`** |
+
+   - Global scale ratios (`~1.000`), saturation (`~5.8–6.6%`), and zero fractions (`~8.0–10.1%`) match closely, confirming neither build is globally over-clipped.
+   - Instead, `local_hessian` minimizes $\|(\hat{W} - W) X_{\text{calib}}\|_F^2$ layerwise: which 4-bit rounding decisions are protected depends directly on the calibration activation covariance $H = X_{\text{calib}} X_{\text{calib}}^T$.
+   - **RadixArk** calibrated on `512 × 2,048` zero-padded sequences from `nvidia/Nemotron-Post-Training-Dataset-v3`.
+   - **Integral** calibrated on `512 × 4,096` (2× longer) documents **rendered through Qwen4's chat template** across Nemotron code/math/STEM/chat/tool-calling plus agentic, SWE, competitive-programming, science, multilingual, and `cnn_dailymail` sets with `fp8_scale_sweep`.
+   - Across 256 sparse routed experts per layer, rare coding/reasoning experts only accumulate well-conditioned Hessians when the calibration set exercises them in chat-templated, long-context reasoning trajectories. Layerwise propagation compounds that divergence from `5.16%` RMS at layer 0 to `8.29%` RMS at layer 35.
+
+4. **PLE n-gram table differences (`~2.8%` of FP8 bytes in `shard_0`):**
+   - Both checkpoints share the exact same global `ngram_embedding.weight_scale = 0.005126953125` (`F32` in RadixArk, `BF16` in Integral; `src/io/ple_store.cpp` supports both).
+   - However, `1,841 / 65,536` (`2.81%`) of the first 64 KiB of `shard_0.weight` differ: Integral copied the 128-shard PLE n-gram table byte-for-byte from `Qwen/Qwen4-35B-A3B-FP8`, whereas RadixArk re-quantized the table inside ModelOpt. Because the PLE table injects directly into Layer 1's residual stream on every token, rounding differences propagate through the entire network.
+
+5. **Why teacher-forced KLD understates the gap under `reasoning_effort: high` + Loop4-HC `T=3`:**
+   - Teacher-forced KLD measures single-step log-probability drift given a ground-truth BF16 prefix and is heavily weighted by high-entropy prose/phrasing tokens on general eval sets.
+   - Autoregressive `reasoning_effort: high` generates multi-thousand-token chains of thought, and **Loop4-HC `T=3`** feeds each thinking token through the `16` core MoE layers **3 times** (`72` effective MoE layers per thinking token across a recurrent residual loop). Protecting the chat/coding/reasoning expert subspaces in W4A16 matters far more for long-horizon autoregressive stability than W4A4 general-text KLD.

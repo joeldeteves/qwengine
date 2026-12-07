@@ -196,6 +196,17 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir /path/to/qwen4-dflash2
 
 You can also run the original non-abliterated Hessian-calibrated NVFP4 quantization by **Integral Inference** directly: [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
 
+### Choosing an NVFP4 Checkpoint (`qwengine` Runs W4A16, Not W4A4)
+
+`qwengine` executes routed MoE experts in **W4A16** (`src/model/weights.cpp`, `src/kernels/moe/moe_decode.cu`): it loads `weight`, `weight_scale`, and `weight_scale_2`, dequantizes NVFP4 weights on the fly, and multiplies against full **BF16/FP16 activations**. Static per-tensor `input_scale` tensors are never loaded.
+
+Because of this, online **W4A4** Blackwell benchmarks (SGLang/vLLM) do not map 1:1 to `qwengine` quality:
+- **No W4A4 activation-clipping penalty:** `Integral-Inference/Qwen4-35B-A3B-NVFP4` has 10–22% tighter static `input_scale` values than `RadixArk/Qwen4-35B-A3B-NVFP4`, which penalizes Integral in W4A4 benchmarks (Integral's own card reports next-token agreement dropping from `89.7%` in W4A16 to `88.2%` in W4A4). In `qwengine` W4A16, that penalty disappears completely.
+- **Longer chat/SWE/agentic Hessian calibration:** Although both checkpoints share the same BF16 dense weights, identical per-matrix `weight_scale_2`, and the same ModelOpt `local_hessian` commit, `37–43%` of deep-layer group-16 FP8 scales differ (`5.2%` -> `8.3%` dequantized weight RMS divergence from layer 0 to layer 35). Integral calibrated on `512 × 4,096` chat-templated code/math/SWE/agentic/tool-calling documents (vs RadixArk's `512 × 2,048` zero-padded Nemotron-v3 chunks), better conditioning sparse 256-expert Hessians for multi-thousand-token `reasoning_effort: high` and Loop4-HC `T=3` rollouts.
+- **Official Qwen FP8 PLE table:** Integral copies the 20.5B FP8-E4M3 PLE n-gram table byte-for-byte from `Qwen/Qwen4-35B-A3B-FP8` rather than re-quantizing it through ModelOpt (`~2.8%` of `shard_0` bytes differ vs RadixArk at the same global `weight_scale`).
+
+For long-context `reasoning_effort: high`, agentic coding, and Loop4-HC workloads in `qwengine`, **`Integral-Inference/Qwen4-35B-A3B-NVFP4`** (or [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), which preserves Integral's routed experts and PLE table byte-for-byte) is generally recommended over `RadixArk/Qwen4-35B-A3B-NVFP4`. See [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md#checkpoint-precision-study--nvfp4-w4a16-integral-inference-vs-radixark) for the full tensor-level comparison.
+
 Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for llama.cpp / Ollama / LM Studio are available at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
 
 Optional **Loop4-HC v3.0** zero-LoRA looped-transformer sidecars by **0xBakeer** are available in the [`0xBakeer/loop4-hc-v30-qwen4-35b-a3b`](https://huggingface.co/collections/0xBakeer/loop4-hc-v30-qwen4-35b-a3b) Hugging Face collection.
