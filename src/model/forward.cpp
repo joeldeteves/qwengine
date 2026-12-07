@@ -38,6 +38,9 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     if (ctx_.dense_bf16 && !ctx_.weights->has_bf16()) {
         throw std::invalid_argument("Forward: dense_bf16 requires BF16 weight copies");
     }
+    if (!ctx_.dense_bf16 && !ctx_.weights->lm_head().codes) {
+        throw std::invalid_argument("Forward: FP8 dense mode requires FP8 weights");
+    }
     if (ctx_.tp_size != 1 && ctx_.tp_size != 2) {
         throw std::invalid_argument("Forward: tp_size must be 1 or 2");
     }
@@ -48,7 +51,7 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
         check(cudaEventCreateWithFlags(&bg_fork_, cudaEventDisableTiming), "bg fork event");
         check(cudaEventCreateWithFlags(&bg_join_, cudaEventDisableTiming), "bg join event");
     }
-    if (ctx_.aux_stream && !ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8) {
+    if (ctx_.aux_stream && (ctx_.dense_bf16 || ctx_.fp8_path != k::Fp8LinearPath::A8)) {
         check(cudaEventCreateWithFlags(&aux_fork_, cudaEventDisableTiming), "aux fork event");
         check(cudaEventCreateWithFlags(&aux_join_, cudaEventDisableTiming), "aux join event");
     }
@@ -77,7 +80,10 @@ void Forward::join_background(cudaStream_t s) {
 }
 
 cudaStream_t Forward::fork_aux(const StepIo& io, cudaStream_t s) {
-    if (!aux_fork_ || io.pass == Pass::Prefill) return nullptr;
+    if (!aux_fork_ || io.pass == Pass::Prefill ||
+        (ctx_.dense_bf16 && io.T > k::kLinearBf16GemvMaxTokens)) {
+        return nullptr;
+    }
     check(cudaEventRecord(aux_fork_, s), "aux fork");
     check(cudaStreamWaitEvent(ctx_.aux_stream, aux_fork_, 0), "aux fork wait");
     return ctx_.aux_stream;
@@ -117,10 +123,17 @@ void Forward::embed(const StepIo& io, cudaStream_t s) {
 void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
                        const __nv_bfloat16* inject, const Fp8Weight& down, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    if (!ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8 && T <= k::kGrNormDownMaxTokens) {
-        k::gr_norm_down(X, T, hc_norm, inject, down.codes, down.scales, ws.Xn,
-                        inject ? ws.inj : nullptr, ws.r, s);
-        return;
+    if (T <= k::kGrNormDownMaxTokens) {
+        if (ctx_.dense_bf16) {
+            k::gr_norm_down_bf16(X, T, hc_norm, inject, down.bf16, ws.Xn,
+                                 inject ? ws.inj : nullptr, ws.r, s);
+            return;
+        }
+        if (ctx_.fp8_path != k::Fp8LinearPath::A8) {
+            k::gr_norm_down(X, T, hc_norm, inject, down.codes, down.scales, ws.Xn,
+                            inject ? ws.inj : nullptr, ws.r, s);
+            return;
+        }
     }
     k::gr_norm(X, T, hc_norm, inject, ws.Xn, inject ? ws.inj : nullptr, s);
     dense(ws.Xn, T, down, k::linear_silu_quarter(ws.r), s);
@@ -146,7 +159,7 @@ void Forward::lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cud
 
 void Forward::draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s) {
     if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("draft_head: too many rows");
-    if (!ctx_.weights->draft_head().codes) throw std::logic_error("draft_head: no draft vocabulary");
+    if (!ctx_.weights->draft_head().loaded()) throw std::logic_error("draft_head: no draft vocabulary");
     dense(mix, rows, ctx_.weights->draft_head(), k::linear_store_f32(logits), s);
 }
 
@@ -906,7 +919,7 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     }
 
     // ws.dflash_n[0..6] now holds the 7 final normalized mask hidden states.
-    const bool use_short = use_draft_head && ctx_.weights->draft_head().codes != nullptr;
+    const bool use_short = use_draft_head && ctx_.weights->draft_head().loaded();
     const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : ctx_.weights->lm_head().n;
     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
 
@@ -925,6 +938,7 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
 
     StepIo fake_io;
     fake_io.pass           = Pass::Decode;
+    fake_io.T              = S;
     const cudaStream_t aux = fork_aux(fake_io, s);
     auto launch_supp       = [&](cudaStream_t st_s) {
         const Fp8Weight* peer = ctx_.peer_lm_head;

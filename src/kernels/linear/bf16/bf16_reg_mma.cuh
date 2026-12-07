@@ -27,8 +27,9 @@ __device__ __forceinline__ uint4 load_bf16_weight_cs(const __nv_bfloat16* p) {
     return v;
 }
 
-template <int TileTokens, int Warps, class Output, bool PairRows>
-__global__ void __launch_bounds__(Warps * 32, 2)
+template <int TileTokens, int Warps, class Output, bool PairRows,
+          int MinBlocksPerSm = (Warps == 4 && TileTokens == 8 ? 4 : 2)>
+__global__ void __launch_bounds__(Warps * 32, MinBlocksPerSm)
 bf16_reg_mma_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
                     std::int32_t n, std::int32_t k, std::int32_t tokens, Output output) {
     static_assert(TileTokens == 8 || TileTokens == 16);

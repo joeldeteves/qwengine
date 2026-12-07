@@ -29,6 +29,8 @@ struct Fp8Weight {
     const __nv_bfloat16* scales = nullptr;
     const __nv_bfloat16* bf16   = nullptr;
     std::int32_t n = 0, k = 0;
+
+    [[nodiscard]] bool loaded() const noexcept { return codes != nullptr || bf16 != nullptr; }
 };
 
 struct Bf16Weight {

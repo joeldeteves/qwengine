@@ -37,4 +37,9 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   const __nv_bfloat16* down_scales, __nv_bfloat16* Xn, float* inj,
                   __nv_bfloat16* r, cudaStream_t stream);
 
+// BF16 counterpart of gr_norm_down (down_bf16 is BF16 [kGrLowRank][kStreamHidden], 16-byte aligned).
+void gr_norm_down_bf16(const float* X, std::int32_t tokens, const float* hc_norm,
+                       const __nv_bfloat16* inject, const __nv_bfloat16* down_bf16,
+                       __nv_bfloat16* Xn, float* inj, __nv_bfloat16* r, cudaStream_t stream);
+
 }  // namespace qwengine::kernels

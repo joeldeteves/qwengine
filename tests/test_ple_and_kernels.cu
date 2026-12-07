@@ -262,6 +262,126 @@ void test_gr_norm_down_equivalence() {
     }
     require(std::sqrt(g_err / g_ref) < 1e-2, "gr_norm_down CUDA Graph replay mismatch");
     std::cout << "  gr_norm_down all T in {1,2,4,5,8,12,16} (inject/no-inject) + graph replay OK\n";
+
+    // BF16 counterpart: compare fused gr_norm_down_bf16 against unfused gr_norm + linear_bf16.
+    Bf16Weight w_bf16{static_cast<const __nv_bfloat16*>(d_down_bf16.p), dims::kGrLowRank,
+                      dims::kStreamHidden};
+    for (bool with_inj : {true, false}) {
+        for (int T : {1, 2, 4, 5, 8, 12, 16}) {
+            d_r1.fill(0);
+            d_r2.fill(0);
+            d_Xn1.fill(0);
+            d_Xn2.fill(0);
+            d_inj1.fill(0);
+            d_inj2.fill(0);
+
+            const __nv_bfloat16* inj_w =
+                with_inj ? static_cast<const __nv_bfloat16*>(d_inj.p) : nullptr;
+            float* inj_o1 = with_inj ? static_cast<float*>(d_inj1.p) : nullptr;
+            float* inj_o2 = with_inj ? static_cast<float*>(d_inj2.p) : nullptr;
+
+            gr_norm(static_cast<const float*>(d_X.p), T, static_cast<const float*>(d_norm.p),
+                    inj_w, static_cast<__nv_bfloat16*>(d_Xn1.p), inj_o1, nullptr);
+            linear_bf16(static_cast<const __nv_bfloat16*>(d_Xn1.p), T, w_bf16,
+                        linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r1.p)), nullptr, nullptr,
+                        0, nullptr);
+
+            gr_norm_down_bf16(static_cast<const float*>(d_X.p), T,
+                              static_cast<const float*>(d_norm.p), inj_w,
+                              static_cast<const __nv_bfloat16*>(d_down_bf16.p),
+                              static_cast<__nv_bfloat16*>(d_Xn2.p), inj_o2,
+                              static_cast<__nv_bfloat16*>(d_r2.p), nullptr);
+
+            const std::size_t r_elems  = std::size_t(T) * dims::kGrLowRankPadded;
+            const std::size_t xn_elems = std::size_t(T) * dims::kStreamHidden;
+            std::vector<__nv_bfloat16> h_r1(r_elems), h_r2(r_elems);
+            std::vector<__nv_bfloat16> h_xn1(xn_elems), h_xn2(xn_elems);
+            std::vector<float> h_i1(std::size_t(T) * 4), h_i2(std::size_t(T) * 4);
+            CUDA_CHECK(cudaMemcpy(h_r1.data(), d_r1.p, r_elems * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_r2.data(), d_r2.p, r_elems * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_xn1.data(), d_Xn1.p, xn_elems * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_xn2.data(), d_Xn2.p, xn_elems * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+            if (with_inj) {
+                CUDA_CHECK(cudaMemcpy(h_i1.data(), d_inj1.p, h_i1.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_i2.data(), d_inj2.p, h_i2.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost));
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::size_t xn_mismatch = 0;
+            for (std::size_t i = 0; i < xn_elems; ++i) {
+                if (__bfloat16_as_ushort(h_xn1[i]) != __bfloat16_as_ushort(h_xn2[i])) ++xn_mismatch;
+            }
+            double r_err = 0.0, r_ref = 0.0;
+            for (std::size_t i = 0; i < r_elems; ++i) {
+                const double a = __bfloat162float(h_r1[i]);
+                const double b = __bfloat162float(h_r2[i]);
+                r_err += (a - b) * (a - b);
+                r_ref += a * a;
+            }
+            double i_err = 0.0;
+            if (with_inj) {
+                for (std::size_t i = 0; i < h_i1.size(); ++i)
+                    i_err = std::max(i_err, std::fabs(double(h_i1[i] - h_i2[i])));
+            }
+            const double rel = std::sqrt(r_err / r_ref);
+            if (T == 4 && with_inj) {
+                std::cout << "  gr_norm_down_bf16 vs unfused (T=4) rel_rmse=" << rel
+                          << " inj_max_err=" << i_err << " xn_mismatch=" << xn_mismatch << "\n";
+            }
+            require(xn_mismatch == 0, "gr_norm_down_bf16 Xn mismatch");
+            require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down_bf16 equivalence failed");
+        }
+    }
+
+    // CUDA Graph replay check for gr_norm_down_bf16.
+    cudaStream_t bstream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&bstream));
+    cudaGraph_t bgraph = nullptr;
+    cudaGraphExec_t bexec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(bstream, cudaStreamCaptureModeGlobal));
+    for (int rep = 0; rep < 4; ++rep) {
+        gr_norm_down_bf16(static_cast<const float*>(d_X.p), kGraphT,
+                          static_cast<const float*>(d_norm.p),
+                          static_cast<const __nv_bfloat16*>(d_inj.p),
+                          static_cast<const __nv_bfloat16*>(d_down_bf16.p),
+                          static_cast<__nv_bfloat16*>(d_Xn2.p), static_cast<float*>(d_inj2.p),
+                          static_cast<__nv_bfloat16*>(d_r2.p), bstream);
+    }
+    CUDA_CHECK(cudaStreamEndCapture(bstream, &bgraph));
+    CUDA_CHECK(cudaGraphInstantiate(&bexec, bgraph, nullptr, nullptr, 0));
+    for (int i = 0; i < 5; ++i) CUDA_CHECK(cudaGraphLaunch(bexec, bstream));
+    CUDA_CHECK(cudaStreamSynchronize(bstream));
+    CUDA_CHECK(cudaGraphExecDestroy(bexec));
+    CUDA_CHECK(cudaGraphDestroy(bgraph));
+    CUDA_CHECK(cudaStreamDestroy(bstream));
+
+    gr_norm(static_cast<const float*>(d_X.p), kGraphT, static_cast<const float*>(d_norm.p),
+            static_cast<const __nv_bfloat16*>(d_inj.p), static_cast<__nv_bfloat16*>(d_Xn1.p),
+            static_cast<float*>(d_inj1.p), nullptr);
+    linear_bf16(static_cast<const __nv_bfloat16*>(d_Xn1.p), kGraphT, w_bf16,
+                linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r1.p)), nullptr, nullptr, 0,
+                nullptr);
+    CUDA_CHECK(cudaMemcpy(g_r1.data(), d_r1.p, g_r1.size() * sizeof(__nv_bfloat16),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(g_r2.data(), d_r2.p, g_r2.size() * sizeof(__nv_bfloat16),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    double bg_err = 0.0, bg_ref = 0.0;
+    for (std::size_t i = 0; i < g_r1.size(); ++i) {
+        const double a = __bfloat162float(g_r1[i]);
+        const double b = __bfloat162float(g_r2[i]);
+        bg_err += (a - b) * (a - b);
+        bg_ref += a * a;
+    }
+    require(std::sqrt(bg_err / bg_ref) < 1e-2, "gr_norm_down_bf16 CUDA Graph replay mismatch");
+    std::cout
+        << "  gr_norm_down_bf16 all T in {1,2,4,5,8,12,16} (inject/no-inject) + graph replay OK\n";
 }
 
 void test_fp8_reg_mma_epilogues() {

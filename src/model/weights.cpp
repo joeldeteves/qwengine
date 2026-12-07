@@ -246,10 +246,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         it.k            = k;
         it.srcs         = std::move(srcs);
         it.grup_permute = grup;
-        it.data_off     = b.alloc_dense(std::uint64_t(n) * std::uint64_t(k));
-        it.scale_off    = b.alloc_dense(std::uint64_t(n) * sizeof(__nv_bfloat16));
         if (options.dense_bf16) {
             it.bf16_off = b.alloc_bf16(std::uint64_t(n) * std::uint64_t(k) * sizeof(__nv_bfloat16));
+        } else {
+            it.data_off  = b.alloc_dense(std::uint64_t(n) * std::uint64_t(k));
+            it.scale_off = b.alloc_dense(std::uint64_t(n) * sizeof(__nv_bfloat16));
         }
         it.target_ptr = dst;
         plan.push_back(std::move(it));
@@ -456,7 +457,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     constexpr std::int32_t kMaxChunkRows = 32768;
     constexpr std::size_t kStageElems =
         std::size_t(kMaxChunkRows) * std::size_t(kHidden);  // 128 MiB BF16
-    DeviceBuffer d_stage(kStageElems * sizeof(__nv_bfloat16));
+    DeviceBuffer d_stage;
+    if (!options.dense_bf16) d_stage = DeviceBuffer(kStageElems * sizeof(__nv_bfloat16));
     PinnedHostBuffer h_stage(kStageElems * sizeof(__nv_bfloat16));
     std::vector<std::uint16_t> tmp_host;
     std::vector<float> tmp_f32;
@@ -467,8 +469,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     for (const auto& it : plan) {
         if (it.kind == DenseKind::Fp8Row) {
             auto* dst   = static_cast<Fp8Weight*>(it.target_ptr);
-            dst->codes  = d_base + it.data_off;
-            dst->scales = reinterpret_cast<const __nv_bfloat16*>(d_base + it.scale_off);
+            dst->codes  = options.dense_bf16 ? nullptr : (d_base + it.data_off);
+            dst->scales = options.dense_bf16
+                              ? nullptr
+                              : reinterpret_cast<const __nv_bfloat16*>(d_base + it.scale_off);
             dst->bf16   = options.dense_bf16
                               ? reinterpret_cast<const __nv_bfloat16*>(d16_base + it.bf16_off)
                               : nullptr;
@@ -502,18 +506,20 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     std::size_t(rows) * std::size_t(it.k) * sizeof(std::uint16_t);
                 std::memcpy(h_stage.data(), tmp_host.data() + std::size_t(r0) * std::size_t(it.k),
                             nb);
-                CUDA_CHECK(
-                    cudaMemcpyAsync(d_stage.p, h_stage.data(), nb, cudaMemcpyHostToDevice, stream));
-                h2d_bytes += nb;
                 if (options.dense_bf16) {
                     CUDA_CHECK(cudaMemcpyAsync(
-                        d16_base + it.bf16_off + std::size_t(r0) * std::size_t(it.k) * 2, d_stage.p,
-                        nb, cudaMemcpyDeviceToDevice, stream));
+                        d16_base + it.bf16_off + std::size_t(r0) * std::size_t(it.k) * 2,
+                        h_stage.data(), nb, cudaMemcpyHostToDevice, stream));
+                    h2d_bytes += nb;
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(d_stage.p, h_stage.data(), nb,
+                                               cudaMemcpyHostToDevice, stream));
+                    h2d_bytes += nb;
+                    kernels::quantize_bf16_to_fp8_row(
+                        static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
+                        d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
+                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + r0, stream);
                 }
-                kernels::quantize_bf16_to_fp8_row(
-                    static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
-                    d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
-                    reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + r0, stream);
                 CUDA_CHECK(cudaStreamSynchronize(stream));
             }
         } else if (it.kind == DenseKind::Bf16) {
@@ -994,23 +1000,26 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
     const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
     const Fp8Weight* lo     = (lm_head_peer && peer_is_lo) ? lm_head_peer : &lm_head_;
     const Fp8Weight* hi     = (lm_head_peer && peer_is_lo) ? &lm_head_ : lm_head_peer;
+    const bool has_fp8      = lo->codes != nullptr && (!hi || hi->codes != nullptr);
     const bool has_bf16     = lo->bf16 != nullptr && (!hi || hi->bf16 != nullptr);
-    const std::uint64_t cb  = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
-    const std::uint64_t sb  = align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));
+    const std::uint64_t cb  = has_fp8 ? align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden)) : 0;
+    const std::uint64_t sb  = has_fp8 ? align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16)) : 0;
     const std::uint64_t vb  = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
     const std::uint64_t bb =
         has_bf16 ? align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden) * sizeof(__nv_bfloat16))
                  : 0;
     draft_       = DeviceBuffer(cb + sb + vb + bb);
     auto* base   = static_cast<std::uint8_t*>(draft_.p);
-    auto* codes  = base;
-    auto* scales = reinterpret_cast<__nv_bfloat16*>(base + cb);
+    auto* codes  = has_fp8 ? base : nullptr;
+    auto* scales = has_fp8 ? reinterpret_cast<__nv_bfloat16*>(base + cb) : nullptr;
     auto* d_voc  = reinterpret_cast<std::int32_t*>(base + cb + sb);
     auto* bf16_p = has_bf16 ? reinterpret_cast<__nv_bfloat16*>(base + cb + sb + vb) : nullptr;
     CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
-    gather_fp8_rows(lo->codes, lo->scales, d_voc, rows, kHidden, codes, scales, stream,
-                    hi ? hi->codes : nullptr, hi ? hi->scales : nullptr, lo->n);
+    if (has_fp8) {
+        gather_fp8_rows(lo->codes, lo->scales, d_voc, rows, kHidden, codes, scales, stream,
+                        hi ? hi->codes : nullptr, hi ? hi->scales : nullptr, lo->n);
+    }
     if (has_bf16) {
         gather_bf16_rows(lo->bf16, d_voc, rows, kHidden, bf16_p, stream, hi ? hi->bf16 : nullptr,
                          lo->n);

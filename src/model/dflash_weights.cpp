@@ -206,10 +206,11 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         it.k         = k;
         it.shard     = shard;
         it.srcs      = std::move(srcs);
-        it.code_off  = alloc_fp8(std::uint64_t(n) * std::uint64_t(k));
-        it.scale_off = alloc_fp8(std::uint64_t(n) * sizeof(__nv_bfloat16));
         if (dense_bf16) {
             it.bf16_off = alloc_bf16(std::uint64_t(n) * std::uint64_t(k) * sizeof(__nv_bfloat16));
+        } else {
+            it.code_off  = alloc_fp8(std::uint64_t(n) * std::uint64_t(k));
+            it.scale_off = alloc_fp8(std::uint64_t(n) * sizeof(__nv_bfloat16));
         }
         it.fp8_dst = dst;
         plan.push_back(std::move(it));
@@ -276,8 +277,8 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
                      "candidate_selector.successor_codebook");
     }
 
-    w.fp8_  = DeviceBuffer(fp8_cur);
-    w.bf16_ = DeviceBuffer(bf16_cur);
+    if (fp8_cur > 0) w.fp8_ = DeviceBuffer(fp8_cur);
+    if (bf16_cur > 0) w.bf16_ = DeviceBuffer(bf16_cur);
     auto* fp8_base  = static_cast<std::uint8_t*>(w.fp8_.p);
     auto* bf16_base = static_cast<std::uint8_t*>(w.bf16_.p);
 
@@ -286,7 +287,8 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         max_elems = std::max<std::size_t>(max_elems, std::size_t(it.n) * std::size_t(it.k));
     }
     PinnedHostBuffer h_stage(max_elems * sizeof(std::uint16_t));
-    DeviceBuffer d_stage(max_elems * sizeof(std::uint16_t));
+    DeviceBuffer d_stage;
+    if (!dense_bf16) d_stage = DeviceBuffer(max_elems * sizeof(std::uint16_t));
     std::vector<std::uint16_t> col_tmp;
 
     for (const auto& it : plan) {
@@ -296,17 +298,24 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         read_bf16_plan_item(sf, it, tp, rank, h_ptr, col_tmp, w.bytes_read_);
 
         if (it.is_fp8) {
-            auto* d_src = dense_bf16 ? reinterpret_cast<__nv_bfloat16*>(bf16_base + it.bf16_off)
-                                     : static_cast<__nv_bfloat16*>(d_stage.p);
-            CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
-            auto* codes  = fp8_base + it.code_off;
-            auto* scales = reinterpret_cast<__nv_bfloat16*>(fp8_base + it.scale_off);
-            kernels::quantize_bf16_to_fp8_row(d_src, it.n, it.k, codes, scales, stream);
-            it.fp8_dst->codes  = codes;
-            it.fp8_dst->scales = scales;
-            it.fp8_dst->bf16   = dense_bf16 ? d_src : nullptr;
-            it.fp8_dst->n      = it.n;
-            it.fp8_dst->k      = it.k;
+            if (dense_bf16) {
+                auto* d_src = reinterpret_cast<__nv_bfloat16*>(bf16_base + it.bf16_off);
+                CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
+                it.fp8_dst->codes  = nullptr;
+                it.fp8_dst->scales = nullptr;
+                it.fp8_dst->bf16   = d_src;
+            } else {
+                auto* d_src  = static_cast<__nv_bfloat16*>(d_stage.p);
+                auto* codes  = fp8_base + it.code_off;
+                auto* scales = reinterpret_cast<__nv_bfloat16*>(fp8_base + it.scale_off);
+                CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
+                kernels::quantize_bf16_to_fp8_row(d_src, it.n, it.k, codes, scales, stream);
+                it.fp8_dst->codes  = codes;
+                it.fp8_dst->scales = scales;
+                it.fp8_dst->bf16   = nullptr;
+            }
+            it.fp8_dst->n = it.n;
+            it.fp8_dst->k = it.k;
         } else {
             auto* d_dst = reinterpret_cast<__nv_bfloat16*>(bf16_base + it.bf16_off);
             CUDA_CHECK(cudaMemcpyAsync(d_dst, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
@@ -322,13 +331,14 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
 
     // Bind zero-copy kv_proj slice (rows q_dim .. q_dim + 2*kv_dim - 1 of qkv_proj).
     for (int l = 0; l < kernels::kDflashLayers; ++l) {
-        auto& L             = w.layers_[std::size_t(l)];
-        L.kv_proj.codes     = L.qkv_proj.codes + std::size_t(q_dim) * std::size_t(H);
-        L.kv_proj.scales    = L.qkv_proj.scales + q_dim;
-        L.kv_proj.bf16      = L.qkv_proj.bf16 ? (L.qkv_proj.bf16 + std::size_t(q_dim) * std::size_t(H))
-                                              : nullptr;
-        L.kv_proj.n         = 2 * kv_dim;
-        L.kv_proj.k         = H;
+        auto& L          = w.layers_[std::size_t(l)];
+        L.kv_proj.codes  = L.qkv_proj.codes ? (L.qkv_proj.codes + std::size_t(q_dim) * std::size_t(H))
+                                            : nullptr;
+        L.kv_proj.scales = L.qkv_proj.scales ? (L.qkv_proj.scales + q_dim) : nullptr;
+        L.kv_proj.bf16   = L.qkv_proj.bf16 ? (L.qkv_proj.bf16 + std::size_t(q_dim) * std::size_t(H))
+                                           : nullptr;
+        L.kv_proj.n      = 2 * kv_dim;
+        L.kv_proj.k      = H;
     }
 
     const double secs =

@@ -147,6 +147,14 @@ __device__ __forceinline__ uint2 load_codes_cg(const std::uint8_t* p) {
     return v;
 }
 
+__device__ __forceinline__ uint4 load_bf16_cg(const __nv_bfloat16* p) {
+    uint4 v;
+    asm volatile("ld.global.cg.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 // E4M3 x8 (little-endian bytes) -> FP32, exact.
 __device__ __forceinline__ void decode_e4m3x8(uint2 q, float (&w)[kFuseValues]) {
     const std::uint32_t words[2] = {q.x, q.y};
@@ -157,6 +165,15 @@ __device__ __forceinline__ void decode_e4m3x8(uint2 q, float (&w)[kFuseValues]) 
         hi.__x = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
         const float2 a = static_cast<float2>(lo), b = static_cast<float2>(hi);
         w[4 * i] = a.x, w[4 * i + 1] = a.y, w[4 * i + 2] = b.x, w[4 * i + 3] = b.y;
+    }
+}
+
+__device__ __forceinline__ void decode_bf16x8(uint4 q, float (&w)[kFuseValues]) {
+    const std::uint32_t words[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = bf16x2_bits_to_float2(words[i]);
+        w[2 * i] = f.x, w[2 * i + 1] = f.y;
     }
 }
 
@@ -190,11 +207,13 @@ __device__ __forceinline__ float dot8(const float (&w)[kFuseValues], const uint4
 
 // Cluster rank s = stream s. Warp w / lane l own the eight values at s*2560 + w*256 + l*8 of every
 // row; every lane keeps the FuseRows rows' code packs in registers for all tokens.
-template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk < kFuseChunk)>
+template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk < kFuseChunk),
+          bool DownBf16 = false>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(kFuseThreads)
 gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __restrict__ hc_norm,
                     const __nv_bfloat16* __restrict__ inject, const std::uint8_t* __restrict__ codes,
-                    const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ xn,
+                    const __nv_bfloat16* __restrict__ scales,
+                    const __nv_bfloat16* __restrict__ down_bf16, __nv_bfloat16* __restrict__ xn,
                     float* __restrict__ inj, __nv_bfloat16* __restrict__ r) {
     if constexpr (Exact) tokens = Chunk;
     cg::cluster_group cluster = cg::this_cluster();
@@ -219,10 +238,17 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
     // Weights first: they do not depend on X (and are requested before pdl_wait()), as are the
     // inject rows (cluster 0) and the row scales of the epilogue (rank 0, thread i < FuseRows *
     // tokens finishes row i / tokens).
-    uint2 wq[FuseRows];
+    using WPack = std::conditional_t<DownBf16, uint4, uint2>;
+    WPack wq[FuseRows];
 #pragma unroll
-    for (int j = 0; j < FuseRows; ++j)
-        wq[j] = load_codes_cg(codes + static_cast<std::int64_t>(group * FuseRows + j) * kWidth + k0);
+    for (int j = 0; j < FuseRows; ++j) {
+        const std::int64_t off = static_cast<std::int64_t>(group * FuseRows + j) * kWidth + k0;
+        if constexpr (DownBf16) {
+            wq[j] = load_bf16_cg(down_bf16 + off);
+        } else {
+            wq[j] = load_codes_cg(codes + off);
+        }
+    }
     float h[kFuseValues];
     load_f32x8(hc_norm + k0, h);
     uint4 iw[4] = {};
@@ -231,8 +257,11 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
         for (int q = 0; q < 4; ++q) iw[q] = load_vec<uint4>(inject + static_cast<std::int64_t>(q) * kWidth + k0);
     }
     static_assert(FuseRows * kFuseMaxTokens <= kFuseThreads, "one epilogue item per thread");
-    const float row_scale = __bfloat162float(
-        scales[group * FuseRows + min(static_cast<int>(threadIdx.x) / tokens, FuseRows - 1)]);
+    const float row_scale =
+        DownBf16
+            ? 1.f
+            : __bfloat162float(
+                  scales[group * FuseRows + min(static_cast<int>(threadIdx.x) / tokens, FuseRows - 1)]);
     pdl_wait();
     // Trigger gr_up right after our predecessor finishes so gr_up prefetches over Pass 1+2 without
     // 3-way co-scheduling against moe_down / outproj.
@@ -335,7 +364,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
 #pragma unroll
         for (int j = 0; j < FuseRows; ++j) {
             float w[kFuseValues];
-            decode_e4m3x8(wq[j], w);
+            if constexpr (DownBf16) { decode_bf16x8(wq[j], w); } else { decode_e4m3x8(wq[j], w); }
             float a[Chunk];
 #pragma unroll
             for (int u = 0; u < Chunk; ++u) a[u] = dot8(w, xb[u]);
@@ -405,7 +434,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
 #pragma unroll
         for (int j = 0; j < FuseRows; ++j) {
             float w[kFuseValues];
-            decode_e4m3x8(wq[j], w);
+            if constexpr (DownBf16) { decode_bf16x8(wq[j], w); } else { decode_e4m3x8(wq[j], w); }
             float a[Chunk];
 #pragma unroll
             for (int u = 0; u < Chunk; ++u) a[u] = dot8_f32(w, xv[u]);
@@ -511,7 +540,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
 #pragma unroll
             for (int j = 0; j < FuseRows; ++j) {
                 float w[kFuseValues];
-                decode_e4m3x8(wq[j], w);
+                if constexpr (DownBf16) { decode_bf16x8(wq[j], w); } else { decode_e4m3x8(wq[j], w); }
                 float a[Chunk];
 #pragma unroll
                 for (int u = 0; u < Chunk; ++u) a[u] = dot8(w, xb[u]);
@@ -665,12 +694,13 @@ gr_norm_only_ampere_kernel(const float* __restrict__ x, const float* __restrict_
               make_uint4(pk[0], pk[1], pk[2], pk[3]));
 }
 
-template <bool Inject, int TokenChunks>
+template <bool Inject, int TokenChunks, bool DownBf16 = false>
 __global__ void __launch_bounds__(kAmpMmaThreads, 4)
 gr_down_inject_mma_ampere_kernel(const __nv_bfloat16* __restrict__ xn, int tokens,
                                  const __nv_bfloat16* __restrict__ inject,
                                  const std::uint8_t* __restrict__ codes,
                                  const __nv_bfloat16* __restrict__ scales,
+                                 const __nv_bfloat16* __restrict__ down_bf16,
                                  float* __restrict__ inj, __nv_bfloat16* __restrict__ r) {
     static_assert(TokenChunks == 1 || TokenChunks == 2);
     const int n_tile  = static_cast<int>(blockIdx.x);
@@ -685,8 +715,12 @@ gr_down_inject_mma_ampere_kernel(const __nv_bfloat16* __restrict__ xn, int token
     const int k_start = k_split * kAmpKPerSplit + warp * kAmpKPerWarpStep + l * 16;
     const int k_end   = (k_split + 1) * kAmpKPerSplit;
 
-    const std::uint8_t* w_lo   = codes + static_cast<std::int64_t>(n_tile * 16 + g) * kWidth;
-    const std::uint8_t* w_hi   = codes + static_cast<std::int64_t>(n_tile * 16 + g + 8) * kWidth;
+    const std::int64_t row_lo_off = static_cast<std::int64_t>(n_tile * 16 + g) * kWidth;
+    const std::int64_t row_hi_off = static_cast<std::int64_t>(n_tile * 16 + g + 8) * kWidth;
+    const std::uint8_t* w_lo      = DownBf16 ? nullptr : (codes + row_lo_off);
+    const std::uint8_t* w_hi      = DownBf16 ? nullptr : (codes + row_hi_off);
+    const __nv_bfloat16* wb_lo    = DownBf16 ? (down_bf16 + row_lo_off) : nullptr;
+    const __nv_bfloat16* wb_hi    = DownBf16 ? (down_bf16 + row_hi_off) : nullptr;
     const __nv_bfloat16* iw_lo = (is_inj && g < 4) ? (inject + static_cast<std::int64_t>(g) * kWidth) : nullptr;
 
     const __nv_bfloat16* x_tok[TokenChunks];
@@ -726,6 +760,29 @@ gr_down_inject_mma_ampere_kernel(const __nv_bfloat16* __restrict__ xn, int token
                 const std::uint32_t a2 = aw[2 * s + 1];
                 const std::uint32_t a1 = 0u;
                 const std::uint32_t a3 = 0u;
+#pragma unroll
+                for (int c = 0; c < TokenChunks; ++c) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0[c]), "+f"(d1[c]), "+f"(d2[c]), "+f"(d3[c])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bx[c][2 * s]),
+                          "r"(bx[c][2 * s + 1]));
+                }
+            }
+        } else if constexpr (DownBf16) {
+            const uint4 lo0 = load_u4_cs(wb_lo + k);
+            const uint4 lo1 = load_u4_cs(wb_lo + k + 8);
+            const uint4 hi0 = load_u4_cs(wb_hi + k);
+            const uint4 hi1 = load_u4_cs(wb_hi + k + 8);
+            const std::uint32_t alo[8] = {lo0.x, lo0.y, lo0.z, lo0.w, lo1.x, lo1.y, lo1.z, lo1.w};
+            const std::uint32_t ahi[8] = {hi0.x, hi0.y, hi0.z, hi0.w, hi1.x, hi1.y, hi1.z, hi1.w};
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const std::uint32_t a0 = alo[2 * s];
+                const std::uint32_t a1 = ahi[2 * s];
+                const std::uint32_t a2 = alo[2 * s + 1];
+                const std::uint32_t a3 = ahi[2 * s + 1];
 #pragma unroll
                 for (int c = 0; c < TokenChunks; ++c) {
                     asm volatile(
@@ -811,26 +868,27 @@ gr_down_inject_mma_ampere_kernel(const __nv_bfloat16* __restrict__ xn, int token
                 inj[static_cast<std::int64_t>(tt) * kStreams + rr] = 2.f * sigmoid(sum * 0.25f);
             } else {
                 const int row = n_tile * 16 + rr;
-                const float v = sum * __bfloat162float(scales[row]);
+                const float v = DownBf16 ? sum : (sum * __bfloat162float(scales[row]));
                 r[static_cast<std::int64_t>(tt) * kRLd + row] = __float2bfloat16_rn(silu(v * 0.25f));
             }
         }
     }
 }
 
-template <bool Inject>
+template <bool Inject, bool DownBf16 = false>
 void dispatch_norm_down_ampere(const float* X, std::int32_t tokens, const float* hc_norm,
                                const __nv_bfloat16* inject, const std::uint8_t* codes,
-                               const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj,
-                               __nv_bfloat16* r, cudaStream_t stream) {
+                               const __nv_bfloat16* scales, const __nv_bfloat16* down_bf16,
+                               __nv_bfloat16* Xn, float* inj, __nv_bfloat16* r,
+                               cudaStream_t stream) {
     gr_norm_only_ampere_kernel<<<kStreams * tokens, kThreads, 0, stream>>>(X, hc_norm, Xn);
     const dim3 grid(Inject ? (kAmpNTiles + 1) : kAmpNTiles, kAmpSplitK);
     if (tokens <= 8) {
-        gr_down_inject_mma_ampere_kernel<Inject, 1><<<grid, kAmpMmaThreads, 0, stream>>>(
-            Xn, int(tokens), inject, codes, scales, inj, r);
+        gr_down_inject_mma_ampere_kernel<Inject, 1, DownBf16><<<grid, kAmpMmaThreads, 0, stream>>>(
+            Xn, int(tokens), inject, codes, scales, down_bf16, inj, r);
     } else {
-        gr_down_inject_mma_ampere_kernel<Inject, 2><<<grid, kAmpMmaThreads, 0, stream>>>(
-            Xn, int(tokens), inject, codes, scales, inj, r);
+        gr_down_inject_mma_ampere_kernel<Inject, 2, DownBf16><<<grid, kAmpMmaThreads, 0, stream>>>(
+            Xn, int(tokens), inject, codes, scales, down_bf16, inj, r);
     }
 }
 #endif // QWENGINE_MIN_ARCH >= 90
@@ -859,49 +917,50 @@ void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm,
 
 #if !defined(QWENGINE_MIN_ARCH) || QWENGINE_MIN_ARCH >= 90
 namespace {
-template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk < kFuseChunk)>
+template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk < kFuseChunk),
+          bool DownBf16 = false>
 void launch_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                       const __nv_bfloat16* inject, const std::uint8_t* codes,
-                      const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj, __nv_bfloat16* r,
-                      cudaStream_t stream) {
+                      const __nv_bfloat16* scales, const __nv_bfloat16* down_bf16,
+                      __nv_bfloat16* Xn, float* inj, __nv_bfloat16* r, cudaStream_t stream) {
     constexpr int kClusters = kDownRows / FuseRows;
-    CUDA_CHECK(pdl_launch(gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact>, dim3(kClusters * 4),
-                          dim3(kFuseThreads), 0, stream, X, int(tokens), hc_norm, inject, codes,
-                          scales, Xn, inj, r));
+    CUDA_CHECK(pdl_launch(gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact, DownBf16>,
+                          dim3(kClusters * 4), dim3(kFuseThreads), 0, stream, X, int(tokens),
+                          hc_norm, inject, codes, scales, down_bf16, Xn, inj, r));
 }
 
-template <bool Inject>
+template <bool Inject, bool DownBf16 = false>
 void dispatch_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                         const __nv_bfloat16* inject, const std::uint8_t* codes,
-                        const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj,
-                        __nv_bfloat16* r, cudaStream_t stream) {
+                        const __nv_bfloat16* scales, const __nv_bfloat16* down_bf16,
+                        __nv_bfloat16* Xn, float* inj, __nv_bfloat16* r, cudaStream_t stream) {
     if (tokens == 1) {
-        launch_norm_down<Inject, 1, 4, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                             stream);
+        launch_norm_down<Inject, 1, 4, true, DownBf16>(X, tokens, hc_norm, inject, codes, scales,
+                                                       down_bf16, Xn, inj, r, stream);
     } else if (tokens == 2) {
-        launch_norm_down<Inject, 2, 4, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                             stream);
+        launch_norm_down<Inject, 2, 4, true, DownBf16>(X, tokens, hc_norm, inject, codes, scales,
+                                                       down_bf16, Xn, inj, r, stream);
     } else if (tokens == 3) {
-        launch_norm_down<Inject, 3, 8, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                             stream);
+        launch_norm_down<Inject, 3, 8, true, DownBf16>(X, tokens, hc_norm, inject, codes, scales,
+                                                       down_bf16, Xn, inj, r, stream);
     } else if (tokens == 4) {
-        launch_norm_down<Inject, 4, 8, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                             stream);
+        launch_norm_down<Inject, 4, 8, true, DownBf16>(X, tokens, hc_norm, inject, codes, scales,
+                                                       down_bf16, Xn, inj, r, stream);
     } else if (tokens == 5) {
-        launch_norm_down<Inject, 5, 8, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                             stream);
+        launch_norm_down<Inject, 5, 8, true, DownBf16>(X, tokens, hc_norm, inject, codes, scales,
+                                                       down_bf16, Xn, inj, r, stream);
     } else if (tokens == 6) {
-        launch_norm_down<Inject, 6, 8, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                             stream);
+        launch_norm_down<Inject, 6, 8, true, DownBf16>(X, tokens, hc_norm, inject, codes, scales,
+                                                       down_bf16, Xn, inj, r, stream);
     } else if (tokens == 7) {
-        launch_norm_down<Inject, 7, 8, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                             stream);
+        launch_norm_down<Inject, 7, 8, true, DownBf16>(X, tokens, hc_norm, inject, codes, scales,
+                                                       down_bf16, Xn, inj, r, stream);
     } else if (tokens == 8) {
-        launch_norm_down<Inject, 8, 8, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                             stream);
+        launch_norm_down<Inject, 8, 8, true, DownBf16>(X, tokens, hc_norm, inject, codes, scales,
+                                                       down_bf16, Xn, inj, r, stream);
     } else {
-        launch_norm_down<Inject, kFuseChunk, 8, false>(X, tokens, hc_norm, inject, codes, scales,
-                                                       Xn, inj, r, stream);
+        launch_norm_down<Inject, kFuseChunk, 8, false, DownBf16>(
+            X, tokens, hc_norm, inject, codes, scales, down_bf16, Xn, inj, r, stream);
     }
 }
 } // namespace
@@ -923,20 +982,54 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
     }
 #if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
     if (inject != nullptr) {
-        dispatch_norm_down_ampere<true>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn,
-                                        inj, r, stream);
+        dispatch_norm_down_ampere<true, false>(X, tokens, hc_norm, inject, down_codes, down_scales,
+                                               nullptr, Xn, inj, r, stream);
     } else {
-        dispatch_norm_down_ampere<false>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn,
-                                         nullptr, r, stream);
+        dispatch_norm_down_ampere<false, false>(X, tokens, hc_norm, nullptr, down_codes,
+                                                down_scales, nullptr, Xn, nullptr, r, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 #else
     if (inject != nullptr) {
-        dispatch_norm_down<true>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn, inj, r,
-                                 stream);
+        dispatch_norm_down<true, false>(X, tokens, hc_norm, inject, down_codes, down_scales,
+                                        nullptr, Xn, inj, r, stream);
     } else {
-        dispatch_norm_down<false>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn,
-                                  nullptr, r, stream);
+        dispatch_norm_down<false, false>(X, tokens, hc_norm, nullptr, down_codes, down_scales,
+                                         nullptr, Xn, nullptr, r, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+#endif
+}
+
+void gr_norm_down_bf16(const float* X, std::int32_t tokens, const float* hc_norm,
+                       const __nv_bfloat16* inject, const __nv_bfloat16* down_bf16,
+                       __nv_bfloat16* Xn, float* inj, __nv_bfloat16* r, cudaStream_t stream) {
+    if (tokens <= 0 || tokens > kGrNormDownMaxTokens)
+        throw std::invalid_argument("gr_norm_down_bf16: tokens must be in [1, 16]");
+    if (X == nullptr || hc_norm == nullptr || Xn == nullptr || down_bf16 == nullptr ||
+        r == nullptr || (inject != nullptr && inj == nullptr)) {
+        throw std::invalid_argument("gr_norm_down_bf16: null pointer");
+    }
+    if (!aligned16(X) || !aligned16(hc_norm) || !aligned16(Xn) || !aligned16(down_bf16) ||
+        (inject != nullptr && (!aligned16(inject) || !aligned16(inj)))) {
+        throw std::invalid_argument("gr_norm_down_bf16: pointers must be 16-byte aligned");
+    }
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    if (inject != nullptr) {
+        dispatch_norm_down_ampere<true, true>(X, tokens, hc_norm, inject, nullptr, nullptr,
+                                              down_bf16, Xn, inj, r, stream);
+    } else {
+        dispatch_norm_down_ampere<false, true>(X, tokens, hc_norm, nullptr, nullptr, nullptr,
+                                               down_bf16, Xn, nullptr, r, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+#else
+    if (inject != nullptr) {
+        dispatch_norm_down<true, true>(X, tokens, hc_norm, inject, nullptr, nullptr, down_bf16, Xn,
+                                       inj, r, stream);
+    } else {
+        dispatch_norm_down<false, true>(X, tokens, hc_norm, nullptr, nullptr, nullptr, down_bf16,
+                                        Xn, nullptr, r, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 #endif

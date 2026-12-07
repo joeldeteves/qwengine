@@ -290,7 +290,7 @@ void StepRunner::draft_tokens(int32_t rows, const int32_t* positions, int32_t ov
     Forward& fwd          = rt_.forward(0);
     Workspace& ws         = rt_.ws(0);
     const ModelWeights& w = rt_.weights(0);
-    const bool head       = w.draft_head().codes != nullptr;
+    const bool head       = w.draft_head().loaded();
     const int32_t n       = head ? w.draft_head().n : dims::kVocab;
     if (head) {
         fwd.draft_head(ws.mix, rows, ws.logits, s);
@@ -313,7 +313,7 @@ void StepRunner::draft_and_advance(const int32_t* position, int32_t slot,
     Forward& fwd          = rt_.forward(0);
     Workspace& ws         = rt_.ws(0);
     const ModelWeights& w = rt_.weights(0);
-    const bool head       = w.draft_head().codes != nullptr;
+    const bool head       = w.draft_head().loaded();
     const int32_t n       = head ? w.draft_head().n : dims::kVocab;
     if (head) {
         fwd.draft_head(ws.mix, 1, ws.logits, s);

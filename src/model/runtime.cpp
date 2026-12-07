@@ -190,8 +190,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 dflash_supp_stage_ = std::make_unique<PinnedHostBuffer>(
                     sizeof(int32_t) * (kernels::kDflashMaxSupplement + 4));
             }
-            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
-                         double(vocab.size()) * dims::kHidden / double(1 << 20),
+            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB {}){}", vocab.size(),
+                         double(vocab.size()) * dims::kHidden * (options_.dense_bf16 ? 2.0 : 1.0) /
+                             double(1 << 20),
+                         options_.dense_bf16 ? "bf16" : "fp8",
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 

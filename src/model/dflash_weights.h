@@ -74,7 +74,7 @@ public:
     DFlashWeights(DFlashWeights&&) noexcept            = default;
     DFlashWeights& operator=(DFlashWeights&&) noexcept = default;
 
-    [[nodiscard]] bool loaded() const noexcept { return fc_.codes != nullptr; }
+    [[nodiscard]] bool loaded() const noexcept { return fc_.loaded(); }
     [[nodiscard]] int tp() const noexcept { return tp_; }
     [[nodiscard]] int rank() const noexcept { return rank_; }
     [[nodiscard]] const DFlashConfig& config() const noexcept { return cfg_; }
