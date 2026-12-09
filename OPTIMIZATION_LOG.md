@@ -477,3 +477,31 @@ Pre-Tree-MTP rollback snapshot recording the verified A/B baseline of `cyankiwi/
 - Math prompt 1 (`67` rounds): pos0 **`97.0%`** (`65/67`), pos1 **`94.0%`** (`63/67`), pos2 **`85.1%`** (`57/67`), pos3+ `0` (capped).
 - Math prompt 2 (`138` rounds): pos0 **`92.0%`** (`127/138`), pos1 **`80.4%`** (`111/138`), pos2 **`68.1%`** (`94/138`), pos3+ `0` (capped).
 - `Loop4-HC T=3` (`201` rounds): pos0 **`73.6%`** (`148/201`), pos1 **`48.3%`** (`97/201`), pos2 **`32.3%`** (`65/201`), pos3+ `0` (capped).
+
+---
+
+## Full Cracked Tree-MTP (`--spec mtp-tree`) + Rank-0 Unsharded MTP + Configurable `--mtp-drafts 1..7`
+
+Implemented lossless, CUDA-graph-capturable dynamic tree speculative decoding for `cyankiwi/Qwen4-35B-A3B-QAT-HAWQ` on `llamatron` (`2 × NVIDIA RTX A6000`, `sm_86`, TP=2, `--kv bf16 --dense fp8`):
+
+- **Phase 0 (`--mtp-drafts 1..7`):** Replaced hardcoded `kMtpDrafts = 3` ceiling with configurable linear MTP drafts (`1..7`). Calibration on `coding-chat` TP=2: `k=3` `449.25 tok/s` (`2.23 a/r`), `k=5` `477.34 tok/s` (`2.94 a/r`), `k=6` `481.73 tok/s` (`3.27 a/r`), `k=7` `462.46 tok/s` (`3.34 a/r`).
+- **Phase 1 (Rank-0 Unsharded MTP):** Loaded `w.mtp_` unsharded (`tp=1`) on Rank 0 only (`0.42 GiB` on GPU 0, `0.00 GiB` on GPU 1), eliminating all TP=2 AllReduce/P2P barriers during MTP drafting. `Loop4-HC T=3` (`k=5`): `278.91 tok/s` (`3.13 a/r`) / `190.41 tok/s`.
+- **Phase 2 (Tree-Verify Kernels + Bit-Exact Fold):**
+  - `TreeSpecDev` (`src/core/tree_spec.h`, `kTreeMaxNodes = 16`, `uint32_t ancestor_mask`) in `StepInDev` / `StepOutDev`.
+  - **GDN TreeWY** (`gdn_conv_record_tree`, `gdn_recurrent_record_tree`, `gdn_fold(..., winning_path)`): reads `S_0` once, solves `16×16` tree WY transform, folds only `winning_path`.
+  - **PLE Tree** (`PleStore::gather_tree_tokens`, `ple_mix_tree`, `ple_fold(..., winning_path)`): parent-chain n-grams and dilated `-9,-6,-3,0` taps.
+  - **QSA Tree + Compact** (`QsaRopeView::tree`, `qsa_kv_compact_tree` BF16/K8V8/K8V4, `indexer_prepare_tree`, `indexer_fold_tree`, `make_key_list_tree`): exact `pos + depth[t]` RoPE, `ancestor_mask` attention, and winning-path KV/indexer compaction.
+  - **Lossless Tree Verify** (`sampling_adjusted_logit_tree`, `speculative_tree_walk_greedy`, `speculative_tree_walk_sample`, fused `step_greedy_verify_accept[_tp2]`): exact greedy tree walk + sequential sibling residual rejection sampling with per-node ancestor penalty counts.
+- **Phase 3 (Rank-0 Batched Dynamic Beam Drafter + `--spec mtp-tree`):** `enqueue_mtp_tree_rank0` runs winning-path bridge + batched beam expansion (`T = W` per depth with `TreeSpecDev::base_pos_offset`) + top-`(budget - 1)` cumulative log-prob pruning into DFS pre-order inside CUDA graphs.
+
+### Verification & End-to-End Benchmarks (`QAT-HAWQ`, `2 × RTX A6000`, TP=2, `--kv bf16 --dense fp8`)
+- **GPU Unit Tests (`tests/test_tree_mtp`):** ALL 4 subsystems **PASS** — GDN TreeWY (`max_conv_err=0.0`, `max_rec_err=1.91e-6`, `conv_state_memcmp=0`, `max_S_err=0.0`), PLE Tree (`max_err=0.0`, `conv_state_memcmp=0`), QSA BF16 & K8V8 (`max_attn_err=0.0`, `next_tok_err=0.0`, `indexer_memcmp=0`), Head Lossless Tree Verify (greedy exact match, stochastic `N=4000` `KLD=0.000208`).
+- **End-to-End Zero-KLD Checks:** Greedy 128-token C++ Fibonacci generation matches `--spec none` (only 1 FP8 batch-rounding tie, matching linear `--spec mtp`; `5.29 tok/round`, 15/24 rounds accepting all 6 levels). Stochastic + penalized (`temp=0.7, top_p=0.8, top_k=20, presence_penalty=1.5`) runs cleanly inside TP=2 CUDA graphs (`2.82 tok/round`).
+
+| Benchmark | Config | Prefill (tok/s) | Decode (tok/s) | MTP a/r | Notes |
+|---|---|---:|---:|---:|---|
+| `pp16384+tg128` (greedy) | `--spec mtp-tree` (`W=2, D=6, T=8`) | `4,607.57` | **`559.49`** | **`5.10`** | **+17.6%** vs baseline `MTP k=3` (`475.6 tok/s`) |
+| `coding-turn1` / `turn2` | `--spec mtp-tree` (`W=2, D=6, T=8`) | `1,021.7` / `3,024.7` | **`472.70`** / **`409.18`** | `3.65` / `3.05` | Turn 2 beats `QAT-HAWQ + DFlash2` (`389.8 tok/s`) |
+| `coding-turn1` / `turn2` | `--spec mtp-tree` (`W=3, D=7, T=16`) | `998.3` / `2,995.5` | `404.75` / `349.51` | **`4.31`** / **`3.64`** | Matches `NVFP4 + DFlash2` `4.31 a/r`; `T=16` crosses `M=8` tile |
+| `Loop4-HC T=3` (`coding-turn1`/`2`) | `--spec mtp-tree` (`W=2, D=6, T=8`) | `547.1` / `1,637.5` | **`235.72`** / **`210.95`** | `3.00` / `2.56` | **+22.8%** vs `NVFP4 + DFlash2 + Loop4-HC` (`192.0 tok/s`) |
+| `Loop4-HC T=3` (`coding-turn1`/`2`) | `--spec mtp-tree` (`W=3, D=7, T=16`) | `540.7` / `1,619.7` | `225.88` / `197.43` | **`4.33`** / **`3.57`** | Highest acceptance on Loop4-HC `T=3` |

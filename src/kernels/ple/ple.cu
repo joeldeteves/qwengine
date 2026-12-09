@@ -218,6 +218,58 @@ __launch_bounds__(kConvThreads) __global__
     }
 }
 
+// Tree-verify Phase 2: dilated conv over c using precomputed ancestor taps tree->ple_taps[t][0..3].
+__launch_bounds__(kConvThreads) __global__
+    void ple_conv_tree_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
+                              const __nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
+                              const float* gate_sig, const TreeSpecDev* tree, std::int32_t T,
+                              const std::int32_t* single_slot) {
+    pdl_wait();
+    pdl_trigger();
+    V        = pdl_coherent(V);
+    c_record = pdl_coherent(c_record);
+    gate_sig = pdl_coherent(gate_sig);
+    const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<std::int64_t>(T) * kChunksPerToken) { return; }
+    const int t     = static_cast<int>(idx / kChunksPerToken);
+    const int chunk = static_cast<int>(idx - static_cast<std::int64_t>(t) * kChunksPerToken);
+    const int ch0   = chunk * 8;
+    const int s     = ch0 / kHidden;
+    const int d0    = ch0 - s * kHidden;
+
+    const __nv_bfloat16* state_row =
+        conv_state + (single_slot ? static_cast<std::int64_t>(*single_slot) * kPleSlotElems : 0);
+
+    const float sig = gate_sig[t * dims::kStreams + s];
+    float v[8];
+    bf16x8_to_float(*reinterpret_cast<const uint4*>(V + static_cast<std::int64_t>(t) * kHidden + d0),
+                    v);
+
+    float taps[dims::kPleConvTaps][8];
+#pragma unroll
+    for (int j = 0; j < dims::kPleConvTaps; ++j) {
+        const int p              = static_cast<int>(tree->ple_taps[t][j]);
+        const __nv_bfloat16* src = p >= 0
+                                       ? c_record + static_cast<std::int64_t>(p) * kStreamHidden
+                                       : state_row + (kPleConvState + p) * kStreamHidden;
+        bf16x8_to_float(*reinterpret_cast<const uint4*>(src + ch0), taps[j]);
+    }
+
+    float* x         = X + static_cast<std::int64_t>(t) * kStreamHidden + ch0;
+    const float4* wv = reinterpret_cast<const float4*>(conv_weight) + ch0;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float4 wt = wv[e];
+        float acc       = 0.0f;
+        acc             = fmaf(wt.x, taps[0][e], acc);
+        acc             = fmaf(wt.y, taps[1][e], acc);
+        acc             = fmaf(wt.z, taps[2][e], acc);
+        acc             = fmaf(wt.w, taps[3][e], acc);
+        const float gv  = round_bf16(sig * v[e]);
+        const float act = acc / (1.0f + expf(-acc));
+        x[e] += gv + act;
+    }
+}
 // Batched decode Phase 2 + in-place state shift for B independent sequence slots.
 __launch_bounds__(kConvThreads) __global__
     void ple_conv_batched_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
@@ -283,7 +335,8 @@ __launch_bounds__(kConvThreads) __global__
 template <bool kDeviceCount>
 __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                                 const std::int32_t* n_commit, std::int32_t n_scalar,
-                                std::int32_t max_commit, const std::int32_t* single_slot) {
+                                std::int32_t max_commit, const std::int32_t* single_slot,
+                                const std::int8_t* winning_path) {
     pdl_wait();
     pdl_trigger();
     c_record = pdl_coherent(c_record);
@@ -298,13 +351,16 @@ __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* 
     const int ch0 = chunk * 8;
 #pragma unroll
     for (int i = 0; i < kPleConvState; ++i) {
-        const int j     = n + i;
-        const uint4 val = j < kPleConvState
-                              ? *reinterpret_cast<const uint4*>(state_row + j * kStreamHidden + ch0)
-                              : *reinterpret_cast<const uint4*>(
-                                    c_record + static_cast<std::int64_t>(j - kPleConvState) *
-                                                   kStreamHidden +
-                                    ch0);
+        const int j = n + i;
+        uint4 val;
+        if (j < kPleConvState) {
+            val = *reinterpret_cast<const uint4*>(state_row + j * kStreamHidden + ch0);
+        } else {
+            const int idx = j - kPleConvState;
+            const int col = winning_path ? static_cast<int>(winning_path[idx]) : idx;
+            val = *reinterpret_cast<const uint4*>(
+                c_record + static_cast<std::int64_t>(col) * kStreamHidden + ch0);
+        }
         *reinterpret_cast<uint4*>(state_row + i * kStreamHidden + ch0) = val;
     }
 }
@@ -354,7 +410,8 @@ void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const Ple
     if (commit_state) {
         CUDA_CHECK(pdl_launch(ple_fold_kernel<false>, dim3(div_up(kChunksPerToken, kFoldThreads)),
                               dim3(kFoldThreads), 0, stream, conv_state, c_record,
-                              static_cast<const std::int32_t*>(nullptr), T, T, single_slot));
+                              static_cast<const std::int32_t*>(nullptr), T, T, single_slot,
+                              static_cast<const std::int8_t*>(nullptr)));
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -385,12 +442,36 @@ void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void ple_mix_tree(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
+                  const __nv_bfloat16* conv_state, __nv_bfloat16* c_record, const TreeSpecDev* tree,
+                  std::int32_t T, void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
+                  const std::int32_t* single_slot) {
+    if (T == 0) { return; }
+    if (T < 0 || T > dims::kMaxStepTokens) {
+        throw std::invalid_argument("ple_mix_tree: T must be in [0, kMaxStepTokens]");
+    }
+    if (tree == nullptr) { throw std::invalid_argument("ple_mix_tree: tree must be non-null"); }
+    if (workspace_bytes < ple_mix_workspace_bytes(T)) {
+        throw std::invalid_argument("ple_mix_tree: workspace too small");
+    }
+    auto* gate_sig = static_cast<float*>(workspace);
+    CUDA_CHECK(pdl_launch(ple_gate_kernel, dim3(dims::kStreams, static_cast<unsigned int>(T)),
+                          dim3(kMixThreads), 0, stream, X, K, V, w, c_record, gate_sig));
+    CUDA_CHECK(cudaGetLastError());
+    const std::int64_t items = static_cast<std::int64_t>(T) * kChunksPerToken;
+    CUDA_CHECK(pdl_launch(ple_conv_tree_kernel,
+                          dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads))),
+                          dim3(kConvThreads), 0, stream, X, V, w.conv_weight, conv_state, c_record,
+                          gate_sig, tree, T, single_slot));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
               const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream,
-              const std::int32_t* single_slot) {
+              const std::int32_t* single_slot, const std::int8_t* winning_path) {
     CUDA_CHECK(pdl_launch(ple_fold_kernel<true>, dim3(div_up(kChunksPerToken, kFoldThreads)),
                           dim3(kFoldThreads), 0, stream, conv_state, c_record, n_commit, 0,
-                          max_commit, single_slot));
+                          max_commit, single_slot, winning_path));
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -3,6 +3,7 @@
 // Small device-side glue for decode/verify steps: round transition after acceptance, selection of
 // the accepted column's MTP state, and single-token step bookkeeping.
 #include "core/model_dims.h"
+#include "core/tree_spec.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
 
@@ -16,6 +17,7 @@ namespace qwengine::model {
 inline constexpr int32_t kStepMaxTokens = dims::kMaxStepTokens;
 inline constexpr int32_t kStepMaxParallel = dims::kMaxParallel;
 inline constexpr int32_t kMtpDrafts = 3;
+inline constexpr int32_t kMaxMtpDrafts = 7;
 
 // Device-resident step inputs, refreshed from device-mapped host memory at the start of every graph.
 struct alignas(16) StepInDev {
@@ -29,6 +31,7 @@ struct alignas(16) StepInDev {
   int32_t slot;                       // sequence slot index (0..max_parallel-1)
   int32_t rope_delta;                 // M-RoPE scalar position delta for multimodal sequences
   int32_t _pad[2];
+  TreeSpecDev tree;                   // Tree-MTP topology (tree.active == 0 => linear fast path)
 };
 static_assert(sizeof(StepInDev) % 16 == 0, "StepInDev must be 16-byte aligned");
 
@@ -58,19 +61,43 @@ struct alignas(16) StepOutDev {
   int32_t mtp_drafts[kStepMaxTokens];  // next model drafts (3 for MTP, 7 for DFlash2)
   int32_t target[kStepMaxTokens];    // per-column argmax of the verify logits (diagnostics)
   float target_gap[kStepMaxTokens];  // optional diagnostics: top-1 minus top-2 before MTP
+  int8_t winning_path[kStepMaxTokens]; // accepted node indices [0, c1, ..., c_acc]
+  TreeSpecDev next_tree;             // next-round dynamic tree from Rank-0 MTP beam drafter
 };
+
+inline constexpr int32_t kBeamMaxWidth = 4;
+inline constexpr int32_t kBeamPoolCap  = 128;
+
+struct alignas(16) BeamStateDev {
+  int32_t pool_token[kBeamPoolCap];
+  int32_t pool_parent[kBeamPoolCap];
+  int32_t pool_depth[kBeamPoolCap];
+  float pool_logp[kBeamPoolCap];
+  int32_t pool_size;
+  int32_t active_beams;
+  int32_t beam_token[kBeamMaxWidth];
+  int32_t beam_pool_idx[kBeamMaxWidth];
+  int32_t beam_positions[kBeamMaxWidth];
+  float beam_logp[kBeamMaxWidth];
+  int32_t cand_tok[kBeamMaxWidth][kBeamMaxWidth];
+  float cand_logp[kBeamMaxWidth][kBeamMaxWidth];
+  uint32_t beam_anc_mask[kBeamMaxWidth];
+  TreeSpecDev beam_tree;
+};
+static_assert(sizeof(BeamStateDev) % 16 == 0, "BeamStateDev must be 16-byte aligned");
 
 // Device scratch of the step (MTP bridge/AR bookkeeping).
 struct alignas(16) StepScratch {
   int32_t alignment_ids[kStepMaxTokens];  // MTP bridge input tokens
   int32_t mtp_token[kStepMaxTokens];      // per-column MTP draft
-  int32_t ar_positions[4];
-  int32_t ar_token[4];
+  int32_t ar_positions[kStepMaxTokens];
+  int32_t ar_token[kStepMaxTokens];
   int32_t bridge_pos;                     // in->positions[0] + out->accepted
   int32_t accept_done;                    // fused greedy verify column barrier (reset to 0)
   int32_t argmax_done[kStepMaxTokens];    // fused greedy argmax CTA barrier (reset to 0)
   unsigned long long argmax_key[kStepMaxTokens];  // fused greedy argmax winning key (reset to 0)
   unsigned long long local_key[kStepMaxTokens];   // TP2 rank-0 local shard winning key per col
+  BeamStateDev beam;                              // Rank-0 batched dynamic beam drafter state
 };
 
 // Device-resident distributions the MTP drafts were drawn from. next[i] belongs to
@@ -210,5 +237,22 @@ void step_log_softmax_topk(const float* logits, int32_t rows, int32_t vocab, int
 void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
                              const int32_t* ref_ids, int32_t K, float* out_logprobs,
                              int32_t* out_argmax, cudaStream_t s);
+
+// Tree-MTP bridge prep: gathers x_target[winning_path[min(j,A)]] -> x_bridge[j] and alignment_ids.
+void step_mtp_tree_bridge_prep(const StepInDev* in, const StepOutDev* out, const float* x_target,
+                               int32_t T, float* x_bridge, StepScratch* scratch, cudaStream_t s);
+
+// Rank-0 dynamic beam drafter: root top-W init, batched depth expansion, and DFS tree finalization.
+void step_beam_init_root(const float* logits, int32_t vocab, const int32_t* id_map, int32_t W,
+                         const float* x_root, float* x_beam_out, const StepInDev* in,
+                         const StepOutDev* out, BeamStateDev* beam, cudaStream_t s);
+
+void step_beam_expand(const float* logits, int32_t vocab, const int32_t* id_map, int32_t W,
+                      int32_t depth_step, const float* x_mtp_in, float* x_beam_out,
+                      const StepInDev* in, const StepOutDev* out, BeamStateDev* beam,
+                      cudaStream_t s);
+
+void step_beam_finalize_tree(const BeamStateDev* beam, int32_t max_nodes, StepOutDev* out,
+                             cudaStream_t s);
 
 }  // namespace qwengine::model

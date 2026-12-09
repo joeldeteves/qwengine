@@ -13,6 +13,8 @@
 //   X  += out
 // All norms use eps 1e-6 with FP32 effective multipliers (1+w). The conv state is the last 9 c
 // vectors, BF16 [9][8192] oldest first (zero at sequence start).
+#include "core/tree_spec.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -58,10 +60,16 @@ void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
                      const std::int32_t* slot_ids, __nv_bfloat16* c_record, std::int32_t B,
                      void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
-// conv_state = last 9 of (conv_state || c_record[0:n]) with n = clamp(*n_commit, 0, max_commit)
-// read from device memory (accepted drafts + 1). c_record is BF16 [>= max_commit][8192].
+// Tree-verify PLE mix (record-only, T <= 16): dilated conv reads ancestor taps via tree->ple_taps.
+void ple_mix_tree(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
+                  const __nv_bfloat16* conv_state, __nv_bfloat16* c_record, const TreeSpecDev* tree,
+                  std::int32_t T, void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
+                  const std::int32_t* single_slot = nullptr);
+
+// conv_state = last 9 of (conv_state || c_record[winning_path[0:n]]) with n = clamp(*n_commit, 0, max_commit).
+// When winning_path == nullptr, commits linear prefix 0..n-1.
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
               const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream,
-              const std::int32_t* single_slot = nullptr);
+              const std::int32_t* single_slot = nullptr, const std::int8_t* winning_path = nullptr);
 
 } // namespace qwengine::kernels

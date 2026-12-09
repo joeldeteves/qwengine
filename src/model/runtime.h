@@ -43,6 +43,11 @@ struct RuntimeOptions {
     bool dense_bf16                  = false;
     kernels::Fp8LinearPath fp8_path  = kernels::Fp8LinearPath::Auto;
     bool mtp                         = true;
+    int32_t mtp_drafts               = 3;
+    bool mtp_tree                    = false;
+    int32_t mtp_tree_width           = 2;
+    int32_t mtp_tree_depth           = 6;
+    int32_t mtp_tree_budget          = 8;
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head       = true;
     int32_t dflash_hops              = 1;

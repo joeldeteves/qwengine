@@ -167,7 +167,7 @@ __device__ __forceinline__ std::int64_t record_column(std::int32_t layer, std::i
 // Staged form (decode T=1, verify record T<=16, fold). One CTA owns one value head and a 16-row
 // state tile (4 warps x 4 rows, each lane 4 key columns).
 
-enum class StagedMode { Decode, BatchedDecode, Record, Fold };
+enum class StagedMode { Decode, BatchedDecode, Record, RecordTree, Fold };
 
 struct StagedParams {
     // Decode/Record sources: q/k/v views with a shared row stride, g/beta [T][32/TP].
@@ -192,6 +192,8 @@ struct StagedParams {
     std::int32_t num_layers;  // virtual GDN layer count (>= 30), slot stride
     std::int32_t fold_layers; // Fold: layers to fold (<= num_layers, 0 => num_layers)
     std::int32_t width;
+    const TreeSpecDev* tree;         // RecordTree: device tree topology
+    const std::int8_t* winning_path; // Fold: optional [commit] column indices (nullptr => 0..commit-1)
 };
 
 // Fold: conv history of the committed prefix, tail3(source history || record[0:commit]).
@@ -210,8 +212,10 @@ __device__ __forceinline__ void fold_conv_history(const StagedParams& p, std::in
         p.conv_state + conv_layer_offset<TP>(control.destination_slot, layer, p.num_layers) +
         channel;
     const __nv_bfloat16* record = p.conv_record + record_column(layer, 0) * kConvC + channel;
-    const auto tap              = [&](std::int32_t token) {
-        return record[static_cast<std::int64_t>(token) * kConvC];
+    const auto tap              = [&](std::int32_t step_i) {
+        const std::int32_t col = p.winning_path ? static_cast<std::int32_t>(p.winning_path[step_i])
+                                                : step_i;
+        return record[static_cast<std::int64_t>(col) * kConvC];
     };
     __nv_bfloat16 h0;
     __nv_bfloat16 h1;
@@ -525,6 +529,219 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
     }
 }
 
+// TreeWY verify record path (arXiv:2608.20961v2): reads S_init ONCE into registers, computes the
+// masked T x T Gram matrices kk[t][i] = 1[i < t] exp(G_t - G_i) (k_i . k_t) and
+// kq[t][i] = 1[i <= t] exp(G_t - G_i) (k_i . q_t) in smem, solves the strictly lower-triangular
+// system for delta_row[0..T-1] in registers per dv row, and emits exact o_t = (exp(G_t) S_init q_t
+// + sum_{i <= t} kq[t][i] delta_row[i]) / sqrt(128). Zero state snapshots; bit-exact fold later.
+template <int TP>
+__device__ __forceinline__ void staged_record_tree(const StagedParams& p, int tile) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr int kVHeads         = D::kValueHeads;
+    constexpr int kThreads        = kWarpSize * kNumWarps;
+    constexpr int kPacksPerColumn = kStateDim / 8;
+
+    const int lane                 = static_cast<int>(threadIdx.x);
+    const int warp                 = static_cast<int>(threadIdx.y);
+    const int thread               = warp * kWarpSize + lane;
+    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kVHeads);
+    const std::int32_t state_tile  = tile / kVHeads;
+    const std::uint32_t qk_head    = value_head / kGroup;
+    const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
+    const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
+    const std::uint32_t dqk_base   = static_cast<std::uint32_t>(lane * kQkPerLane);
+    const std::int64_t head_offset =
+        static_cast<std::int64_t>(value_head) * kStateDim * kStateDim;
+
+    __shared__ __align__(16) __nv_bfloat16 key_raw[kMaxWidth][kStateDim];
+    __shared__ __align__(16) __nv_bfloat16 query_raw[kMaxWidth][kStateDim];
+    __shared__ __align__(16) __nv_bfloat16 value_raw[kMaxWidth][kBlockDv];
+    __shared__ float key_scale[kMaxWidth];
+    __shared__ float query_scale[kMaxWidth];
+    __shared__ float cum_g[kMaxWidth];
+    __shared__ float exp_cum_g[kMaxWidth];
+    __shared__ __align__(8) uint2 gate_raw[kMaxWidth];
+    __shared__ std::int8_t s_parent[kMaxWidth];
+    __shared__ std::uint32_t s_mask[kMaxWidth];
+    __shared__ float kk[kMaxWidth][kMaxWidth];
+    __shared__ float kq[kMaxWidth][kMaxWidth];
+
+    pdl_trigger();
+    const std::int32_t src_slot = pdl_load_settled(&p.control->source_slot);
+    const float* const state_read =
+        p.recurrent + state_layer_offset<TP>(src_slot, p.layer, p.num_layers) + head_offset;
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile_cg(state, state_read, dv_base, dqk_base);
+    if (thread < kMaxWidth) {
+        s_parent[thread] = p.tree->parent[thread];
+        s_mask[thread]   = p.tree->ancestor_mask[thread];
+    }
+    pdl_wait();
+
+    const __nv_bfloat16* const key_base =
+        pdl_coherent(p.k) + static_cast<std::int64_t>(qk_head) * kStateDim;
+    const __nv_bfloat16* const query_base =
+        pdl_coherent(p.q) + static_cast<std::int64_t>(qk_head) * kStateDim;
+    const __nv_bfloat16* const value_base =
+        pdl_coherent(p.v) + static_cast<std::int64_t>(value_head) * kStateDim;
+    const float* const g_ptr    = pdl_coherent(p.g);
+    const float* const beta_ptr = pdl_coherent(p.beta);
+    const std::int32_t valid    = p.width;
+
+    for (int task = thread; task < valid * kPacksPerColumn; task += kThreads) {
+        const int token = task / kPacksPerColumn;
+        const int pack  = task - token * kPacksPerColumn;
+        cp_async<16>(&key_raw[token][pack * 8], key_base + token * p.qkv_ld + pack * 8);
+        cp_async<16>(&query_raw[token][pack * 8], query_base + token * p.qkv_ld + pack * 8);
+    }
+    for (int task = thread; task < valid * (kBlockDv / 8); task += kThreads) {
+        const int token = task / (kBlockDv / 8);
+        const int pack  = task - token * (kBlockDv / 8);
+        cp_async<16>(&value_raw[token][pack * 8],
+                     value_base + token * p.qkv_ld + tile_dv + pack * 8);
+    }
+    for (int token = thread; token < valid; token += kThreads) {
+        const std::int64_t offset = static_cast<std::int64_t>(token) * kVHeads + value_head;
+        cp_async<4>(&gate_raw[token].x, g_ptr + offset);
+        cp_async<4>(&gate_raw[token].y, beta_ptr + offset);
+    }
+    cp_commit();
+    cp_wait<0>();
+    __syncthreads();
+
+    for (int token = warp; token < valid; token += kNumWarps) {
+        const RawQkLane key   = load_raw_qk_lane(key_raw[token], dqk_base);
+        const float ks        = head_l2_scale(lane_sumsq(key.value), lane);
+        const RawQkLane query = load_raw_qk_lane(query_raw[token], dqk_base);
+        const float qs        = head_l2_scale(lane_sumsq(query.value), lane);
+        if (lane == 0) {
+            key_scale[token]   = ks;
+            query_scale[token] = qs;
+        }
+    }
+
+    if (thread == 0) {
+        for (int t = 0; t < valid; ++t) {
+            const float gt = __uint_as_float(gate_raw[t].x);
+            const int par  = static_cast<int>(s_parent[t]);
+            const float cg = (par >= 0) ? (cum_g[par] + gt) : gt;
+            cum_g[t]       = cg;
+            exp_cum_g[t]   = expf(cg);
+        }
+    }
+
+    // Write verify records (same layout as linear staged_record_fast).
+    if (state_tile == 0 && (value_head & 1u) == 0u) {
+        for (int task = thread; task < valid * kPacksPerColumn; task += kThreads) {
+            const int token = task / kPacksPerColumn;
+            const int pack  = task - token * kPacksPerColumn;
+            __nv_bfloat16* destination =
+                p.key_record + record_column(p.layer, token) * D::kKeyDim +
+                static_cast<std::int64_t>(qk_head) * kStateDim;
+            store_vec(destination + pack * 8, load_vec<uint4>(&key_raw[token][pack * 8]));
+        }
+    }
+    for (int task = thread; task < valid * (kBlockDv / 8); task += kThreads) {
+        const int token = task / (kBlockDv / 8);
+        const int pack  = task - token * (kBlockDv / 8);
+        __nv_bfloat16* destination =
+            p.value_record + record_column(p.layer, token) * D::kValueDim +
+            static_cast<std::int64_t>(value_head) * kStateDim;
+        store_vec(destination + tile_dv + pack * 8, load_vec<uint4>(&value_raw[token][pack * 8]));
+    }
+    if (state_tile == 0) {
+        for (int token = thread; token < valid; token += kThreads) {
+            p.gate_record[record_column(p.layer, token) * kVHeads + value_head] = gate_raw[token];
+        }
+    }
+    __syncthreads();
+
+    // Compute masked T x T Gram matrices kk[t][i] and kq[t][i] across the 4 warps.
+    for (int t = warp; t < valid; t += kNumWarps) {
+        const RawQkLane kt_lane = load_raw_qk_lane(key_raw[t], dqk_base);
+        const RawQkLane qt_lane = load_raw_qk_lane(query_raw[t], dqk_base);
+        const float kst         = key_scale[t];
+        const float qst         = query_scale[t];
+        float kt[kQkPerLane];
+        float qt[kQkPerLane];
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) {
+            kt[c] = kt_lane.value[c] * kst;
+            qt[c] = qt_lane.value[c] * qst;
+        }
+        const std::uint16_t mask = s_mask[t];
+        const float gt_cum       = cum_g[t];
+        for (int i = 0; i <= t; ++i) {
+            if (((mask >> i) & 1u) == 0u) {
+                if (lane == 0) {
+                    kk[t][i] = 0.0f;
+                    kq[t][i] = 0.0f;
+                }
+                continue;
+            }
+            const RawQkLane ki_lane = load_raw_qk_lane(key_raw[i], dqk_base);
+            const float ksi         = key_scale[i];
+            float dot_kk            = 0.0f;
+            float dot_kq            = 0.0f;
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) {
+                const float ki = ki_lane.value[c] * ksi;
+                dot_kk         = fmaf(ki, kt[c], dot_kk);
+                dot_kq         = fmaf(ki, qt[c], dot_kq);
+            }
+            const float sum_kk = warp_reduce_sum(dot_kk);
+            const float sum_kq = warp_reduce_sum(dot_kq);
+            if (lane == 0) {
+                const float dec = (i == t) ? 1.0f : expf(gt_cum - cum_g[i]);
+                kk[t][i]        = (i < t) ? (dec * sum_kk) : 0.0f;
+                kq[t][i]        = dec * sum_kq;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Solve strictly lower-triangular TreeWY system in registers for each warp's 4 dv rows.
+    const int local_dv  = warp * kDvPerWarp;
+    const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
+    float delta_row[kMaxWidth];
+#pragma unroll 1
+    for (std::int32_t t = 0; t < valid; ++t) {
+        const RawQkLane kt_lane = load_raw_qk_lane(key_raw[t], dqk_base);
+        const float kst         = key_scale[t];
+        float kt[kQkPerLane];
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { kt[c] = kt_lane.value[c] * kst; }
+        float partial[kDvPerWarp];
+        row_partials(state, kt, partial);
+        const float proj_init = gdn_row_sums(partial, lane);
+        const float eg        = exp_cum_g[t];
+        float sk              = eg * proj_init;
+        const std::uint16_t mask = s_mask[t];
+        for (int i = 0; i < t; ++i) {
+            if ((mask >> i) & 1u) { sk = fmaf(kk[t][i], delta_row[i], sk); }
+        }
+        const float v_r   = __bfloat162float(value_raw[t][local_dv + owned_row]);
+        const float beta  = __uint_as_float(gate_raw[t].y);
+        delta_row[t]      = beta * (v_r - sk);
+
+        const RawQkLane qt_lane = load_raw_qk_lane(query_raw[t], dqk_base);
+        const float qst         = query_scale[t];
+        float qt[kQkPerLane];
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { qt[c] = qt_lane.value[c] * qst; }
+        row_partials(state, qt, partial);
+        const float q_init = gdn_row_sums(partial, lane);
+        float out_val      = eg * q_init;
+        for (int i = 0; i <= t; ++i) {
+            if ((mask >> i) & 1u) { out_val = fmaf(kq[t][i], delta_row[i], out_val); }
+        }
+        if ((lane & 7) == 0) {
+            p.out[static_cast<std::int64_t>(t) * D::kValueDim +
+                  static_cast<std::int64_t>(value_head) * kStateDim + dv_base + owned_row] =
+                __float2bfloat16(out_val * kOutputScale);
+        }
+    }
+}
 // Zero-smem, zero-barrier background fold tile: minimal SM footprint so bg_stream interferes less
 // with concurrent MTP drafting.
 template <int TP>
@@ -563,7 +780,9 @@ __device__ __forceinline__ void staged_fold_fast(const StagedParams& p,
     const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
 
 #pragma unroll 1
-    for (std::int32_t token = 0; token < valid; ++token) {
+    for (std::int32_t step_i = 0; step_i < valid; ++step_i) {
+        const std::int32_t token =
+            p.winning_path ? static_cast<std::int32_t>(p.winning_path[step_i]) : step_i;
         const RawQkLane key_lane =
             load_raw_qk_lane(key_base + static_cast<std::int64_t>(token) * D::kKeyDim, dqk_base);
         const float key_factor = head_l2_scale(lane_sumsq(key_lane.value), lane);
@@ -620,6 +839,11 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
     if constexpr (Mode == StagedMode::Record) {
         const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
         staged_record_fast<TP>(p, tile);
+        return;
+    }
+    if constexpr (Mode == StagedMode::RecordTree) {
+        const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
+        staged_record_tree<TP>(p, tile);
         return;
     }
     const int kTiles = D::kValueHeads * (p.fold_layers > 0 ? p.fold_layers : p.num_layers) * kStateTiles;

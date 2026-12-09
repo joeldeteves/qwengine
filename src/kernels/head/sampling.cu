@@ -346,7 +346,7 @@ __launch_bounds__(kSamplerBlock) __global__ void shard_partial_topk_kernel(
     const std::int32_t* __restrict__ slot_ids, const std::int32_t* __restrict__ drafts_overlay,
     const std::int32_t* __restrict__ current_extent, std::int32_t max_extent,
     std::int32_t shard_vocab, std::int32_t vocab_offset, std::int32_t full_vocab,
-    std::int32_t num_tiles, SamplingWorkspace workspace) {
+    std::int32_t num_tiles, SamplingWorkspace workspace, const TreeSpecDev* __restrict__ tree) {
     const int col  = static_cast<int>(blockIdx.y);
     const int tile = static_cast<int>(blockIdx.x);
     if (tile == 0 && col == 0 && threadIdx.x == 0) {
@@ -361,7 +361,6 @@ __launch_bounds__(kSamplerBlock) __global__ void shard_partial_topk_kernel(
     const bool greedy        = !(cfg.temperature > 0.0f);
     const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
     const int cap            = greedy ? 1 : sampling_candidate_cap(cfg, full_vocab);
-    const int overlay_len    = drafts_overlay != nullptr ? col : 0;
 
     const std::int64_t base = static_cast<std::int64_t>(col) * shard_vocab;
     const int tile_len      = (shard_vocab + num_tiles - 1) / num_tiles;
@@ -374,10 +373,13 @@ __launch_bounds__(kSamplerBlock) __global__ void shard_partial_topk_kernel(
         for (int v = t_begin + static_cast<int>(threadIdx.x); v < t_end; v += kSamplerBlock) {
             const float raw      = logits_shard[base + v];
             const int v_global   = vocab_offset + v;
-            const float adjusted = penalties
-                                       ? sampling_adjusted_logit(raw, v_global, cfg, drafts_overlay,
-                                                                 overlay_len)
-                                       : raw;
+            const float adjusted =
+                penalties
+                    ? (drafts_overlay != nullptr
+                           ? sampling_adjusted_logit_tree(raw, v_global, cfg, drafts_overlay, col,
+                                                          tree)
+                           : sampling_adjusted_logit(raw, v_global, cfg, nullptr, 0))
+                    : raw;
             const unsigned long long key = sampling_sort_key(adjusted, v_global);
             if (key > best) best = key;
         }
@@ -397,10 +399,13 @@ __launch_bounds__(kSamplerBlock) __global__ void shard_partial_topk_kernel(
         if (v < t_end) {
             const float raw      = logits_shard[base + v];
             const int v_global   = vocab_offset + v;
-            const float adjusted = penalties
-                                       ? sampling_adjusted_logit(raw, v_global, cfg, drafts_overlay,
-                                                                 overlay_len)
-                                       : raw;
+            const float adjusted =
+                penalties
+                    ? (drafts_overlay != nullptr
+                           ? sampling_adjusted_logit_tree(raw, v_global, cfg, drafts_overlay, col,
+                                                          tree)
+                           : sampling_adjusted_logit(raw, v_global, cfg, nullptr, 0))
+                    : raw;
             key = sampling_sort_key(adjusted, v_global);
         }
         top20 = spec_warp_merge_top20_from32(top20, key, cap, lane);
@@ -614,7 +619,7 @@ void launch_sample_tp2(const float* logits_shard, std::int32_t cols, std::int32_
                             static_cast<unsigned int>(cols));
     shard_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
         logits_shard, configs, slot_ids, nullptr, nullptr, 0, shard_vocab, 0, full_vocab,
-        num_tiles, scratch);
+        num_tiles, scratch, nullptr);
     CUDA_CHECK(cudaGetLastError());
     wait_peer_topk_kernel<<<1, 32, 0, stream>>>(local_flag, local_seq);
     CUDA_CHECK(cudaGetLastError());
@@ -633,7 +638,8 @@ void sample_shard_topk_push(const float* logits_shard, std::int32_t cols,
                             const std::int32_t* current_extent, std::int32_t max_extent,
                             void* workspace, std::size_t workspace_bytes,
                             unsigned long long* peer_topk_dst, std::uint32_t* peer_flag,
-                            std::uint32_t* local_seq, cudaStream_t stream) {
+                            std::uint32_t* local_seq, cudaStream_t stream,
+                            const TreeSpecDev* tree) {
     if (cols == 0) { return; }
     check_route(full_vocab, cols, "sample_shard_topk_push");
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(full_vocab, cols);
@@ -646,7 +652,7 @@ void sample_shard_topk_push(const float* logits_shard, std::int32_t cols,
                             static_cast<unsigned int>(cols));
     shard_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
         logits_shard, configs, slot_ids, drafts_overlay, current_extent, max_extent, shard_vocab,
-        vocab_offset, full_vocab, num_tiles, scratch);
+        vocab_offset, full_vocab, num_tiles, scratch, tree);
     CUDA_CHECK(cudaGetLastError());
     const dim3 push_grid(1u, static_cast<unsigned int>(cols));
     shard_merge_push_topk_kernel<<<push_grid, kSamplerGroupBlock, 0, stream>>>(

@@ -161,6 +161,56 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// T <= 16 tree-verify columns from the selected slot's history; no state write.
+// Each node t reads its 3 ancestor taps via tree->parent[t], falling back to (s2, s1, s0).
+template <int TP>
+__global__ void conv_record_tree_kernel(const __nv_bfloat16* __restrict__ x,
+                                        const float* __restrict__ weight,
+                                        const __nv_bfloat16* __restrict__ conv_states,
+                                        std::int32_t layer, std::int32_t num_layers,
+                                        const GdnStepControl* __restrict__ control,
+                                        const TreeSpecDev* __restrict__ tree,
+                                        __nv_bfloat16* __restrict__ conv_record,
+                                        __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr std::int64_t kConvC = D::kConvChannels;
+    constexpr std::int64_t kXLd   = D::kQkvzLd;
+    pdl_trigger();
+    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    if (c >= kConvC) { return; }
+    const float4 w = conv_weight(weight, c);
+    const __nv_bfloat16* init =
+        conv_states +
+        conv_history_offset<TP>(pdl_load_settled(&control->source_slot), layer, num_layers);
+    const __nv_bfloat16 s0 = ld_bf16_cg(init + c);
+    const __nv_bfloat16 s1 = ld_bf16_cg(init + kConvC + c);
+    const __nv_bfloat16 s2 = ld_bf16_cg(init + 2 * kConvC + c);
+    std::int8_t par[gdn_dims::kMaxRecordWidth];
+#pragma unroll
+    for (int t = 0; t < gdn_dims::kMaxRecordWidth; ++t) {
+        par[t] = (t < tokens) ? tree->parent[t] : static_cast<std::int8_t>(-1);
+    }
+    pdl_wait();
+    const __nv_bfloat16* xs = pdl_coherent(x);
+    __nv_bfloat16* rec_base =
+        conv_record + static_cast<std::int64_t>(layer) * D::kMaxRecordWidth * kConvC + c;
+    __nv_bfloat16 xv[gdn_dims::kMaxRecordWidth];
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        xv[t]                                           = xs[static_cast<std::int64_t>(t) * kXLd + c];
+        rec_base[static_cast<std::int64_t>(t) * kConvC] = xv[t];
+    }
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        const int p1 = static_cast<int>(par[t]);
+        const int p2 = (p1 >= 0) ? static_cast<int>(par[p1]) : -1;
+        const int p3 = (p2 >= 0) ? static_cast<int>(par[p2]) : -1;
+        const __nv_bfloat16 x3 = xv[t];
+        const __nv_bfloat16 x2 = (p1 >= 0) ? xv[p1] : s2;
+        const __nv_bfloat16 x1 = (p2 >= 0) ? xv[p2] : ((p1 >= 0) ? s2 : s1);
+        const __nv_bfloat16 x0 = (p3 >= 0) ? xv[p3] : ((p2 >= 0) ? s2 : ((p1 >= 0) ? s1 : s0));
+        out[static_cast<std::int64_t>(t) * kConvC + c] =
+            __float2bfloat16_rn(conv4_silu(w, x0, x1, x2, x3));
+    }
+}
 // Prefill: one thread per (token, channel pair).
 template <int TP>
 __global__ void conv_prefill_kernel(const __nv_bfloat16* __restrict__ x,

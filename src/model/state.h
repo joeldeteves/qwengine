@@ -29,6 +29,7 @@ struct StateOptions {
   bool has_mtp = true;
   bool has_dflash = false;
   int32_t tp = 1;
+  int32_t mtp_tp = 0;  // 0 => same as tp; 1 => rank-0 unsharded MTP KV cache
   int32_t max_parallel = 1;  // concurrent sequence slots (1..8)
   // Loop4-HC recurrent core geometry (loop4hc_passes == 1 => stock 30 GDN / 10 QSA layout).
   int32_t loop4hc_passes = 1;

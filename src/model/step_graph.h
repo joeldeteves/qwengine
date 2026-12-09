@@ -23,6 +23,7 @@ struct StepResult {
   int32_t accepted = 0;  // accepted drafts
   int32_t mtp_drafts[kStepMaxTokens] = {};
   int32_t mtp_count = 0;  // valid drafts; zero when drafting would exceed the context
+  TreeSpecDev next_tree{};  // populated when mtp_tree is active
   float target_gap[kStepMaxTokens] = {};  // populated only with logit diagnostics enabled
   double seconds = 0;    // launch -> outputs available
   [[nodiscard]] std::span<const int32_t> tokens() const { return {licensed, std::size_t(count)}; }
@@ -60,7 +61,7 @@ class StepRunner {
   // rt.position(slot) .. +k. Commits the licensed tokens into the runtime (position/history).
   // When `loop4hc_active` is false (e.g. post-</think> in thinking-only mode), runs 1 core pass.
   StepResult step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts = false,
-                  int32_t slot = 0, bool loop4hc_active = true);
+                  int32_t slot = 0, bool loop4hc_active = true, const TreeSpecDev* tree = nullptr);
 
   // True batched decode step across B = batch.size() independent sequence slots (1 token per slot).
   // Commits each slot's input token into the runtime and returns the B sampled next tokens.
@@ -83,6 +84,7 @@ class StepRunner {
   void enqueue_batched_tp2_eager(int32_t B, bool loop4hc_active);
   void enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s, bool transition_done,
                          bool raw_greedy);
+  void enqueue_mtp_tree_rank0(int32_t T, const float* x_src, cudaStream_t s);
   void enqueue_mtp_rank1(int32_t T, const float* x_src, cudaStream_t s);
   void draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
                     kernels::DraftDistribution* dist, cudaStream_t s);
@@ -94,6 +96,7 @@ class StepRunner {
   ModelRuntime& rt_;
   bool use_graphs_;
   bool mtp_;
+  bool mtp_tree_;
   bool dflash_;
   bool logit_diagnostics_;
   int32_t max_parallel_ = 1;

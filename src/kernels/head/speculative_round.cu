@@ -50,12 +50,144 @@ speculative_store_accept_result(const std::int32_t* drafts, std::int32_t k,
     }
 }
 
+__device__ __forceinline__ void
+speculative_store_tree_result(const std::int32_t* drafts, std::int32_t k,
+                              const std::int8_t* path, std::int32_t accepted_count,
+                              std::int32_t terminal_token, std::int32_t* length,
+                              std::int32_t* anchor, std::int32_t* licensed_tokens,
+                              std::int32_t* licensed_count, std::int32_t* accepted,
+                              std::int8_t* winning_path_out, const SamplingConfig& config) {
+    for (int i = 0; i <= k; ++i) { licensed_tokens[i] = 0; }
+    for (int i = 0; i < accepted_count; ++i) {
+        const int node     = static_cast<int>(path[i + 1]);
+        licensed_tokens[i] = drafts[node - 1];
+    }
+    licensed_tokens[accepted_count] = terminal_token;
+    if (winning_path_out != nullptr) {
+        for (int i = 0; i <= accepted_count; ++i) { winning_path_out[i] = path[i]; }
+    }
+    const int produced = accepted_count + 1;
+    *licensed_count    = produced;
+    *accepted          = accepted_count;
+    *anchor            = terminal_token;
+    *length += produced;
+    if (config.token_counts != nullptr) {
+        for (int i = 0; i < produced; ++i) { atomicAdd(&config.token_counts[licensed_tokens[i]], 1); }
+    }
+}
+
+// Lossless greedy tree walk: matches target argmax against children of current node.
+template <typename TargetFn>
+__device__ __forceinline__ void
+speculative_tree_walk_greedy(const TreeSpecDev* tree, const std::int32_t* drafts,
+                             std::int32_t extent, std::int32_t k, TargetFn&& target_at,
+                             std::int32_t* length, std::int32_t* anchor,
+                             std::int32_t* licensed_tokens, std::int32_t* licensed_count,
+                             std::int32_t* accepted, std::int8_t* winning_path_out,
+                             const SamplingConfig& cfg) {
+    std::int8_t path[kTreeMaxNodes];
+    int cur   = 0;
+    int depth = 0;
+    int tstar = 0;
+    path[0]   = 0;
+    while (true) {
+        const int target  = target_at(cur);
+        int matched_child = -1;
+        for (int ch = static_cast<int>(tree->first_child[cur]); ch >= 0;
+             ch     = static_cast<int>(tree->next_sibling[ch])) {
+            if (ch <= extent && drafts[ch - 1] == target) {
+                matched_child = ch;
+                break;
+            }
+        }
+        if (matched_child >= 0 && depth + 1 < kTreeMaxNodes) {
+            ++depth;
+            path[depth] = static_cast<std::int8_t>(matched_child);
+            cur         = matched_child;
+        } else {
+            tstar = target;
+            break;
+        }
+    }
+    speculative_store_tree_result(drafts, k, path, depth, tstar, length, anchor, licensed_tokens,
+                                  licensed_count, accepted, winning_path_out, cfg);
+}
+
+// Lossless stochastic tree verification (SpecInfer / exact sequential sibling residual rejection).
+// Preserves exact 0.0 KLD against the target distribution p_cur at every depth.
+__device__ __forceinline__ void
+speculative_tree_walk_sample(const TreeSpecDev* tree, const std::int32_t* drafts,
+                             std::int32_t extent, std::int32_t k,
+                             const SamplingWorkspace& workspace, std::int32_t* length,
+                             std::int32_t* anchor, std::int32_t* licensed_tokens,
+                             std::int32_t* licensed_count, std::int32_t* accepted,
+                             std::int8_t* winning_path_out, const SamplingConfig& cfg) {
+    const int L = *length;
+    std::int8_t path[kTreeMaxNodes];
+    int cur   = 0;
+    int depth = 0;
+    int tstar = 0;
+    path[0]   = 0;
+    while (true) {
+        const int n            = workspace.dist_support[cur];
+        const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(cur, 0);
+        const float* dist_prob = workspace.dist_prob + sampling_dist_offset(cur, 0);
+        float rem_prob[kSamplerCandidateCap];
+        for (int j = 0; j < n; ++j) rem_prob[j] = dist_prob[j];
+        float rem_mass    = 1.0f;
+        int matched_child = -1;
+        bool had_children = false;
+        for (int ch = static_cast<int>(tree->first_child[cur]); ch >= 0;
+             ch     = static_cast<int>(tree->next_sibling[ch])) {
+            if (ch > extent) continue;
+            had_children = true;
+            const int d  = drafts[ch - 1];
+            int match_j  = -1;
+            float pd     = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                if (dist_idx[j] == d) {
+                    match_j = j;
+                    pd      = rem_prob[j];
+                    break;
+                }
+            }
+            if (pd > 0.0f) {
+                const float u = sampling_uniform(cfg.seed, L + depth + 1,
+                                                 kSamplePurposeSpeculativeAccept,
+                                                 static_cast<std::uint32_t>(ch));
+                if (u * rem_mass < pd) {
+                    matched_child = ch;
+                    break;
+                }
+                rem_prob[match_j] = 0.0f;
+                rem_mass -= pd;
+                if (rem_mass < 0.0f) rem_mass = 0.0f;
+            }
+        }
+        if (matched_child >= 0 && depth + 1 < kTreeMaxNodes) {
+            ++depth;
+            path[depth] = static_cast<std::int8_t>(matched_child);
+            cur         = matched_child;
+        } else {
+            const float ur = sampling_uniform(
+                cfg.seed, L + depth + 1,
+                had_children ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus,
+                0u);
+            tstar = sampling_pick_from_support(dist_idx, rem_prob, n, -1, ur);
+            break;
+        }
+    }
+    speculative_store_tree_result(drafts, k, path, depth, tstar, length, anchor, licensed_tokens,
+                                  licensed_count, accepted, winning_path_out, cfg);
+}
+
 // Per (tile, column): threshold-filtered exact warp-bitonic top-`cap` (cap <= 20) over
 // penalty-adjusted column logits. Uses <= 64 tiles per column (~8x fewer blocks & zero CUB sort).
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_topk_kernel(
     const float* logits, const std::int32_t* drafts, const std::int32_t* current_extent,
     const SamplingConfig* config, std::int32_t token_domain, std::int32_t physical_rows,
-    std::int32_t k, std::int32_t num_tiles, SamplingWorkspace workspace) {
+    std::int32_t k, std::int32_t num_tiles, SamplingWorkspace workspace,
+    const TreeSpecDev* tree) {
     const int col  = static_cast<int>(blockIdx.y);
     const int tile = static_cast<int>(blockIdx.x);
     int extent     = *current_extent;
@@ -83,7 +215,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         unsigned long long best = 0ull;
         for (int v = t_begin + static_cast<int>(threadIdx.x); v < t_end; v += kSamplerBlock) {
             const float raw      = logits[base + v];
-            const float adjusted = sampling_adjusted_logit(raw, v, cfg, drafts, col);
+            const float adjusted = sampling_adjusted_logit_tree(raw, v, cfg, drafts, col, tree);
             const unsigned long long key = sampling_sort_key(adjusted, v);
             if (key > best) best = key;
         }
@@ -101,7 +233,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         if (v < t_end) {
             const float raw = logits[base + v];
             const float adjusted =
-                penalties ? sampling_adjusted_logit(raw, v, cfg, drafts, col) : raw;
+                penalties ? sampling_adjusted_logit_tree(raw, v, cfg, drafts, col, tree) : raw;
             key = sampling_sort_key(adjusted, v);
         }
         top20 = spec_warp_merge_top20_from32(top20, key, cap, lane);
@@ -133,7 +265,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     std::int32_t* licensed_tokens, std::int32_t* licensed_count, std::int32_t* accepted,
     const SamplingConfig* config, std::int32_t token_domain, std::int32_t k,
     std::int32_t num_tiles, SamplingWorkspace workspace,
-    const DraftDistribution* draft_dist, const std::int32_t* draft_kind) {
+    const DraftDistribution* draft_dist, const std::int32_t* draft_kind,
+    const TreeSpecDev* tree, std::int8_t* winning_path) {
     const int col = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     int extent    = *current_extent;
@@ -145,10 +278,19 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
 
     if (greedy && !penalties) {
         if (tid == 0 && col == 0) {
-            int a = 0;
-            while (a < extent && target_tokens[a] == drafts[a]) { ++a; }
-            speculative_store_accept_result(drafts, k, a, target_tokens[a], length, anchor,
-                                            licensed_tokens, licensed_count, accepted, cfg);
+            if (tree != nullptr && tree->active) {
+                speculative_tree_walk_greedy(
+                    tree, drafts, extent, k, [&](int node) { return target_tokens[node]; }, length,
+                    anchor, licensed_tokens, licensed_count, accepted, winning_path, cfg);
+            } else {
+                int a = 0;
+                while (a < extent && target_tokens[a] == drafts[a]) { ++a; }
+                speculative_store_accept_result(drafts, k, a, target_tokens[a], length, anchor,
+                                                licensed_tokens, licensed_count, accepted, cfg);
+                if (winning_path != nullptr) {
+                    for (int i = 0; i <= a; ++i) winning_path[i] = static_cast<std::int8_t>(i);
+                }
+            }
         }
         return;
     }
@@ -211,19 +353,32 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
             if (done_cols == extent + 1) {
                 __threadfence();
-                int a     = 0;
-                int tstar = 0;
-                for (int i = 0; i <= extent; ++i) {
-                    const int selected = workspace.dist_idx[sampling_dist_offset(i, 0)];
-                    if (i < extent && selected == drafts[i]) {
-                        a = i + 1;
-                        continue;
+                if (tree != nullptr && tree->active) {
+                    speculative_tree_walk_greedy(
+                        tree, drafts, extent, k,
+                        [&](int node) {
+                            return workspace.dist_idx[sampling_dist_offset(node, 0)];
+                        },
+                        length, anchor, licensed_tokens, licensed_count, accepted, winning_path,
+                        cfg);
+                } else {
+                    int a     = 0;
+                    int tstar = 0;
+                    for (int i = 0; i <= extent; ++i) {
+                        const int selected = workspace.dist_idx[sampling_dist_offset(i, 0)];
+                        if (i < extent && selected == drafts[i]) {
+                            a = i + 1;
+                            continue;
+                        }
+                        tstar = selected;
+                        break;
                     }
-                    tstar = selected;
-                    break;
+                    speculative_store_accept_result(drafts, k, a, tstar, length, anchor,
+                                                    licensed_tokens, licensed_count, accepted, cfg);
+                    if (winning_path != nullptr) {
+                        for (int i = 0; i <= a; ++i) winning_path[i] = static_cast<std::int8_t>(i);
+                    }
                 }
-                speculative_store_accept_result(drafts, k, a, tstar, length, anchor,
-                                                licensed_tokens, licensed_count, accepted, cfg);
                 *workspace.speculative_finalize_count = 0;
             }
         }
@@ -244,6 +399,13 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
         if (done_cols == extent + 1) {
             __threadfence();
+            if (tree != nullptr && tree->active) {
+                speculative_tree_walk_sample(tree, drafts, extent, k, workspace, length, anchor,
+                                             licensed_tokens, licensed_count, accepted,
+                                             winning_path, cfg);
+                *workspace.speculative_finalize_count = 0;
+                return;
+            }
             const int L        = *length;
             const bool coupled = draft_dist != nullptr && draft_kind != nullptr && *draft_kind != 0;
             int a              = 0;
@@ -297,6 +459,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             }
             speculative_store_accept_result(drafts, k, a, tstar, length, anchor, licensed_tokens,
                                             licensed_count, accepted, cfg);
+            if (winning_path != nullptr) {
+                for (int i = 0; i <= a; ++i) winning_path[i] = static_cast<std::int8_t>(i);
+            }
             *workspace.speculative_finalize_count = 0;
         }
     }
@@ -337,7 +502,8 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         std::int32_t* licensed_tokens, std::int32_t* licensed_count,
                         std::int32_t* accepted, void* workspace, std::size_t workspace_bytes,
                         cudaStream_t stream, const DraftDistribution* draft_dist,
-                        const std::int32_t* draft_kind) {
+                        const std::int32_t* draft_kind, const TreeSpecDev* tree,
+                        std::int8_t* winning_path) {
     check_drafts(token_domain, k, "speculative_accept");
     const std::int32_t cols              = k + 1;
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, cols);
@@ -350,12 +516,14 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
     const dim3 partial_grid(static_cast<unsigned int>(num_tiles),
                             static_cast<unsigned int>(cols));
     speculative_sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
-        logits, drafts, current_extent, config, token_domain, dims::kVocab, k, num_tiles, scratch);
+        logits, drafts, current_extent, config, token_domain, dims::kVocab, k, num_tiles, scratch,
+        tree);
     CUDA_CHECK(cudaGetLastError());
     const dim3 final_grid(1u, static_cast<unsigned int>(cols));
     speculative_sampling_group_finalize_kernel<<<final_grid, kSamplerGroupBlock, 0, stream>>>(
         target_tokens, drafts, current_extent, length, anchor, licensed_tokens, licensed_count,
-        accepted, config, token_domain, k, num_tiles, scratch, draft_dist, draft_kind);
+        accepted, config, token_domain, k, num_tiles, scratch, draft_dist, draft_kind, tree,
+        winning_path);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -365,7 +533,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_shard_partial_topk_
     const float* __restrict__ logits_shard, const std::int32_t* __restrict__ drafts,
     const std::int32_t* __restrict__ current_extent, const SamplingConfig* __restrict__ config,
     std::int32_t shard_vocab, std::int32_t full_vocab, std::int32_t k, std::int32_t num_tiles,
-    SamplingWorkspace workspace) {
+    SamplingWorkspace workspace, const TreeSpecDev* __restrict__ tree) {
     const int col  = static_cast<int>(blockIdx.y);
     const int tile = static_cast<int>(blockIdx.x);
     if (tile == 0 && threadIdx.x == 0) {
@@ -391,7 +559,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_shard_partial_topk_
         for (int v = t_begin + static_cast<int>(threadIdx.x); v < t_end; v += kSamplerBlock) {
             const float raw = logits_shard[base + v];
             const float adjusted =
-                penalties ? sampling_adjusted_logit(raw, v, cfg, drafts, col) : raw;
+                penalties ? sampling_adjusted_logit_tree(raw, v, cfg, drafts, col, tree) : raw;
             const unsigned long long key = sampling_sort_key(adjusted, v);
             if (key > best) best = key;
         }
@@ -411,7 +579,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_shard_partial_topk_
         if (v < t_end) {
             const float raw = logits_shard[base + v];
             const float adjusted =
-                penalties ? sampling_adjusted_logit(raw, v, cfg, drafts, col) : raw;
+                penalties ? sampling_adjusted_logit_tree(raw, v, cfg, drafts, col, tree) : raw;
             key = sampling_sort_key(adjusted, v);
         }
         top20 = spec_warp_merge_top20_from32(top20, key, cap, lane);
@@ -452,7 +620,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_accept_tp2_fin
     std::int32_t full_vocab, std::int32_t k, std::int32_t num_tiles, SamplingWorkspace workspace,
     const unsigned long long* __restrict__ peer_topk_src,
     const DraftDistribution* __restrict__ draft_dist,
-    const std::int32_t* __restrict__ draft_kind) {
+    const std::int32_t* __restrict__ draft_kind, const TreeSpecDev* __restrict__ tree,
+    std::int8_t* __restrict__ winning_path) {
     const int col = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     int extent    = *current_extent;
@@ -488,19 +657,32 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_accept_tp2_fin
             const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
             if (done_cols == extent + 1) {
                 __threadfence();
-                int a     = 0;
-                int tstar = 0;
-                for (int i = 0; i <= extent; ++i) {
-                    const int selected = workspace.dist_idx[sampling_dist_offset(i, 0)];
-                    if (i < extent && selected == drafts[i]) {
-                        a = i + 1;
-                        continue;
+                if (tree != nullptr && tree->active) {
+                    speculative_tree_walk_greedy(
+                        tree, drafts, extent, k,
+                        [&](int node) {
+                            return workspace.dist_idx[sampling_dist_offset(node, 0)];
+                        },
+                        length, anchor, licensed_tokens, licensed_count, accepted, winning_path,
+                        cfg);
+                } else {
+                    int a     = 0;
+                    int tstar = 0;
+                    for (int i = 0; i <= extent; ++i) {
+                        const int selected = workspace.dist_idx[sampling_dist_offset(i, 0)];
+                        if (i < extent && selected == drafts[i]) {
+                            a = i + 1;
+                            continue;
+                        }
+                        tstar = selected;
+                        break;
                     }
-                    tstar = selected;
-                    break;
+                    speculative_store_accept_result(drafts, k, a, tstar, length, anchor,
+                                                    licensed_tokens, licensed_count, accepted, cfg);
+                    if (winning_path != nullptr) {
+                        for (int i = 0; i <= a; ++i) winning_path[i] = static_cast<std::int8_t>(i);
+                    }
                 }
-                speculative_store_accept_result(drafts, k, a, tstar, length, anchor,
-                                                licensed_tokens, licensed_count, accepted, cfg);
                 *workspace.speculative_finalize_count = 0;
             }
         }
@@ -548,6 +730,13 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_accept_tp2_fin
         const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
         if (done_cols == extent + 1) {
             __threadfence();
+            if (tree != nullptr && tree->active) {
+                speculative_tree_walk_sample(tree, drafts, extent, k, workspace, length, anchor,
+                                             licensed_tokens, licensed_count, accepted,
+                                             winning_path, cfg);
+                *workspace.speculative_finalize_count = 0;
+                return;
+            }
             const int L        = *length;
             const bool coupled = draft_dist != nullptr && draft_kind != nullptr && *draft_kind != 0;
             int a              = 0;
@@ -599,6 +788,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_accept_tp2_fin
             }
             speculative_store_accept_result(drafts, k, a, tstar, length, anchor, licensed_tokens,
                                             licensed_count, accepted, cfg);
+            if (winning_path != nullptr) {
+                for (int i = 0; i <= a; ++i) winning_path[i] = static_cast<std::int8_t>(i);
+            }
             *workspace.speculative_finalize_count = 0;
         }
     }
@@ -615,7 +807,8 @@ void speculative_accept_tp2(const float* logits_shard, const std::int32_t* draft
                             std::size_t workspace_bytes, const unsigned long long* peer_topk_src,
                             const std::uint32_t* local_flag, std::uint32_t* local_seq,
                             cudaStream_t stream, const DraftDistribution* draft_dist,
-                            const std::int32_t* draft_kind) {
+                            const std::int32_t* draft_kind, const TreeSpecDev* tree,
+                            std::int8_t* winning_path) {
     check_drafts(full_vocab, k, "speculative_accept_tp2");
     const std::int32_t cols              = k + 1;
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(full_vocab, cols);
@@ -628,14 +821,15 @@ void speculative_accept_tp2(const float* logits_shard, const std::int32_t* draft
                             static_cast<unsigned int>(cols));
     speculative_shard_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
         logits_shard, drafts, current_extent, config, shard_vocab, full_vocab, k, num_tiles,
-        scratch);
+        scratch, tree);
     CUDA_CHECK(cudaGetLastError());
     spec_wait_peer_topk_kernel<<<1, 32, 0, stream>>>(local_flag, local_seq);
     CUDA_CHECK(cudaGetLastError());
     const dim3 final_grid(1u, static_cast<unsigned int>(cols));
     speculative_accept_tp2_finalize_kernel<<<final_grid, kSamplerGroupBlock, 0, stream>>>(
         drafts, current_extent, length, anchor, licensed_tokens, licensed_count, accepted, config,
-        full_vocab, k, num_tiles, scratch, peer_topk_src, draft_dist, draft_kind);
+        full_vocab, k, num_tiles, scratch, peer_topk_src, draft_dist, draft_kind, tree,
+        winning_path);
     CUDA_CHECK(cudaGetLastError());
 }
 

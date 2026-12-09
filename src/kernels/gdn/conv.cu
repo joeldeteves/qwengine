@@ -152,6 +152,30 @@ void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
     }
 }
 
+void gdn_conv_record_tree(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
+                          std::int32_t layer, const GdnStepControl* control,
+                          const TreeSpecDev* tree, const GdnRecords& records, std::int32_t tokens,
+                          __nv_bfloat16* conv_out, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_conv_record_tree";
+    require_common(qkvz, conv_w, conv_out, kOp);
+    require_pool(pool, layer, control, kOp);
+    require(aligned(tree, 16), kOp, "invalid tree spec pointer");
+    require(records.tp == pool.tp && records.layers == pool.layers, kOp, "records geometry mismatch");
+    require(aligned(records.conv, 4), kOp, "invalid conv record");
+    require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
+    if (pool.tp == 1) {
+        using D = gdn_dims::Sharded<1>;
+        CUDA_CHECK(pdl_launch(gdn::conv_record_tree_kernel<1>, dim3(D::kConvChannels / kDecodeThreads),
+                              dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer,
+                              pool.layers, control, tree, records.conv, conv_out, tokens));
+    } else {
+        using D = gdn_dims::Sharded<2>;
+        CUDA_CHECK(pdl_launch(gdn::conv_record_tree_kernel<2>, dim3(D::kConvChannels / kDecodeThreads),
+                              dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer,
+                              pool.layers, control, tree, records.conv, conv_out, tokens));
+    }
+}
+
 void gdn_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
                       const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
                       __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream,

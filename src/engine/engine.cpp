@@ -80,6 +80,8 @@ engine::SpeculationMode to_mode(SpeculativeBackend backend) {
         return engine::SpeculationMode::None;
     case SpeculativeBackend::Mtp:
         return engine::SpeculationMode::Mtp;
+    case SpeculativeBackend::MtpTree:
+        return engine::SpeculationMode::DFlash;
     case SpeculativeBackend::DFlash:
         return engine::SpeculationMode::DFlash;
     case SpeculativeBackend::Lookup:
@@ -278,6 +280,7 @@ private:
         SlotVisionState vis;
         TokenId anchor = 0;
         std::array<std::int32_t, model::kStepMaxTokens> mtp_drafts{};
+        TreeSpecDev mtp_tree{};
         int mtp_available = 0;
         text::PromptLookup lookup;
         struct {
@@ -304,6 +307,7 @@ private:
             vis.clear();
             anchor        = 0;
             mtp_drafts    = {};
+            mtp_tree      = {};
             mtp_available = 0;
             lookup        = text::PromptLookup{};
             timed         = {};
@@ -337,7 +341,8 @@ private:
     std::unique_ptr<engine::PagePool> pool_;
     std::vector<ActiveSlot> slots_;
     bool dflash_enabled_ = false;
-    bool mtp_enabled_    = false;
+    bool mtp_enabled_      = false;
+    bool mtp_tree_enabled_ = false;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
     std::vector<std::uint64_t> seq_tags_;
@@ -441,8 +446,10 @@ void Engine::Impl::start_runtime() {
     const bool dflash = !dflash_dir.empty() &&
                         (options.speculative.backend == SpeculativeBackend::Auto ||
                          options.speculative.backend == SpeculativeBackend::DFlash);
+    const bool mtp_tree = !dflash && options.speculative.backend == SpeculativeBackend::MtpTree;
     const bool mtp = !dflash && (options.speculative.backend == SpeculativeBackend::Auto ||
-                                 options.speculative.backend == SpeculativeBackend::Mtp);
+                                 options.speculative.backend == SpeculativeBackend::Mtp ||
+                                 mtp_tree);
     model::RuntimeOptions ro;
     ro.model_dir             = options.model_dir;
     ro.experts_dir           = options.experts_dir;
@@ -454,6 +461,11 @@ void Engine::Impl::start_runtime() {
                                    : (!options.loop4hc_sidecar.empty() ? 3 : 1);
     ro.loop4hc_prompt_split     = options.loop4hc_prompt_split;
     ro.dflash_hops              = static_cast<std::int32_t>(options.dflash_hops);
+    ro.mtp_drafts               = static_cast<std::int32_t>(options.mtp_drafts);
+    ro.mtp_tree                 = mtp_tree;
+    ro.mtp_tree_width           = static_cast<std::int32_t>(options.mtp_tree_width);
+    ro.mtp_tree_depth           = static_cast<std::int32_t>(options.mtp_tree_depth);
+    ro.mtp_tree_budget          = static_cast<std::int32_t>(options.mtp_tree_budget);
     ro.loop4hc_thinking_only    = options.loop4hc_thinking_only;
     ro.loop4hc_dflash_tap_pass0 = options.loop4hc_dflash_tap_pass0;
     ro.loop4hc_cd_omega         = options.loop4hc_cd_omega;
@@ -480,8 +492,9 @@ void Engine::Impl::start_runtime() {
     ro.max_parallel = static_cast<std::int32_t>(options.max_parallel);
     ro.load_vision  = options.vision.enabled;
 
-    dflash_enabled_ = dflash;
-    mtp_enabled_    = mtp;
+    dflash_enabled_   = dflash;
+    mtp_enabled_      = mtp;
+    mtp_tree_enabled_ = mtp_tree;
     rt_             = std::make_unique<model::ModelRuntime>(ro);
     vision_config   = rt_->config().vision;
     vision_ready    = rt_->has_vision();
@@ -493,7 +506,8 @@ void Engine::Impl::start_runtime() {
     const int source_cap =
         dflash ? (static_cast<int>(options.dflash_hops) *
                   engine::SpeculationController::kMaxDflashHopDrafts)
-               : engine::SpeculationController::kMaxMtpDrafts;
+               : (mtp_tree ? static_cast<int>(options.mtp_tree_budget) - 1
+                           : static_cast<int>(options.mtp_drafts));
     const int max_mtp = options.speculative.max_mtp_drafts == 0
                             ? source_cap
                             : static_cast<int>(std::min<std::uint32_t>(
@@ -1137,6 +1151,7 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
         s.anchor = step.licensed[0];
         s.seq.push_back(s.anchor);
         std::copy(std::begin(step.mtp_drafts), std::end(step.mtp_drafts), s.mtp_drafts.begin());
+        s.mtp_tree      = step.next_tree;
         s.mtp_available = step.mtp_count;
         s.decision      = feed_slot(s, std::span<const TokenId>(&s.anchor, 1));
         s.phase         = ActiveSlot::Phase::Decoding;
@@ -1345,9 +1360,20 @@ void Engine::Impl::step_decode_single(ActiveSlot& s) {
         const int used_k = static_cast<int>(drafts.size());
         const bool loop4hc_active =
             !rt_->options().loop4hc_thinking_only || s.session.in_reasoning();
+        TreeSpecDev sub_tree{};
+        const TreeSpecDev* step_tree = nullptr;
+        if (mtp_tree_enabled_ && used_k > 0 && choice.source == engine::SpecSource::Mtp &&
+            s.mtp_tree.active) {
+            if (s.mtp_tree.num_nodes == used_k + 1) {
+                step_tree = &s.mtp_tree;
+            } else {
+                sub_tree  = make_tree_spec_host(s.mtp_tree.parent, used_k + 1);
+                step_tree = &sub_tree;
+            }
+        }
         const model::StepResult r = runner_->step(
             s.anchor, drafts, used_k > 0 && choice.source == engine::SpecSource::Mtp, s.slot_id,
-            loop4hc_active);
+            loop4hc_active, step_tree);
         ++local_.decode_steps;
         local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
         s.timed = {1 + used_k, r.seconds};
@@ -1388,6 +1414,7 @@ void Engine::Impl::step_decode_single(ActiveSlot& s) {
         s.seq.insert(s.seq.end(), licensed.begin(), licensed.end());
         s.anchor = licensed.back();
         std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), s.mtp_drafts.begin());
+        s.mtp_tree      = r.next_tree;
         s.mtp_available = r.mtp_count;
 
         const std::int32_t new_pos = rt_->position(s.slot_id);
@@ -1739,7 +1766,8 @@ void Engine::Impl::process(RequestState& rq) {
         push_decode_tag(1);
         std::array<std::int32_t, model::kStepMaxTokens> mtp_drafts{};
         std::copy(std::begin(step.mtp_drafts), std::end(step.mtp_drafts), mtp_drafts.begin());
-        int mtp_available = step.mtp_count;
+        TreeSpecDev mtp_tree = step.next_tree;
+        int mtp_available    = step.mtp_count;
         decision          = feed(std::span<const TokenId>(&anchor, 1));
 
         const bool lookup_enabled = options.speculative.backend == SpeculativeBackend::Auto ||
@@ -1820,8 +1848,20 @@ void Engine::Impl::process(RequestState& rq) {
 
             const bool loop4hc_active =
                 !rt_->options().loop4hc_thinking_only || session.in_reasoning();
+            TreeSpecDev sub_tree{};
+            const TreeSpecDev* step_tree = nullptr;
+            if (mtp_tree_enabled_ && choice.k > 0 && choice.source == engine::SpecSource::Mtp &&
+                mtp_tree.active) {
+                if (mtp_tree.num_nodes == choice.k + 1) {
+                    step_tree = &mtp_tree;
+                } else {
+                    sub_tree  = make_tree_spec_host(mtp_tree.parent, choice.k + 1);
+                    step_tree = &sub_tree;
+                }
+            }
             const model::StepResult r = runner_->step(
-                anchor, drafts, choice.source == engine::SpecSource::Mtp, 0, loop4hc_active);
+                anchor, drafts, choice.source == engine::SpecSource::Mtp, 0, loop4hc_active,
+                step_tree);
             const int width = 1 + choice.k;
             ++local_.decode_steps;
             local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
@@ -1863,6 +1903,7 @@ void Engine::Impl::process(RequestState& rq) {
             push_decode_tag(licensed.size());
             anchor = licensed.back();
             std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), mtp_drafts.begin());
+            mtp_tree      = r.next_tree;
             mtp_available = r.mtp_count;
             decision      = feed(licensed);
             if (local_.decode_steps % 32 == 0) publish_stats();

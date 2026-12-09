@@ -172,6 +172,27 @@ __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const
     return x;
 }
 
+// Tree-aware penalty adjustment: for column `col` of a speculative tree, counts only
+// strict ancestor drafts (nodes j in [1..col] with bit j set in tree->ancestor_mask[col]).
+// Falls back to linear sampling_adjusted_logit when tree is null or inactive.
+__device__ __forceinline__ float sampling_adjusted_logit_tree(
+    float raw, int v, const SamplingConfig& c, const std::int32_t* drafts, int col,
+    const TreeSpecDev* tree) {
+    if (tree == nullptr || !tree->active) {
+        return sampling_adjusted_logit(raw, v, c, drafts, col);
+    }
+    float x = raw;
+    if (c.presence_penalty == 0.0f && c.frequency_penalty == 0.0f) { return x; }
+    int cnt                  = c.token_counts != nullptr ? c.token_counts[v] : 0;
+    const std::uint32_t mask = tree->ancestor_mask[col];
+    for (int j = 1; j <= col && j < kTreeMaxNodes; ++j) {
+        if (((mask >> j) & 1u) && drafts[j - 1] == v) { ++cnt; }
+    }
+    if (cnt > 0) { x -= c.presence_penalty; }
+    if (c.frequency_penalty != 0.0f) { x -= c.frequency_penalty * static_cast<float>(cnt); }
+    return x;
+}
+
 // Turns the sorted candidates cand_val[0..n) into the normalized truncated support prob[0..*n).
 __device__ inline void sampling_normalize_support(const SamplingConfig& cfg, float* cand_val,
                                                   int* cand_idx, float* prob, int* n_support,

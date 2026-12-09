@@ -119,9 +119,27 @@ void launch_record(const __nv_bfloat16* conv_out, const float* g, const float* b
 }
 
 template <int TP>
+void launch_record_tree(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                        const GdnStatePool& pool, std::int32_t layer,
+                        const GdnStepControl* control, const TreeSpecDev* tree,
+                        const GdnRecords& records, std::int32_t tokens, __nv_bfloat16* core,
+                        cudaStream_t stream) {
+    using D = gdn_dims::Sharded<TP>;
+    StagedParams p = source_params<TP>(conv_out, g, beta, pool, layer, control, core, tokens,
+                                       "gdn_recurrent_record_tree");
+    p.key_record   = records.key;
+    p.value_record = records.value;
+    p.gate_record  = reinterpret_cast<uint2*>(records.gate);
+    p.tree         = tree;
+    const dim3 grid(D::kValueHeads, 1, gdn::kStateTiles);
+    CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::RecordTree, TP>, grid, kBlock, 0,
+                          stream, p));
+}
+
+template <int TP>
 void launch_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
                  std::int32_t width, cudaStream_t stream, std::int32_t ctas,
-                 std::int32_t fold_layers) {
+                 std::int32_t fold_layers, const std::int8_t* winning_path) {
     using D = gdn_dims::Sharded<TP>;
     const std::int32_t active = fold_layers > 0 ? fold_layers : pool.layers;
     StagedParams p{};
@@ -135,6 +153,7 @@ void launch_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnS
     p.num_layers   = pool.layers;
     p.fold_layers  = active;
     p.width        = width;
+    p.winning_path = winning_path;
     const dim3 grid =
         ctas > 0 ? dim3(ctas) : dim3(D::kValueHeads, 1, active * gdn::kStateTiles);
     CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Fold, TP>, grid, kBlock, 0, stream, p));
@@ -195,9 +214,28 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
     }
 }
 
+void gdn_recurrent_record_tree(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                               const GdnStatePool& pool, std::int32_t layer,
+                               const GdnStepControl* control, const TreeSpecDev* tree,
+                               const GdnRecords& records, std::int32_t tokens, __nv_bfloat16* core,
+                               cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_recurrent_record_tree";
+    require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
+    require(aligned(tree, 16), kOp, "invalid tree spec pointer");
+    require_pool(pool, layer, control, kOp);
+    require_records(records, pool.tp, pool.layers, kOp);
+    if (pool.tp == 1) {
+        launch_record_tree<1>(conv_out, g, beta, pool, layer, control, tree, records, tokens, core,
+                              stream);
+    } else {
+        launch_record_tree<2>(conv_out, g, beta, pool, layer, control, tree, records, tokens, core,
+                              stream);
+    }
+}
+
 void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
               std::int32_t width, cudaStream_t stream, std::int32_t ctas,
-              std::int32_t fold_layers) {
+              std::int32_t fold_layers, const std::int8_t* winning_path) {
     constexpr const char* kOp = "gdn_fold";
     require_pool(pool, 0, control, kOp);
     require(aligned(pool.conv, 16), kOp, "invalid conv state pool");
@@ -206,9 +244,9 @@ void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStep
     require(ctas >= 0, kOp, "ctas must be non-negative");
     require(fold_layers >= 0 && fold_layers <= pool.layers, kOp, "fold_layers out of range");
     if (pool.tp == 1) {
-        launch_fold<1>(pool, records, control, width, stream, ctas, fold_layers);
+        launch_fold<1>(pool, records, control, width, stream, ctas, fold_layers, winning_path);
     } else {
-        launch_fold<2>(pool, records, control, width, stream, ctas, fold_layers);
+        launch_fold<2>(pool, records, control, width, stream, ctas, fold_layers, winning_path);
     }
 }
 

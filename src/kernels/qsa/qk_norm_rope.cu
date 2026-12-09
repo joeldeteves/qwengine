@@ -74,7 +74,12 @@ __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
     } else {
         const std::int32_t delta = rope.rope_deltas ? rope.rope_deltas[token]
                                  : (rope.rope_delta ? *rope.rope_delta : 0);
-        const std::int32_t rpos  = positions[token] + delta;
+        const std::int32_t base_p =
+            (rope.tree != nullptr && rope.tree->active)
+                ? (positions[0] + rope.tree->base_pos_offset +
+                   static_cast<std::int32_t>(rope.tree->depth[token]))
+                : positions[token];
+        const std::int32_t rpos  = base_p + delta;
         qsa_rope_sincos(rpos, frequency, &s0, &c0);
         qsa_rope_sincos(rpos, frequency + 1, &s1, &c1);
     }

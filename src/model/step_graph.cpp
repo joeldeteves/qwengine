@@ -69,6 +69,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     : rt_(rt),
       use_graphs_(use_graphs),
       mtp_(mtp),
+      mtp_tree_(mtp && rt.options().mtp_tree),
       dflash_(dflash),
       logit_diagnostics_(logit_diagnostics),
       max_parallel_(rt.max_parallel()),
@@ -181,7 +182,6 @@ void StepRunner::enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s
     Workspace& ws       = rt_.ws(0);
     ModelState& st      = rt_.state(0);
     const MtpWeights& m = rt_.weights(0).mtp();
-    const int32_t tp    = rt_.tp_size();
     const k::PageTableView pt{rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr,
                               &in_dev_[0]->slot, st.num_pages()};
     if (!transition_done) step_mtp_transition(in_dev_[0], out_dev_[0], T, scratch_[0], s);
@@ -200,7 +200,7 @@ void StepRunner::enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s
                           raw_greedy);
     } else {
         fwd.mtp_layer_kv_prep(x_src, bio, s);
-        step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_[0], x_ar_[0], s, tp);
+        step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_[0], x_ar_[0], s, 1);
         StepIo mio1;
         mio1.T               = 1;
         mio1.positions       = &scratch_[0]->bridge_pos;
@@ -213,11 +213,8 @@ void StepRunner::enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s
         draft_and_advance(&scratch_[0]->bridge_pos, 0, &dists_->next[0], nullptr, nullptr, s,
                           raw_greedy);
     }
-    for (int32_t i = 0; i + 1 < kMtpDrafts; ++i) {
-        if (tp == 2) {
-            rt_.comm()->send_bytes_from_rank0(0, &scratch_[0]->ar_token[i],
-                                              &scratch_[1]->ar_token[i], sizeof(int32_t), s);
-        }
+    const int32_t n_drafts = rt_.options().mtp_drafts;
+    for (int32_t i = 0; i + 1 < n_drafts; ++i) {
         StepIo aio;
         aio.T               = 1;
         aio.tokens          = &scratch_[0]->ar_token[i];
@@ -228,11 +225,104 @@ void StepRunner::enqueue_mtp_rank0(int32_t T, const float* x_src, cudaStream_t s
         aio.rope.rope_delta = &in_dev_[0]->rope_delta;
         fwd.mtp_layer(x_ar_[0], aio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
-        const bool need_hidden = (i + 2 < kMtpDrafts);
+        const bool need_hidden = (i + 2 < n_drafts);
         draft_and_advance(&scratch_[0]->ar_positions[i], i + 1, &dists_->next[i + 1],
                           need_hidden ? ws.X_mtp : nullptr, need_hidden ? x_ar_[0] : nullptr, s,
                           raw_greedy);
     }
+}
+
+void StepRunner::enqueue_mtp_tree_rank0(int32_t T, const float* x_src, cudaStream_t s) {
+    Forward& fwd          = rt_.forward(0);
+    Workspace& ws         = rt_.ws(0);
+    ModelState& st        = rt_.state(0);
+    const ModelWeights& w = rt_.weights(0);
+    const MtpWeights& m   = w.mtp();
+    const bool use_dhead  = w.draft_head().loaded();
+    const int32_t vocab_n = use_dhead ? w.draft_head().n : dims::kVocab;
+    const int32_t* id_map = use_dhead ? w.draft_vocab() : nullptr;
+    const int32_t W       = rt_.options().mtp_tree_width;
+    const int32_t D       = rt_.options().mtp_tree_depth;
+    const int32_t budget  = rt_.options().mtp_tree_budget;
+    const k::PageTableView pt{rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr,
+                              &in_dev_[0]->slot, st.num_pages()};
+
+    // Step 1: Bridge along the winning path (linear positions p0..p0+A in MTP KV cache).
+    const float* x_root = nullptr;
+    if (T == 1) {
+        step_mtp_transition(in_dev_[0], out_dev_[0], 1, scratch_[0], s);
+        StepIo bio;
+        bio.T               = 1;
+        bio.tokens          = scratch_[0]->alignment_ids;
+        bio.positions       = in_dev_[0]->positions;
+        bio.pass            = Pass::Decode;
+        bio.single_slot     = &in_dev_[0]->slot;
+        bio.page_table      = pt;
+        bio.rope.rope_delta = &in_dev_[0]->rope_delta;
+        fwd.mtp_layer(x_src, bio, s);
+        fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
+        x_root = ws.X_mtp;
+    } else {
+        step_mtp_tree_bridge_prep(in_dev_[0], out_dev_[0], x_src, T, ws.X_mtp_bridge, scratch_[0],
+                                  s);
+        StepIo bio;
+        bio.T               = T;
+        bio.tokens          = scratch_[0]->alignment_ids;
+        bio.positions       = in_dev_[0]->positions;
+        bio.pass            = Pass::Verify;
+        bio.single_slot     = &in_dev_[0]->slot;
+        bio.page_table      = pt;
+        bio.rope.rope_delta = &in_dev_[0]->rope_delta;
+        fwd.mtp_layer_kv_prep(ws.X_mtp_bridge, bio, s);
+        step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_[0], x_ar_[0], s, 1);
+        StepIo mio1;
+        mio1.T               = 1;
+        mio1.positions       = &scratch_[0]->bridge_pos;
+        mio1.pass            = Pass::Decode;
+        mio1.single_slot     = &in_dev_[0]->slot;
+        mio1.page_table      = pt;
+        mio1.rope.rope_delta = &in_dev_[0]->rope_delta;
+        fwd.mtp_layer_finish_single(x_ar_[0], mio1, s);
+        fwd.final_mixer(m.mixer, x_ar_[0], 1, ws.mix, s);
+        x_root = x_ar_[0];
+    }
+
+    // Step 2: Root top-W candidates -> initialize beam frontier in ws.x_beam[0].
+    if (use_dhead) {
+        fwd.draft_head(ws.mix, 1, ws.logits, s);
+    } else {
+        fwd.lm_head(ws.mix, 1, ws.logits, s);
+    }
+    step_beam_init_root(ws.logits, vocab_n, id_map, W, x_root, ws.x_beam[0], in_dev_[0],
+                        out_dev_[0], &scratch_[0]->beam, s);
+
+    // Step 3: Batched beam expansion (T = W per depth, Rank-0 unsharded MTP, zero TP=2 sync).
+    for (int32_t d = 2; d <= D; ++d) {
+        const int32_t cur = (d - 2) & 1;
+        const int32_t nxt = 1 - cur;
+        StepIo b_io;
+        b_io.T               = W;
+        b_io.tokens          = scratch_[0]->beam.beam_token;
+        b_io.positions       = scratch_[0]->beam.beam_positions;
+        b_io.pass            = Pass::Verify;
+        b_io.single_slot     = &in_dev_[0]->slot;
+        b_io.page_table      = pt;
+        b_io.rope.rope_delta = &in_dev_[0]->rope_delta;
+        b_io.tree            = &scratch_[0]->beam.beam_tree;
+        fwd.mtp_layer(ws.x_beam[cur], b_io, s);
+        fwd.final_mixer(m.mixer, ws.X_mtp, W, ws.mix, s);
+        if (use_dhead) {
+            fwd.draft_head(ws.mix, W, ws.logits, s);
+        } else {
+            fwd.lm_head(ws.mix, W, ws.logits, s);
+        }
+        step_beam_expand(ws.logits, vocab_n, id_map, W, d, ws.X_mtp,
+                         (d < D) ? ws.x_beam[nxt] : nullptr, in_dev_[0], out_dev_[0],
+                         &scratch_[0]->beam, s);
+    }
+
+    // Step 4: Prune top-(budget - 1) nodes by cumulative log-prob and serialize DFS pre-order tree.
+    step_beam_finalize_tree(&scratch_[0]->beam, budget, out_dev_[0], s);
 }
 
 void StepRunner::enqueue_mtp_rank1(int32_t T, const float* x_src, cudaStream_t s) {
@@ -266,7 +356,8 @@ void StepRunner::enqueue_mtp_rank1(int32_t T, const float* x_src, cudaStream_t s
         mio1.rope.rope_delta = &in_dev_[1]->rope_delta;
         fwd.mtp_layer_finish_single(x_ar_[1], mio1, s);
     }
-    for (int32_t i = 0; i + 1 < kMtpDrafts; ++i) {
+    const int32_t n_drafts = rt_.options().mtp_drafts;
+    for (int32_t i = 0; i + 1 < n_drafts; ++i) {
         rt_.comm()->send_bytes_from_rank0(1, nullptr, nullptr, sizeof(int32_t), s);
         StepIo aio;
         aio.T               = 1;
@@ -277,7 +368,7 @@ void StepRunner::enqueue_mtp_rank1(int32_t T, const float* x_src, cudaStream_t s
         aio.page_table      = pt;
         aio.rope.rope_delta = &in_dev_[1]->rope_delta;
         fwd.mtp_layer(x_ar_[1], aio, s);
-        const bool need_hidden = (i + 2 < kMtpDrafts);
+        const bool need_hidden = (i + 2 < n_drafts);
         if (need_hidden) {
             CUDA_CHECK(cudaMemcpyAsync(x_ar_[1], ws.X_mtp, sizeof(float) * dims::kStreamHidden,
                                        cudaMemcpyDeviceToDevice, s));
@@ -346,6 +437,7 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
                           st.num_pages()};
     io.rope.rope_delta = &in_dev_[0]->rope_delta;
     io.loop_passes     = loop4hc_active ? 0 : 1;
+    io.tree            = (mtp_tree_ && T > 1) ? &in_dev_[0]->tree : nullptr;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(0).mixer(), ws.X, T, ws.mix, s);
@@ -373,9 +465,9 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
             if (raw_greedy) {
                 step_greedy_verify_accept_tp2(ws.logits_shard, T, half, in_dev_[0], out_dev_[0],
                                               scratch_[0], st.gdn_control(), config_dev_[0],
-                                              draft && mtp_, comm->logit_topk_recv(0),
+                                              draft && mtp_ && !mtp_tree_, comm->logit_topk_recv(0),
                                               comm->logit_topk_flag(0), comm->logit_topk_seq(0), s);
-                transition_done = draft && mtp_;
+                transition_done = draft && mtp_ && !mtp_tree_;
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(&out_dev_[0]->length, &in_dev_[0]->length,
                                            sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
@@ -385,7 +477,8 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
                     out_dev_[0]->licensed, &out_dev_[0]->licensed_count, &out_dev_[0]->accepted,
                     ws.accept_ws, ws.accept_ws_bytes, comm->logit_topk_recv(0),
                     comm->logit_topk_flag(0), comm->logit_topk_seq(0), s, dists_->next,
-                    &in_dev_[0]->draft_kind);
+                    &in_dev_[0]->draft_kind, io.tree,
+                    mtp_tree_ ? out_dev_[0]->winning_path : nullptr);
                 step_set_gdn_commit(out_dev_[0], st.gdn_control(), s);
             }
         }
@@ -415,8 +508,8 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
             if (raw_greedy) {
                 step_greedy_verify_accept(ws.logits, T, dims::kVocab, in_dev_[0], out_dev_[0],
                                           scratch_[0], st.gdn_control(), config_dev_[0],
-                                          draft && mtp_, s);
-                transition_done = draft && mtp_;
+                                          draft && mtp_ && !mtp_tree_, s);
+                transition_done = draft && mtp_ && !mtp_tree_;
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(&out_dev_[0]->length, &in_dev_[0]->length,
                                            sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
@@ -425,12 +518,13 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
                                       &out_dev_[0]->length, &out_dev_[0]->anchor,
                                       out_dev_[0]->licensed, &out_dev_[0]->licensed_count,
                                       &out_dev_[0]->accepted, ws.accept_ws, ws.accept_ws_bytes, s,
-                                      dists_->next, &in_dev_[0]->draft_kind);
+                                      dists_->next, &in_dev_[0]->draft_kind, io.tree,
+                                      mtp_tree_ ? out_dev_[0]->winning_path : nullptr);
                 step_set_gdn_commit(out_dev_[0], st.gdn_control(), s);
             }
         }
     }
-    const bool rank1_needs_out = tp2 && (T > 1 || (draft && mtp_) || dflash_ || !raw_greedy);
+    const bool rank1_needs_out = tp2 && (T > 1 || dflash_ || !raw_greedy);
     if (rank1_needs_out) {
         rt_.comm()->send_bytes_from_rank0(0, out_dev_[0], out_dev_[1], sizeof(StepOutDev), s);
     }
@@ -445,10 +539,16 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
 #endif
         const bool overlap_fold = draft || dflash_;
         const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
-        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
-                    bg ? bg_fold_ctas : 0, fold_layers);
+        const cudaStream_t fs   = bg ? bg : s;
+        const int8_t* wpath     = mtp_tree_ ? out_dev_[0]->winning_path : nullptr;
+        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, fs,
+                    bg ? bg_fold_ctas : 0, fold_layers, wpath);
         k::ple_fold(st.ple_conv_state_base(), ws.c_record, &out_dev_[0]->licensed_count, T,
-                    bg ? bg : s, &in_dev_[0]->slot);
+                    fs, &in_dev_[0]->slot, wpath);
+        if (mtp_tree_) {
+            fwd.fold_qsa_tree(&in_dev_[0]->positions[0], wpath, &out_dev_[0]->licensed_count,
+                              io.page_table, io.rope, fs);
+        }
     }
     if (dflash_) {
         fwd.dflash_context_materialize(T, &in_dev_[0]->positions[0], &out_dev_[0]->licensed_count,
@@ -474,8 +574,12 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s);
         }
     } else if (draft && mtp_) {
-        enqueue_mtp_rank0(T, ws.X, s, transition_done, raw_greedy);
-        if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s);
+        if (mtp_tree_) {
+            enqueue_mtp_tree_rank0(T, ws.X, s);
+        } else {
+            enqueue_mtp_rank0(T, ws.X, s, transition_done, raw_greedy);
+            if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s);
+        }
     }
     fwd.join_background(s);
     step_copy(out_mapped_, out_dev_[0], sizeof(StepOutDev), s);
@@ -499,6 +603,7 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
                           st.num_pages()};
     io.rope.rope_delta = &in_dev_[1]->rope_delta;
     io.loop_passes     = loop4hc_active ? 0 : 1;
+    io.tree            = (mtp_tree_ && T > 1) ? &in_dev_[1]->tree : nullptr;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(1).mixer(), ws.X, T, ws.mix, s);
@@ -519,13 +624,14 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
             k::sample_shard_topk_push(ws.logits_shard, T, half, half, dims::kVocab, config_dev_[1],
                                       nullptr, in_dev_[1]->drafts, &in_dev_[1]->k, T - 1,
                                       ws.accept_ws, ws.accept_ws_bytes, comm->logit_topk_recv(0),
-                                      comm->logit_topk_flag(0), comm->logit_topk_seq(1), s);
+                                      comm->logit_topk_flag(0), comm->logit_topk_seq(1), s,
+                                      io.tree);
         }
     } else {
         rt_.comm()->gather_logits_hi_f32(1, T, half, half, dims::kVocab, ws.logits_shard,
                                          rt_.ws(0).logits, s);
     }
-    const bool need_out = (T > 1 || (draft && mtp_) || dflash_ || !raw_greedy);
+    const bool need_out = (T > 1 || dflash_ || !raw_greedy);
     if (need_out) {
         rt_.comm()->send_bytes_from_rank0(1, nullptr, nullptr, sizeof(StepOutDev), s);
         if (!raw_greedy) step_sync_token_counts(out_dev_[1], config_dev_[1], s);
@@ -539,12 +645,18 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
 #else
         const int32_t bg_fold_ctas = 128;
 #endif
-        const bool overlap_fold = (draft && mtp_) || dflash_;
+        const bool overlap_fold = dflash_;
         const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
-        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
-                    bg ? bg_fold_ctas : 0, fold_layers);
+        const cudaStream_t fs   = bg ? bg : s;
+        const int8_t* wpath     = mtp_tree_ ? out_dev_[1]->winning_path : nullptr;
+        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, fs,
+                    bg ? bg_fold_ctas : 0, fold_layers, wpath);
         k::ple_fold(st.ple_conv_state_base(), ws.c_record, &out_dev_[1]->licensed_count, T,
-                    bg ? bg : s, &in_dev_[1]->slot);
+                    fs, &in_dev_[1]->slot, wpath);
+        if (mtp_tree_) {
+            fwd.fold_qsa_tree(&in_dev_[1]->positions[0], wpath, &out_dev_[1]->licensed_count,
+                              io.page_table, io.rope, fs);
+        }
     }
     if (dflash_) {
         fwd.dflash_context_materialize(T, &in_dev_[1]->positions[0], &out_dev_[1]->licensed_count,
@@ -564,8 +676,6 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
                                        S);
             }
         }
-    } else if (draft && mtp_) {
-        enqueue_mtp_rank1(T, ws.X, s);
     }
     fwd.join_background(s);
 }
@@ -594,6 +704,7 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
                                               &in_dev_[std::size_t(r)]->slot, st.num_pages()};
         io[std::size_t(r)].rope.rope_delta = &in_dev_[std::size_t(r)]->rope_delta;
         io[std::size_t(r)].loop_passes     = loop4hc_active ? 0 : 1;
+        io[std::size_t(r)].tree            = (mtp_tree_ && T > 1) ? &in_dev_[std::size_t(r)]->tree : nullptr;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
     run_all_layers_tp2(rt_.forward(0), rt_.forward(1), io[0], io[1], s0, s1, rt_.device(0),
@@ -625,7 +736,8 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
             k::sample_shard_topk_push(ws1.logits_shard, T, half, half, dims::kVocab, config_dev_[1],
                                       nullptr, in_dev_[1]->drafts, &in_dev_[1]->k, T - 1,
                                       ws1.accept_ws, ws1.accept_ws_bytes, comm->logit_topk_recv(0),
-                                      comm->logit_topk_flag(0), comm->logit_topk_seq(1), s1);
+                                      comm->logit_topk_flag(0), comm->logit_topk_seq(1), s1,
+                                      io[1].tree);
         }
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
         if (T == 1) {
@@ -647,10 +759,10 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
             if (raw_greedy) {
                 step_greedy_verify_accept_tp2(ws0.logits_shard, T, half, in_dev_[0], out_dev_[0],
                                               scratch_[0], st0.gdn_control(), config_dev_[0],
-                                              draft && mtp_, comm->logit_topk_recv(0),
+                                              draft && mtp_ && !mtp_tree_, comm->logit_topk_recv(0),
                                               comm->logit_topk_flag(0), comm->logit_topk_seq(0),
                                               s0);
-                transition_done = draft && mtp_;
+                transition_done = draft && mtp_ && !mtp_tree_;
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(&out_dev_[0]->length, &in_dev_[0]->length,
                                            sizeof(int32_t), cudaMemcpyDeviceToDevice, s0));
@@ -660,7 +772,8 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
                     out_dev_[0]->licensed, &out_dev_[0]->licensed_count, &out_dev_[0]->accepted,
                     ws0.accept_ws, ws0.accept_ws_bytes, comm->logit_topk_recv(0),
                     comm->logit_topk_flag(0), comm->logit_topk_seq(0), s0, dists_->next,
-                    &in_dev_[0]->draft_kind);
+                    &in_dev_[0]->draft_kind, io[0].tree,
+                    mtp_tree_ ? out_dev_[0]->winning_path : nullptr);
                 step_set_gdn_commit(out_dev_[0], st0.gdn_control(), s0);
             }
         }
@@ -692,8 +805,8 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
             if (raw_greedy) {
                 step_greedy_verify_accept(ws0.logits, T, dims::kVocab, in_dev_[0], out_dev_[0],
                                           scratch_[0], st0.gdn_control(), config_dev_[0],
-                                          draft && mtp_, s0);
-                transition_done = draft && mtp_;
+                                          draft && mtp_ && !mtp_tree_, s0);
+                transition_done = draft && mtp_ && !mtp_tree_;
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(&out_dev_[0]->length, &in_dev_[0]->length,
                                            sizeof(int32_t), cudaMemcpyDeviceToDevice, s0));
@@ -702,12 +815,13 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
                                       &out_dev_[0]->length, &out_dev_[0]->anchor,
                                       out_dev_[0]->licensed, &out_dev_[0]->licensed_count,
                                       &out_dev_[0]->accepted, ws0.accept_ws, ws0.accept_ws_bytes,
-                                      s0, dists_->next, &in_dev_[0]->draft_kind);
+                                      s0, dists_->next, &in_dev_[0]->draft_kind, io[0].tree,
+                                      mtp_tree_ ? out_dev_[0]->winning_path : nullptr);
                 step_set_gdn_commit(out_dev_[0], st0.gdn_control(), s0);
             }
         }
     }
-    const bool rank1_needs_out = (T > 1 || (draft && mtp_) || dflash_ || !raw_greedy);
+    const bool rank1_needs_out = (T > 1 || dflash_ || !raw_greedy);
     if (rank1_needs_out) {
         comm->send_bytes_from_rank0(0, out_dev_[0], out_dev_[1], sizeof(StepOutDev), s0);
         CUDA_CHECK(cudaSetDevice(rt_.device(1)));
@@ -717,15 +831,29 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
     if (T > 1) {
         const int32_t fold_layers = loop4hc_active ? st0.num_gdn_layers() : dims::kGdnLayers;
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        k::gdn_fold(st0.gdn_pool(), st0.gdn_records(), st0.gdn_control(), T, s0, 0, fold_layers);
+        const int8_t* wpath0 = mtp_tree_ ? out_dev_[0]->winning_path : nullptr;
+        k::gdn_fold(st0.gdn_pool(), st0.gdn_records(), st0.gdn_control(), T, s0, 0, fold_layers,
+                    wpath0);
         k::ple_fold(st0.ple_conv_state_base(), ws0.c_record, &out_dev_[0]->licensed_count, T, s0,
-                    &in_dev_[0]->slot);
+                    &in_dev_[0]->slot, wpath0);
+        if (mtp_tree_) {
+            rt_.forward(0).fold_qsa_tree(&in_dev_[0]->positions[0], wpath0,
+                                         &out_dev_[0]->licensed_count, io[0].page_table,
+                                         io[0].rope, s0);
+        }
         CUDA_CHECK(cudaSetDevice(rt_.device(1)));
         ModelState& st1 = rt_.state(1);
+        const int8_t* wpath1 = mtp_tree_ ? out_dev_[1]->winning_path : nullptr;
         step_set_gdn_commit(out_dev_[1], st1.gdn_control(), s1);
-        k::gdn_fold(st1.gdn_pool(), st1.gdn_records(), st1.gdn_control(), T, s1, 0, fold_layers);
+        k::gdn_fold(st1.gdn_pool(), st1.gdn_records(), st1.gdn_control(), T, s1, 0, fold_layers,
+                    wpath1);
         k::ple_fold(st1.ple_conv_state_base(), ws1.c_record, &out_dev_[1]->licensed_count, T, s1,
-                    &in_dev_[1]->slot);
+                    &in_dev_[1]->slot, wpath1);
+        if (mtp_tree_) {
+            rt_.forward(1).fold_qsa_tree(&in_dev_[1]->positions[0], wpath1,
+                                         &out_dev_[1]->licensed_count, io[1].page_table,
+                                         io[1].rope, s1);
+        }
     }
     if (dflash_) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
@@ -773,14 +901,13 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
             t1.join();
         }
     } else if (draft && mtp_) {
-        std::thread t1([&] {
-            CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-            enqueue_mtp_rank1(T, rt_.ws(1).X, s1);
-        });
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-        enqueue_mtp_rank0(T, ws0.X, s0, transition_done, raw_greedy);
-        if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
-        t1.join();
+        if (mtp_tree_) {
+            enqueue_mtp_tree_rank0(T, ws0.X, s0);
+        } else {
+            enqueue_mtp_rank0(T, ws0.X, s0, transition_done, raw_greedy);
+            if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
+        }
     }
     CUDA_CHECK(cudaSetDevice(rt_.device(0)));
     step_copy(out_mapped_, out_dev_[0], sizeof(StepOutDev), s0);
@@ -863,10 +990,6 @@ void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s, bool loop4hc_a
     if (dflash_) {
         fwd.dflash_context_materialize_batched(B, batched_in_dev_[1]->positions,
                                                batched_in_dev_[1]->slot_ids, s);
-    } else if (mtp_) {
-        StepIo mio = io;
-        mio.tokens = batched_out_dev_[1]->sampled;
-        fwd.mtp_layer_kv_prep(ws.X, mio, s);
     }
 }
 
@@ -926,9 +1049,6 @@ void StepRunner::enqueue_batched_tp2_eager(int32_t B, bool loop4hc_active) {
         rt_.forward(1).dflash_context_materialize_batched(B, batched_in_dev_[1]->positions,
                                                           batched_in_dev_[1]->slot_ids, s1);
     } else if (mtp_) {
-        StepIo mio1 = io[1];
-        mio1.tokens = batched_out_dev_[1]->sampled;
-        rt_.forward(1).mtp_layer_kv_prep(ws1.X, mio1, s1);
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
         StepIo mio0 = io[0];
         mio0.tokens = batched_out_dev_[0]->sampled;
@@ -946,9 +1066,25 @@ StepResult StepRunner::finish(double seconds, bool draft, int32_t slot) {
         throw std::runtime_error("step produced an invalid token count");
     }
     std::memcpy(r.licensed, out_host_->licensed, sizeof(int32_t) * std::size_t(r.count));
-    const int32_t max_d = dflash_ ? (rt_.options().dflash_hops * k::kDflashDraftSlots) : kMtpDrafts;
-    r.mtp_count         = draft ? max_d : 0;
-    if (draft) std::memcpy(r.mtp_drafts, out_host_->mtp_drafts, sizeof(int32_t) * std::size_t(max_d));
+    if (mtp_tree_) {
+        if (draft && out_host_->next_tree.active && out_host_->next_tree.num_nodes > 1) {
+            r.next_tree = out_host_->next_tree;
+            r.mtp_count = std::min<int32_t>(out_host_->next_tree.num_nodes - 1, kStepMaxTokens - 1);
+            std::memcpy(r.mtp_drafts, out_host_->mtp_drafts,
+                        sizeof(int32_t) * std::size_t(r.mtp_count));
+        } else {
+            r.next_tree.active = 0;
+            r.mtp_count        = 0;
+        }
+    } else {
+        const int32_t max_d =
+            dflash_ ? (rt_.options().dflash_hops * k::kDflashDraftSlots) : rt_.options().mtp_drafts;
+        r.mtp_count = draft ? max_d : 0;
+        if (draft) {
+            std::memcpy(r.mtp_drafts, out_host_->mtp_drafts,
+                        sizeof(int32_t) * std::size_t(max_d));
+        }
+    }
     if (logit_diagnostics_) {
         std::memcpy(r.target_gap, out_host_->target_gap, sizeof(float) * std::size_t(r.count));
     }
@@ -1056,7 +1192,10 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
         }
     }
     const int32_t pos       = rt_.position(slot);
-    const bool draft_mtp    = mtp_ && rt_.options().max_context - pos >= kMtpDrafts - 1;
+    const int32_t mtp_margin =
+        mtp_tree_ ? (rt_.options().mtp_tree_width * rt_.options().mtp_tree_depth)
+                  : (rt_.options().mtp_drafts - 1);
+    const bool draft_mtp    = mtp_ && rt_.options().max_context - pos >= mtp_margin;
     const bool draft_dflash = dflash_ && rt_.options().max_context - pos >= 1;
     const bool draft        = draft_mtp || draft_dflash;
     if (draft_dflash) {
@@ -1112,24 +1251,11 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
         }
     } else if (draft_mtp) {
-        if (tp2) {
-            CUDA_CHECK(cudaMemcpyAsync(x_ar_[0], x_last0, sizeof(float) * dims::kStreamHidden,
-                                       cudaMemcpyDeviceToDevice, s0));
-            std::thread t1([&] {
-                CUDA_CHECK(cudaSetDevice(rt_.device(1)));
-                cudaStream_t s1      = rt_.stream(1);
-                const float* x_last1 = rt_.ws(1).X + std::size_t(rows - 1) * dims::kStreamHidden;
-                CUDA_CHECK(cudaMemcpyAsync(x_ar_[1], x_last1, sizeof(float) * dims::kStreamHidden,
-                                           cudaMemcpyDeviceToDevice, s1));
-                enqueue_mtp_rank1(1, x_ar_[1], s1);
-            });
-            CUDA_CHECK(cudaSetDevice(rt_.device(0)));
-            enqueue_mtp_rank0(1, x_ar_[0], s0, /*transition_done=*/false, raw_greedy);
-            if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
-            t1.join();
+        CUDA_CHECK(cudaMemcpyAsync(x_ar_[0], x_last0, sizeof(float) * dims::kStreamHidden,
+                                   cudaMemcpyDeviceToDevice, s0));
+        if (mtp_tree_) {
+            enqueue_mtp_tree_rank0(1, x_ar_[0], s0);
         } else {
-            CUDA_CHECK(cudaMemcpyAsync(x_ar_[0], x_last0, sizeof(float) * dims::kStreamHidden,
-                                       cudaMemcpyDeviceToDevice, s0));
             enqueue_mtp_rank0(1, x_ar_[0], s0, /*transition_done=*/false, raw_greedy);
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
         }
@@ -1146,7 +1272,7 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
 }
 
 StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts,
-                            int32_t slot, bool loop4hc_active) {
+                            int32_t slot, bool loop4hc_active, const TreeSpecDev* tree) {
     check_slot(slot);
     ensure_paged_mode_graphs();
     const int32_t k = int32_t(drafts.size());
@@ -1160,8 +1286,11 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     if (effective_loop && rt_.loop4hc_needs_sync(slot)) {
         rt_.sync_loop4hc_extra_passes(slot);
     }
-    const int l_idx       = effective_loop ? 1 : 0;
-    const bool draft      = (mtp_ && rt_.options().max_context - p0 - T >= kMtpDrafts - 1) ||
+    const int l_idx          = effective_loop ? 1 : 0;
+    const int32_t mtp_margin =
+        mtp_tree_ ? (rt_.options().mtp_tree_width * rt_.options().mtp_tree_depth)
+                  : (rt_.options().mtp_drafts - 1);
+    const bool draft      = (mtp_ && rt_.options().max_context - p0 - T >= mtp_margin) ||
                             (dflash_ && rt_.options().max_context - p0 - T >= 1);
     const bool graph      = use_graphs_ && ((!mtp_ && !dflash_) || draft);
     const bool tp2        = rt_.tp_size() == 2;
@@ -1179,11 +1308,22 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->k          = k;
     in_host_->length     = p0;
     in_host_->seq        = seq;
-    in_host_->draft_kind = mtp_drafts && k > 0 && k <= last_mtp_count_[std::size_t(slot)] &&
+    in_host_->draft_kind = !mtp_tree_ && mtp_drafts && k > 0 &&
+                           k <= last_mtp_count_[std::size_t(slot)] &&
                            std::equal(drafts.begin(), drafts.end(),
                                       last_mtp_[std::size_t(slot)].begin());
     in_host_->slot       = slot;
     in_host_->rope_delta = rt_.mrope_pos_delta(slot);
+    if (mtp_tree_ && T > 1) {
+        if (tree != nullptr && tree->active && tree->num_nodes == T) {
+            in_host_->tree = *tree;
+        } else {
+            std::int8_t lin_par[kTreeMaxNodes];
+            lin_par[0] = -1;
+            for (int32_t j = 1; j < T; ++j) lin_par[j] = static_cast<std::int8_t>(j - 1);
+            in_host_->tree = make_tree_spec_host(lin_par, T);
+        }
+    }
 
     if (graph && !graphs_[0][std::size_t(l_idx)][std::size_t(g_idx)][std::size_t(T)]) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
@@ -1214,8 +1354,13 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     }
     const auto t0 = std::chrono::steady_clock::now();
     // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch.
-    rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(slot),
-                                  rt_.ple_staging_host());
+    if (mtp_tree_ && T > 1 && in_host_->tree.active) {
+        rt_.ple_store().gather_tree_tokens(in_host_->tokens, in_host_->tree.parent, T,
+                                           rt_.ngram_history(slot), rt_.ple_staging_host());
+    } else {
+        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(slot),
+                                      rt_.ple_staging_host());
+    }
     if (dflash_) {
         CUDA_CHECK(cudaSetDevice(rt_.device(0)));
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1), slot);

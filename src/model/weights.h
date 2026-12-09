@@ -123,6 +123,7 @@ struct EmbeddingTable {
 struct WeightsOptions {
     bool dense_bf16                       = false;
     bool load_mtp_experts                 = true;
+    bool mtp_unsharded                    = false;
     int read_threads                      = 8;
     int tp_size                           = 1;
     int tp_rank                           = 0;

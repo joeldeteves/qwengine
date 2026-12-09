@@ -92,13 +92,13 @@ class SpeculationController {
   static constexpr int kMaxMtpDrafts = 3;
   static constexpr int kMaxDflashHopDrafts = 7;
   static constexpr int kMaxDflashDrafts = 14;
-  static constexpr int kMaxModelDrafts = 14;
+  static constexpr int kMaxModelDrafts = 15;
   static constexpr int kMaxLookupDrafts = 15;
   static constexpr std::array<int, 3> kLookupWindows{8, 4, 2};
   static constexpr std::array<double, kMaxModelDrafts> kMtpAcceptance{
-      0.70, 0.65, 0.65, 0.60, 0.55, 0.50, 0.45, 0.42, 0.40, 0.38, 0.36, 0.34, 0.32, 0.30};
+      0.70, 0.65, 0.65, 0.60, 0.55, 0.50, 0.45, 0.42, 0.40, 0.38, 0.36, 0.34, 0.32, 0.30, 0.28};
   static constexpr std::array<double, kMaxModelDrafts> kDflashAcceptance{
-      0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68, 0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50};
+      0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68, 0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50, 0.48};
   static constexpr double kStartWeight = 10.0;   // observations a starting value counts as
   static constexpr double kMaxWeight = 50.0, kMinWeight = 5.0;
   static constexpr double kWeightDecay = 0.99;   // per round that does not offer the position

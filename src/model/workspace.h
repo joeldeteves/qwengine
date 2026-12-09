@@ -22,6 +22,7 @@ struct WorkspaceOptions {
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
   bool has_dflash = false;           // allocate DFlash2 tap + block scratch
+  bool mtp_unsharded = false;        // rank-0 unsharded MTP needs tp=1 QSA/shared_h scratch
   int32_t tp = 1;                    // tensor-parallel factor (1 or 2)
   int32_t loop4hc_passes = 1;        // Loop4-HC recurrent passes (1 = disabled)
   bool loop4hc_prompt_split = false; // Prompt-Split only needs decode/verify tap rows (16)
@@ -80,12 +81,15 @@ struct Workspace {
   __nv_bfloat16* V = nullptr;         // [T][2560]
   __nv_bfloat16* c_record = nullptr;  // [T][10240]
 
-  // MTP.
-  float* X_mtp = nullptr;           // [T][4][2560]
-  __nv_bfloat16* hid_n = nullptr;   // [T][10240]
-  __nv_bfloat16* h = nullptr;       // [T*4][2560]
-  __nv_bfloat16* e = nullptr;       // [T][2560]
-  __nv_bfloat16* emb_n = nullptr;   // [T][2560]
+  // MTP & Tree-MTP.
+  float* X_mtp = nullptr;            // [T][4][2048]
+  float* X_mtp_bridge = nullptr;     // [16][4][2048] gathered winning_path hidden states
+  float* x_beam[2] = {};             // [2][4][4][2048] ping-pong beam hidden states (W <= 4)
+  __nv_bfloat16* qsa_idx_raw = nullptr;  // [num_main_qsa][16][128] tree indexer raw keys
+  __nv_bfloat16* hid_n = nullptr;    // [T][8192]
+  __nv_bfloat16* h = nullptr;        // [T*4][2048]
+  __nv_bfloat16* e = nullptr;        // [T][2048]
+  __nv_bfloat16* emb_n = nullptr;    // [T][2048]
 
   // Head.
   float* logits = nullptr;        // [logit_rows][248320] (full vocab on rank 0; unused on rank 1)

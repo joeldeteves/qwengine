@@ -290,6 +290,107 @@ __global__ __launch_bounds__(5 * 32) void indexer_prepare_batched_kernel(
     }
 }
 
+// Tree-verify indexer prepare: one CTA (5 warps = 160 threads) per tree node t.
+// Warps 0..3 compute q_idx[t][0..3] using logical position positions[0] + tree->depth[t] + delta.
+// Warp 4 copies raw key idx[t][512..639] -> idx_raw_out[t][0..127] without mutating ring/block_keys.
+// If tree == nullptr || !tree->active, caller should use indexer_prepare instead; for CUDA-graph
+// compatibility where tree->active is device-resident, we also handle !tree->active cleanly on device.
+__global__ __launch_bounds__(5 * 32) void indexer_prepare_tree_kernel(
+    const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
+    std::int32_t tokens, const float2* __restrict__ q_norm, __nv_bfloat16* __restrict__ q_idx,
+    __nv_bfloat16* __restrict__ idx_raw_out, const TreeSpecDev* __restrict__ tree,
+    QsaRopeView rope) {
+    pdl_trigger();
+    pdl_wait();
+    idx                  = pdl_coherent(idx);
+    const int token      = static_cast<int>(blockIdx.x);
+    if (token >= tokens) return;
+    const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    const int lane       = static_cast<int>(threadIdx.x) & 31;
+    const std::int32_t p0 =
+        (tree != nullptr && tree->active) ? (positions[0] + tree->base_pos_offset) : positions[0];
+    const std::int32_t logical_pos =
+        (tree != nullptr && tree->active)
+            ? (p0 + static_cast<std::int32_t>(tree->depth[token]))
+            : positions[token];
+    const std::int32_t delta = rope.rope_deltas ? rope.rope_deltas[token]
+                             : (rope.rope_delta ? *rope.rope_delta : 0);
+
+    if (warp < qsa::kIdxHeads) {
+        const auto* src = reinterpret_cast<const __nv_bfloat162*>(
+            idx + static_cast<std::int64_t>(token) * qsa::kIdxLd + warp * qsa::kIdxDim);
+        float2 x[2] = {__bfloat1622float2(src[lane]), __bfloat1622float2(src[lane + 32])};
+        __nv_bfloat162 out[2];
+        idx_norm_rope_row(x, q_norm, logical_pos + delta, lane, out);
+        auto* dst = reinterpret_cast<__nv_bfloat162*>(
+            q_idx + static_cast<std::int64_t>(token * qsa::kIdxHeads + warp) * qsa::kIdxDim);
+        dst[lane]      = out[0];
+        dst[lane + 32] = out[1];
+    } else if (idx_raw_out != nullptr && lane < 16) {
+        const int4 value = load_vec<int4>(idx + static_cast<std::int64_t>(token) * qsa::kIdxLd +
+                                          qsa::kIdxHeads * qsa::kIdxDim + lane * 8);
+        store_vec(idx_raw_out + static_cast<std::int64_t>(token) * qsa::kIdxDim + lane * 8, value);
+    }
+}
+
+// Single-warp tree indexer fold: replays winning_path[0..commit-1] sequentially into ring
+// and any newly completed 4-token block_keys, bit-identical to commit sequential T=1 steps.
+__global__ __launch_bounds__(32) void indexer_fold_tree_kernel(
+    const __nv_bfloat16* __restrict__ idx_raw, const std::int32_t* __restrict__ base_pos,
+    const std::int8_t* __restrict__ winning_path, const std::int32_t* __restrict__ commit,
+    const float2* __restrict__ k_norm, __nv_bfloat16* __restrict__ ring,
+    __nv_bfloat16* __restrict__ block_keys, PageTableView pt, QsaRopeView rope) {
+    const int lane  = static_cast<int>(threadIdx.x);
+    const int n     = *commit;
+    if (n <= 0) return;
+    const int p0               = *base_pos;
+    const std::int32_t delta   = rope.rope_delta ? *rope.rope_delta : 0;
+    const int slot             = paged_kv_slot(pt, 0);
+    __nv_bfloat16* slot_ring   = ring + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+    const std::int32_t* pt_row = paged_kv_slot_row(pt, 0);
+
+    for (int i = 0; i < n; ++i) {
+        const int p    = p0 + i;
+        const int node = static_cast<int>(winning_path[i]);
+        if (lane < 16) {
+            const int4 value = load_vec<int4>(
+                idx_raw + static_cast<std::int64_t>(node) * qsa::kIdxDim + lane * 8);
+            store_vec(slot_ring + (p % qsa::kRing) * qsa::kIdxDim + lane * 8, value);
+        }
+        __syncwarp();
+        if ((p & (qsa::kBlock - 1)) == (qsa::kBlock - 1)) {
+            const int block = p / qsa::kBlock;
+            float2 sum[2]   = {make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)};
+#pragma unroll
+            for (int j = 0; j < qsa::kBlock; ++j) {
+                const int q_pos = block * qsa::kBlock + j;
+                const auto* raw2 = reinterpret_cast<const __nv_bfloat162*>(
+                    slot_ring + (q_pos % qsa::kRing) * qsa::kIdxDim);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const float2 v = __bfloat1622float2(raw2[lane + 32 * s]);
+                    sum[s].x       = __fadd_rn(sum[s].x, v.x);
+                    sum[s].y       = __fadd_rn(sum[s].y, v.y);
+                }
+            }
+            float2 x[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                x[s] = __bfloat1622float2(
+                    __floats2bfloat162_rn(sum[s].x * 0.25f, sum[s].y * 0.25f));
+            }
+            __nv_bfloat162 out[2];
+            idx_norm_rope_row(x, k_norm, block * qsa::kBlock + delta, lane, out);
+            const int phys_block = (paged_kv_resolve_row(pt_row, block >> 4) << 4) | (block & 15);
+            auto* dst = reinterpret_cast<__nv_bfloat162*>(
+                block_keys + static_cast<std::int64_t>(phys_block) * qsa::kIdxDim);
+            dst[lane]      = out[0];
+            dst[lane + 32] = out[1];
+            __syncwarp();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Score: scores[t][b] = sum_h relu(q[t][h] . k[b]) / sqrt(128), FP32 from bf16 m16n8k16 MMA.
 // One CTA = 4 warps = 16 query tokens (warp w: tokens 4w..4w+3, its 16 MMA rows are the 16
@@ -328,7 +429,8 @@ __device__ __forceinline__ void score_load_tile(__nv_bfloat16* tile,
 __global__ __launch_bounds__(kScoreWarps * 32) void indexer_score_kernel(
     const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ block_keys,
     const std::int32_t* __restrict__ positions, std::int32_t tokens, std::int32_t max_blocks,
-    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld, PageTableView pt) {
+    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld, PageTableView pt,
+    const TreeSpecDev* __restrict__ tree) {
     __shared__ alignas(16) __nv_bfloat16 tiles[2][kScoreTileBlocks * kScoreStride];
     pdl_trigger();
     pdl_wait();
@@ -340,8 +442,12 @@ __global__ __launch_bounds__(kScoreWarps * 32) void indexer_score_kernel(
     const int token_base = static_cast<int>(blockIdx.y) * kScoreTokens;
 
     // Highest block count among this CTA's queries; all-dense CTAs have nothing to score.
+    // In tree mode, all tree nodes score only the committed prefix blocks (positions[0] / 4).
     const int last_token = min(tokens, token_base + kScoreTokens) - 1;
-    const int nb_max     = min(max_blocks, (positions[last_token] + 1) / qsa::kBlock);
+    const int nb_raw     = (tree != nullptr && tree->active)
+                               ? ((positions[0] + tree->base_pos_offset) / qsa::kBlock)
+                               : ((positions[last_token] + 1) / qsa::kBlock);
+    const int nb_max     = min(max_blocks, nb_raw);
     if (nb_max <= qsa::kTopBlocks) return;
     const int tile_first = static_cast<int>(blockIdx.x) * tiles_per_cta;
     const int tile_last  = min(tile_first + tiles_per_cta, (nb_max + kScoreTileBlocks - 1) /
@@ -629,7 +735,7 @@ __device__ RadixResult radix_select(int want, Visit visit, SelectShared& sh) {
 __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
     const float* __restrict__ scores, std::int32_t max_blocks, std::int32_t ld,
     const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ selected,
-    std::int32_t* __restrict__ counts) {
+    std::int32_t* __restrict__ counts, const TreeSpecDev* __restrict__ tree) {
     static_assert(kSelectThreads * 4 == kBitmapWords, "four bitmap words per thread");
     __shared__ SelectShared sh;
     pdl_trigger();
@@ -639,7 +745,10 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
     const int lane   = thread & 31;
     const int warp   = thread >> 5;
     const int token  = static_cast<int>(blockIdx.x);
-    const int nb     = min(max_blocks, (positions[token] + 1) / qsa::kBlock);
+    const int nb_raw = (tree != nullptr && tree->active)
+                           ? ((positions[0] + tree->base_pos_offset) / qsa::kBlock)
+                           : ((positions[token] + 1) / qsa::kBlock);
+    const int nb     = min(max_blocks, nb_raw);
     std::int32_t* out = selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks;
     if (nb <= qsa::kTopBlocks) {
         for (int i = thread; i < nb; i += kSelectThreads) out[i] = i;
@@ -883,10 +992,40 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks) {
     return rows * static_cast<std::size_t>(score_ld(std::max(max_blocks, 0))) * sizeof(float);
 }
 
+void indexer_prepare_tree(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
+                          const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
+                          __nv_bfloat16* block_keys, __nv_bfloat16* q_idx,
+                          __nv_bfloat16* idx_raw_out, const TreeSpecDev* tree, cudaStream_t stream,
+                          PageTableView pt, QsaRopeView rope) {
+    if (tokens <= 0) return;
+    if (tree == nullptr) {
+        indexer_prepare(idx, positions, tokens, q_norm, k_norm, ring, block_keys, q_idx, stream, pt,
+                        rope);
+        return;
+    }
+    const auto* qn = reinterpret_cast<const float2*>(q_norm);
+    CUDA_CHECK(pdl_launch(indexer_prepare_tree_kernel, dim3(static_cast<unsigned>(tokens)),
+                          dim3(5 * 32), 0, stream, idx, positions, tokens, qn, q_idx, idx_raw_out,
+                          tree, rope));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void indexer_fold_tree(const __nv_bfloat16* idx_raw, const int32_t* base_pos,
+                       const int8_t* winning_path, const int32_t* commit, const float* k_norm,
+                       __nv_bfloat16* ring, __nv_bfloat16* block_keys, cudaStream_t stream,
+                       PageTableView pt, QsaRopeView rope) {
+    const auto* kn = reinterpret_cast<const float2*>(k_norm);
+    indexer_fold_tree_kernel<<<dim3(1), dim3(32), 0, stream>>>(idx_raw, base_pos, winning_path,
+                                                               commit, kn, ring, block_keys, pt,
+                                                               rope);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream, PageTableView pt) {
+                        int32_t* counts, cudaStream_t stream, PageTableView pt,
+                        const TreeSpecDev* tree) {
     if (tokens <= 0) return;
     if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk: negative max_blocks");
     const bool need_scores = max_blocks > qsa::kTopBlocks;
@@ -923,13 +1062,14 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
                     static_cast<const __nv_bfloat16*>(
                         q_idx + static_cast<std::int64_t>(begin) * qsa::kIdxHeads * qsa::kIdxDim),
                     static_cast<const __nv_bfloat16*>(block_keys), positions + begin, chunk,
-                    max_blocks, tiles_per_cta, scores, ld, pt));
+                    max_blocks, tiles_per_cta, scores, ld, pt, tree));
                 CUDA_CHECK(cudaGetLastError());
             }
         }
         CUDA_CHECK(pdl_launch(indexer_select_kernel, dim3(chunk), dim3(kSelectThreads), 0, stream,
                               static_cast<const float*>(scores), max_blocks, ld, positions + begin,
-                              selected + static_cast<std::int64_t>(begin) * qsa::kTopBlocks, counts + begin));
+                              selected + static_cast<std::int64_t>(begin) * qsa::kTopBlocks,
+                              counts + begin, tree));
         CUDA_CHECK(cudaGetLastError());
     }
 }

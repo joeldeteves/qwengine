@@ -52,6 +52,10 @@ struct NgramHistory {
 void ngram_row_ids(const PleParams& p, const std::int32_t* tokens, int T,
                    const NgramHistory& history, std::uint64_t* out);
 
+// Tree variant: node t hashes (parent[t], token[t]) and (grandparent[t], parent[t], token[t]).
+void ngram_row_ids_tree(const PleParams& p, const std::int32_t* tokens, const std::int8_t* parent,
+                        int T, const NgramHistory& history, std::uint64_t* out);
+
 class PleStore {
 public:
     explicit PleStore(const SafetensorsModel& model, std::int32_t eos = dims::kEosToken);
@@ -70,6 +74,10 @@ public:
     // Gathers raw FP8 E4M3 rows [T][16][128] into `staging` (T * 2048 bytes, 16-byte aligned).
     void gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
                        std::uint8_t* staging);
+
+    // Tree variant: gathers raw FP8 E4M3 rows [T][16][128] using tree parent indices.
+    void gather_tree_tokens(const std::int32_t* tokens, const std::int8_t* parent, int T,
+                            const NgramHistory& history, std::uint8_t* staging);
 
 private:
     struct MappedFile {

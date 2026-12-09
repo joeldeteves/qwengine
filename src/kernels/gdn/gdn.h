@@ -34,6 +34,8 @@
 // Prefill paths (eager; host scalars are read at launch): gdn_conv_prefill and gdn_prefill
 // (chunked for the leading T - T%64 tokens, chunk 64, then a recurrent tail; any T >= 1).
 
+#include "core/tree_spec.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -161,6 +163,12 @@ void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
                      std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
                      std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream);
 
+// Tree-verify conv record (T = 1..16): node t reads 3 ancestor taps via tree->parent[t].
+void gdn_conv_record_tree(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
+                          std::int32_t layer, const GdnStepControl* control,
+                          const TreeSpecDev* tree, const GdnRecords& records, std::int32_t tokens,
+                          __nv_bfloat16* conv_out, cudaStream_t stream);
+
 // Prefill (eager), any T >= 1: reads history `state_in`, writes conv_out and the trailing
 // history to `state_out` (may alias state_in).
 void gdn_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
@@ -197,15 +205,19 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
                           const GdnStepControl* control, const GdnRecords& records,
                           std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream);
 
-// One launch for all 36 layers: replays record columns [0, commit) from the source slot into the
-// destination slot (recurrent state and conv history = tail3(old history ‖ conv record[0:commit])).
-// commit = 0 copies the source image. `width` is the record width of the step (1..16). `ctas` > 0
-// runs that many CTAs, each sweeping its share of the 13824 (head, layer, state tile) tiles, for a
-// background launch that leaves most SMs to concurrent work; 0 launches one CTA per tile. The
-// result does not depend on it.
+// TreeWY verify record (T = 1..16): single-read S_0 + T x T lower-triangular solve; no state write.
+void gdn_recurrent_record_tree(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                               const GdnStatePool& pool, std::int32_t layer,
+                               const GdnStepControl* control, const TreeSpecDev* tree,
+                               const GdnRecords& records, std::int32_t tokens, __nv_bfloat16* core,
+                               cudaStream_t stream);
+
+// One launch for all GDN layers: replays record columns winning_path[0..commit-1] (or 0..commit-1
+// when winning_path == nullptr) from source_slot into destination_slot, bit-identical to commit
+// sequential T=1 steps.
 void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
               std::int32_t width, cudaStream_t stream, std::int32_t ctas = 0,
-              std::int32_t fold_layers = 0);
+              std::int32_t fold_layers = 0, const std::int8_t* winning_path = nullptr);
 
 // Swaps control->source_slot and control->destination_slot (single-thread kernel).
 void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream);

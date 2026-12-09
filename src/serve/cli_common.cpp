@@ -64,10 +64,11 @@ KvCacheStorage parse_kv_storage(std::string_view value) {
 SpeculativeBackend parse_spec_backend(std::string_view value) {
     if (value == "auto") return SpeculativeBackend::Auto;
     if (value == "mtp") return SpeculativeBackend::Mtp;
+    if (value == "mtp-tree") return SpeculativeBackend::MtpTree;
     if (value == "dflash") return SpeculativeBackend::DFlash;
     if (value == "lookup") return SpeculativeBackend::Lookup;
     if (value == "none") return SpeculativeBackend::None;
-    throw std::invalid_argument("invalid --spec (expected auto|mtp|dflash|lookup|none): " +
+    throw std::invalid_argument("invalid --spec (expected auto|mtp|mtp-tree|dflash|lookup|none): " +
                                 std::string(value));
 }
 
@@ -100,6 +101,26 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dflash_hops = parse_u32(value("--dflash-hops"), "dflash-hops");
         if (options.dflash_hops < 1 || options.dflash_hops > 2) {
             throw std::invalid_argument("--dflash-hops must be 1 or 2");
+        }
+    } else if (arg == "--mtp-drafts") {
+        options.mtp_drafts = parse_u32(value("--mtp-drafts"), "mtp-drafts");
+        if (options.mtp_drafts < 1 || options.mtp_drafts > 7) {
+            throw std::invalid_argument("--mtp-drafts must be in [1,7]");
+        }
+    } else if (arg == "--mtp-tree-width") {
+        options.mtp_tree_width = parse_u32(value("--mtp-tree-width"), "mtp-tree-width");
+        if (options.mtp_tree_width < 1 || options.mtp_tree_width > 4) {
+            throw std::invalid_argument("--mtp-tree-width must be in [1,4]");
+        }
+    } else if (arg == "--mtp-tree-depth") {
+        options.mtp_tree_depth = parse_u32(value("--mtp-tree-depth"), "mtp-tree-depth");
+        if (options.mtp_tree_depth < 2 || options.mtp_tree_depth > 8) {
+            throw std::invalid_argument("--mtp-tree-depth must be in [2,8]");
+        }
+    } else if (arg == "--mtp-tree-budget") {
+        options.mtp_tree_budget = parse_u32(value("--mtp-tree-budget"), "mtp-tree-budget");
+        if (options.mtp_tree_budget < 4 || options.mtp_tree_budget > 16) {
+            throw std::invalid_argument("--mtp-tree-budget must be in [4,16]");
         }
     } else if (arg == "--loop4hc-sidecar") {
         options.loop4hc_sidecar = value("--loop4hc-sidecar");
@@ -261,6 +282,9 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.dflash_hops < 1 || options.dflash_hops > 2) {
         throw std::invalid_argument("--dflash-hops must be 1 or 2");
     }
+    if (options.mtp_drafts < 1 || options.mtp_drafts > 7) {
+        throw std::invalid_argument("--mtp-drafts must be in [1,7]");
+    }
     if (options.loop4hc_passes > 4) {
         throw std::invalid_argument("--loop4hc-passes must be in [1,4]");
     }
@@ -278,6 +302,10 @@ std::string engine_flags_usage() {
            "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
            "  --dflash-hops 1|2         DFlash2 chained draft hops: 1 (7 drafts) or 2 (14 drafts, default 1)\n"
+           "  --mtp-drafts N            linear MTP draft count per step, 1..7 (default 3)\n"
+           "  --mtp-tree-width N        Tree-MTP beam width, 1..4 (default 2)\n"
+           "  --mtp-tree-depth N        Tree-MTP beam depth, 2..8 (default 6)\n"
+           "  --mtp-tree-budget N       Tree-MTP verify node budget T, 4..16 (default 8)\n"
            "  --loop4hc-sidecar PATH    Loop4-HC v3.0 zero-LoRA sidecar (file, dir, or 'auto')\n"
            "  --loop4hc-passes N        Loop4-HC core passes, 1..4 (default 3 when sidecar set, 1 otherwise)\n"
            "  --loop4hc-prompt-split    run 1 pass during prefill and N passes during decode (T_prompt=1 -> T_gen=N)\n"
@@ -289,7 +317,7 @@ std::string engine_flags_usage() {
            "  --parallel N              concurrent sequence slots, 1..8 (default 1)\n"
            "  --batch-min N             min decoding slots for batched decode, 0=auto or 2..8 (default 0)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
-           "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
+           "  --spec auto|mtp|mtp-tree|dflash|lookup|none  speculative decoding source (default auto)\n"
            "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
            "  --no-cuda-graph           eager decode steps\n"

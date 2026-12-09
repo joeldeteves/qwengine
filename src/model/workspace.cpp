@@ -39,15 +39,16 @@ struct LinearShape {
 };
 
 std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
-  const int32_t T  = o.max_tokens;
-  const int32_t tp = o.tp;
+  const int32_t T     = o.max_tokens;
+  const int32_t tp    = o.tp;
+  const int32_t qtp   = o.mtp_unsharded ? 1 : tp;
   const LinearEpilogue out_ep = tp == 1 ? LinearEpilogue::GrWrite : LinearEpilogue::StoreF32;
   const LinearShape fp8[] = {
       {12288 / tp, 2048, LinearEpilogue::StoreBf16, T},
-      {9216 / tp, 2048, LinearEpilogue::StoreBf16, T},
-      {2048, 4096 / tp, out_ep, T},
-      {1024 / tp, 2048, LinearEpilogue::SwiGlu, T},
-      {2048, 512 / tp, LinearEpilogue::SharedScale, T},
+      {9216 / qtp, 2048, LinearEpilogue::StoreBf16, T},
+      {2048, 4096 / qtp, out_ep, T},
+      {1024 / qtp, 2048, LinearEpilogue::SwiGlu, T},
+      {2048, 512 / qtp, LinearEpilogue::SharedScale, T},
       {256, 8192, LinearEpilogue::SiluQuarter, T},
       {8192, 256, LinearEpilogue::GrMix, T},
       {8192, 2048, LinearEpilogue::StoreBf16, T},
@@ -108,7 +109,8 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.mix = c.take<__nv_bfloat16>(T * dims::kHidden);
   w.emb = c.take<__nv_bfloat16>(T * dims::kHidden);
 
-  const std::size_t tp = std::size_t(o.tp);
+  const std::size_t tp  = std::size_t(o.tp);
+  const std::size_t qtp = o.mtp_unsharded ? 1 : tp;
   // GDN and QSA scratch share one region.
   const std::size_t mixer_base = c.off;
   w.qkvz = c.take<__nv_bfloat16>(T * (dims::kGdnQkvzRows / tp));
@@ -120,18 +122,18 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.normed = c.take<__nv_bfloat16>(T * (dims::kGdnValueDim / tp));
   const std::size_t gdn_end = c.off;
   c.off = mixer_base;
-  w.qkv = c.take<__nv_bfloat16>(T * (dims::kQsaQkvRows / tp));
-  w.q = c.take<__nv_bfloat16>(T * (dims::kQsaAttnOut / tp));
-  w.k = c.take<__nv_bfloat16>(T * (dims::kQsaKvHeads / tp) * dims::kQsaHeadDim);
+  w.qkv = c.take<__nv_bfloat16>(T * (dims::kQsaQkvRows / qtp));
+  w.q = c.take<__nv_bfloat16>(T * (dims::kQsaAttnOut / qtp));
+  w.k = c.take<__nv_bfloat16>(T * (dims::kQsaKvHeads / qtp) * dims::kQsaHeadDim);
   w.idx = c.take<__nv_bfloat16>(T * dims::kIndexerRows);
   w.q_idx = c.take<__nv_bfloat16>(T * dims::kIndexerHeads * dims::kIndexerHeadDim);
   w.selected = c.take<int32_t>(T * dims::kIndexerTopBlocks);
   w.counts = c.take<int32_t>(T);
-  w.attn = c.take<__nv_bfloat16>(T * (dims::kQsaAttnOut / tp));
+  w.attn = c.take<__nv_bfloat16>(T * (dims::kQsaAttnOut / qtp));
   c.off = std::max(c.off, gdn_end);
 
   w.router = c.take<float>(T * dims::kRouterRows);
-  w.shared_h = c.take<__nv_bfloat16>(T * (dims::kSharedInter / tp));
+  w.shared_h = c.take<__nv_bfloat16>(T * (dims::kSharedInter / qtp));
   w.y_shared = c.take<float>(T * dims::kHidden);
   {
     void* p = c.bytes(kernels::moe_decode_workspace_bytes());
@@ -148,6 +150,14 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.c_record = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
 
   w.X_mtp = c.take<float>(T * dims::kStreamHidden);
+  w.X_mtp_bridge = c.take<float>(std::size_t(dims::kMaxStepTokens) * dims::kStreamHidden);
+  w.x_beam[0] = c.take<float>(4u * dims::kStreamHidden);
+  w.x_beam[1] = c.take<float>(4u * dims::kStreamHidden);
+  const std::size_t max_qsa_caches =
+      static_cast<std::size_t>(dims::kQsaLayers) +
+      static_cast<std::size_t>(std::max<int32_t>(0, o.loop4hc_passes - 1)) * 4u;
+  w.qsa_idx_raw = c.take<__nv_bfloat16>(max_qsa_caches * std::size_t(dims::kMaxStepTokens) *
+                                        dims::kIndexerHeadDim);
   w.hid_n = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
   w.h = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
   w.e = c.take<__nv_bfloat16>(T * dims::kHidden);
@@ -200,7 +210,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.ple_ws = w.ple_ws_bytes ? c.bytes(w.ple_ws_bytes) : nullptr;
   w.score_ws_bytes = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
   w.score_ws = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
-  w.attn_ws_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens, o.tp);
+  w.attn_ws_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens, o.mtp_unsharded ? 1 : o.tp);
   w.attn_ws = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
   w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
   w.sample_ws = w.sample_ws_bytes ? c.bytes(w.sample_ws_bytes) : nullptr;

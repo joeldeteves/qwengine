@@ -44,6 +44,7 @@ enum class KvCacheStorage : std::uint8_t {
 enum class SpeculativeBackend : std::uint8_t {
     None,
     Mtp,
+    MtpTree,
     DFlash,
     Lookup,
     Auto,
@@ -55,6 +56,8 @@ enum class SpeculativeBackend : std::uint8_t {
         return "none";
     case SpeculativeBackend::Mtp:
         return "mtp";
+    case SpeculativeBackend::MtpTree:
+        return "mtp-tree";
     case SpeculativeBackend::DFlash:
         return "dflash";
     case SpeculativeBackend::Lookup:
@@ -96,6 +99,12 @@ struct EngineOptions {
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head = true;
     std::uint32_t dflash_hops  = 1;
+    // Linear MTP autoregressive draft count per step (1..7, default 3).
+    std::uint32_t mtp_drafts      = 3;
+    // Dynamic Tree-MTP (--spec mtp-tree) beam drafter & verify budget.
+    std::uint32_t mtp_tree_width  = 2;
+    std::uint32_t mtp_tree_depth  = 6;
+    std::uint32_t mtp_tree_budget = 8;
     // Optional Loop4-HC v3.0 zero-LoRA recurrent-depth sidecar (file, dir, or "auto").
     std::string loop4hc_sidecar;
     // Recurrent passes (0 = auto: 3 when loop4hc_sidecar is set, 1 otherwise; explicit 1..4).

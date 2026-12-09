@@ -95,3 +95,14 @@ target_link_libraries(test_loop4hc PRIVATE
   CUDA::cudart
   CUDA::cublas)
 add_test(NAME loop4hc COMMAND test_loop4hc)
+
+add_executable(test_tree_mtp test_tree_mtp.cu)
+qwengine_internal_includes(test_tree_mtp)
+target_link_libraries(test_tree_mtp PRIVATE
+  qwengine_kernels_gdn
+  qwengine_kernels_ple
+  qwengine_kernels_qsa
+  qwengine_kernels_head
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME tree_mtp COMMAND test_tree_mtp)

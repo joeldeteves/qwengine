@@ -218,7 +218,12 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     } else {
         const std::int32_t delta = rope.rope_deltas ? pdl_load_settled(&rope.rope_deltas[token])
                                  : (rope.rope_delta ? pdl_load_settled(rope.rope_delta) : 0);
-        const std::int32_t rpos  = position + delta;
+        const std::int32_t base_p =
+            (rope.tree != nullptr && rope.tree->active)
+                ? (pdl_load_settled(&positions[0]) + rope.tree->base_pos_offset +
+                   static_cast<std::int32_t>(rope.tree->depth[token]))
+                : position;
+        const std::int32_t rpos  = base_p + delta;
         qsa_rope_sincos(rpos, frequency, &s0, &c0);
         qsa_rope_sincos(rpos, frequency + 1, &s1, &c1);
     }
@@ -325,6 +330,105 @@ void launch_fused_qk_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv
     qsa_kv_append(cache, k_scratch, qkv + G::ValueCol, G::QkvLd, positions, tokens, stream, pt);
 }
 
+// In-place conflict-free KV compaction for tree verification.
+// One CTA (256 threads, 1 thread per head dim) per local KV head.
+// Because winning_path[i] >= i for every i = 0 .. commit-1, sequential compaction
+// slot (p0 + winning_path[i]) -> slot (p0 + i) never overwrites an unread source.
+template <QsaKvFormat Format, int TP>
+__global__ __launch_bounds__(256) void qsa_kv_compact_tree_kernel(
+    void* __restrict__ cache_k, void* __restrict__ cache_v, void* __restrict__ scale_k,
+    void* __restrict__ scale_v, const std::int32_t* __restrict__ base_pos,
+    const std::int8_t* __restrict__ winning_path, const std::int32_t* __restrict__ commit,
+    PageTableView pt) {
+    using G           = qsa::KvGeometry<TP>;
+    const int kv_head = static_cast<int>(blockIdx.x);
+    const int d       = static_cast<int>(threadIdx.x);  // 0..255
+    const int n       = *commit;
+    if (n <= 1) return;  // winning_path[0] == 0 is always already in place
+    const int p0              = *base_pos;
+    const std::int32_t* pt_row = paged_kv_slot_row(pt, 0);
+
+    for (int i = 0; i < n; ++i) {
+        const int src_node = static_cast<int>(winning_path[i]);
+        if (src_node == i) continue;
+        const int src_p    = p0 + src_node;
+        const int dst_p    = p0 + i;
+        const int src_page = paged_kv_resolve_row(pt_row, src_p >> kPagedKVPageShift);
+        const int dst_page = paged_kv_resolve_row(pt_row, dst_p >> kPagedKVPageShift);
+        const int src_off  = src_p & kPagedKVPageMask;
+        const int dst_off  = dst_p & kPagedKVPageMask;
+
+        if constexpr (Format == QsaKvFormat::BF16) {
+            auto* k = static_cast<__nv_bfloat16*>(cache_k);
+            auto* v = static_cast<__nv_bfloat16*>(cache_v);
+            const std::int64_t so =
+                paged_kv_element_offset<qsa::kHeadDim, G::KVHeads>(src_page, kv_head, src_off, d);
+            const std::int64_t doff =
+                paged_kv_element_offset<qsa::kHeadDim, G::KVHeads>(dst_page, kv_head, dst_off, d);
+            k[doff] = k[so];
+            v[doff] = v[so];
+        } else if constexpr (Format == QsaKvFormat::K8V8) {
+            auto* ck = static_cast<std::uint8_t*>(cache_k);
+            auto* cv = static_cast<std::uint8_t*>(cache_v);
+            auto* sk = static_cast<__half*>(scale_k);
+            auto* sv = static_cast<__half*>(scale_v);
+            const std::int64_t so = kv_cache_fp8_code_index<G>(src_page, kv_head, d, src_off);
+            const std::int64_t doff = kv_cache_fp8_code_index<G>(dst_page, kv_head, d, dst_off);
+            ck[doff] = ck[so];
+            cv[doff] = cv[so];
+            if (d == 0) {
+                const std::int64_t sso = kv_cache_fp8_scale_index<G>(src_page, kv_head, src_off);
+                const std::int64_t sdo = kv_cache_fp8_scale_index<G>(dst_page, kv_head, dst_off);
+                sk[sdo] = sk[sso];
+                sv[sdo] = sv[sso];
+            }
+        } else {  // K8V4
+            auto* ck = static_cast<std::uint8_t*>(cache_k);
+            auto* cv = static_cast<std::uint8_t*>(cache_v);
+            auto* sk = static_cast<__half*>(scale_k);
+            auto* sv = static_cast<std::uint8_t*>(scale_v);
+            const std::int64_t sko = kv_cache_fp8_code_index<G>(src_page, kv_head, d, src_off);
+            const std::int64_t dko = kv_cache_fp8_code_index<G>(dst_page, kv_head, d, dst_off);
+            ck[dko] = ck[sko];
+            if (d == 0) {
+                sk[kv_cache_fp8_scale_index<G>(dst_page, kv_head, dst_off)] =
+                    sk[kv_cache_fp8_scale_index<G>(src_page, kv_head, src_off)];
+            }
+            if (d < kKVCacheNvfp4Groups) {
+                const std::int64_t svo =
+                    kv_cache_nvfp4_code_index<G>(src_page, kv_head, d * kKVCacheNvfp4Group, src_off);
+                const std::int64_t dvo =
+                    kv_cache_nvfp4_code_index<G>(dst_page, kv_head, d * kKVCacheNvfp4Group, dst_off);
+                store_vec(cv + dvo, load_vec<uint2>(cv + svo));
+                sv[kv_cache_nvfp4_scale_index<G>(dst_page, kv_head, d, dst_off)] =
+                    sv[kv_cache_nvfp4_scale_index<G>(src_page, kv_head, d, src_off)];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int TP>
+void launch_kv_compact_tree(const QsaKvCache& cache, const int32_t* base_pos,
+                            const int8_t* winning_path, const int32_t* commit, cudaStream_t stream,
+                            PageTableView pt) {
+    using G = qsa::KvGeometry<TP>;
+    if (cache.format == QsaKvFormat::K8V4) {
+        qsa_kv_compact_tree_kernel<QsaKvFormat::K8V4, TP>
+            <<<dim3(G::KVHeads), dim3(256), 0, stream>>>(
+                cache.k, cache.v, cache.k_scale, cache.v_scale, base_pos, winning_path, commit, pt);
+    } else if (cache.format == QsaKvFormat::K8V8) {
+        qsa_kv_compact_tree_kernel<QsaKvFormat::K8V8, TP>
+            <<<dim3(G::KVHeads), dim3(256), 0, stream>>>(
+                cache.k, cache.v, cache.k_scale, cache.v_scale, base_pos, winning_path, commit, pt);
+    } else {
+        qsa_kv_compact_tree_kernel<QsaKvFormat::BF16, TP>
+            <<<dim3(G::KVHeads), dim3(256), 0, stream>>>(
+                cache.k, cache.v, cache.k_scale, cache.v_scale, base_pos, winning_path, commit, pt);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 size_t qsa_kv_bytes_per_token(QsaKvFormat format, int32_t tp) {
@@ -403,6 +507,17 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
     } else {
         launch_fused_qk_kv_append<2>(cache, qkv, q_norm, k_norm, positions, tokens, q_out,
                                      k_scratch, stream, pt, rope);
+    }
+}
+
+void qsa_kv_compact_tree(const QsaKvCache& cache, const int32_t* base_pos,
+                         const int8_t* winning_path, const int32_t* commit, cudaStream_t stream,
+                         PageTableView pt) {
+    require_tp(cache.tp);
+    if (cache.tp == 1) {
+        launch_kv_compact_tree<1>(cache, base_pos, winning_path, commit, stream, pt);
+    } else {
+        launch_kv_compact_tree<2>(cache, base_pos, winning_path, commit, stream, pt);
     }
 }
 

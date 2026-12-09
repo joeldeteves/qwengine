@@ -181,6 +181,12 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
     if (io.pass == Pass::BatchedDecode) {
         k::ple_mix_batched(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state_base(), io.slot_ids,
                            ws.c_record, io.T, ws.ple_ws, ws.ple_ws_bytes, s);
+    } else if (io.pass == Pass::Verify && io.tree != nullptr) {
+        const __nv_bfloat16* cs = io.single_slot != nullptr
+                                      ? ctx_.state->ple_conv_state_base()
+                                      : ctx_.state->ple_conv_state(io.slot);
+        k::ple_mix_tree(ws.X, ws.K, ws.V, mw, cs, ws.c_record, io.tree, io.T, ws.ple_ws,
+                        ws.ple_ws_bytes, s, io.single_slot);
     } else if (io.single_slot != nullptr) {
         k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state_base(), ws.c_record, io.T,
                    /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s,
@@ -223,12 +229,22 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
                                 ws.core, s);
         break;
     case Pass::Verify:
-        k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(),
-                           st.gdn_records(), T, ws.conv_out, s);
-        if (aux) join_aux(s);
-        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s, tp);
-        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
-                                st.gdn_records(), T, ws.core, s);
+        if (io.tree != nullptr) {
+            k::gdn_conv_record_tree(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(),
+                                    io.tree, st.gdn_records(), T, ws.conv_out, s);
+            if (aux) join_aux(s);
+            else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s, tp);
+            k::gdn_recurrent_record_tree(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi,
+                                         st.gdn_control(), io.tree, st.gdn_records(), T, ws.core,
+                                         s);
+        } else {
+            k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(),
+                               st.gdn_records(), T, ws.conv_out, s);
+            if (aux) join_aux(s);
+            else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s, tp);
+            k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
+                                    st.gdn_records(), T, ws.core, s);
+        }
         break;
     case Pass::BatchedDecode:
         k::gdn_conv_decode_batched(ws.qkvz, w.conv.data, st.gdn_pool(), gi, io.slot_ids, T,
@@ -277,7 +293,7 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     Workspace& ws           = *ctx_.ws;
     const QsaLayerState& st = ctx_.state->qsa(cache);
     const int32_t T         = io.T;
-    const int32_t tp        = ctx_.tp_size;
+    const int32_t tp        = (layer_idx < 0 && ctx_.mtp_rank0_only) ? 1 : ctx_.tp_size;
     const int32_t max_blocks = io.pass == Pass::Prefill
                                    ? std::max<int32_t>(1, (io.last_position + 1) / 4)
                                    : ctx_.state->max_blocks();
@@ -293,6 +309,7 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
         ring = ctx_.state->qsa_ring(cache, io.slot);
     }
     k::QsaRopeView rope = io.rope;
+    if (io.tree != nullptr) rope.tree = io.tree;
     if (rope.mrope_positions != nullptr && rope.mrope_ring == nullptr) {
         rope.mrope_ring = (io.single_slot == nullptr && io.pass != Pass::BatchedDecode)
                               ? ctx_.state->mrope_ring(io.slot)
@@ -303,12 +320,21 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
             k::indexer_prepare_batched(ws.idx, io.positions, T, w.idx_q_norm.data,
                                        w.idx_k_norm.data, ring, st.block_keys, ws.q_idx, pt, st_s,
                                        rope);
+        } else if (io.tree != nullptr) {
+            __nv_bfloat16* raw_out =
+                (layer_idx >= 0)
+                    ? (ws.qsa_idx_raw + static_cast<std::size_t>(cache) * dims::kMaxStepTokens *
+                                            dims::kIndexerHeadDim)
+                    : nullptr;
+            k::indexer_prepare_tree(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data,
+                                    ring, st.block_keys, ws.q_idx, raw_out, io.tree, st_s, pt,
+                                    rope);
         } else {
             k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, ring,
                                st.block_keys, ws.q_idx, st_s, pt, rope);
         }
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                              ws.score_ws_bytes, ws.selected, ws.counts, st_s, pt);
+                              ws.score_ws_bytes, ws.selected, ws.counts, st_s, pt, io.tree);
     };
     const cudaStream_t aux = fork_aux(io, s);
     if (aux) {
@@ -325,7 +351,7 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
         run_indexer(s);
     }
     k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
-                     ws.attn_ws_bytes, ws.attn, s, pt);
+                     ws.attn_ws_bytes, ws.attn, s, pt, io.tree);
     const bool ablate_attn = layer_idx >= 0 && ctx_.ablation && ctx_.ablation->dir_attn &&
                              ctx_.ablation->w_attn &&
                              (io.pass != Pass::Prefill || ((ctx_.ablation->attn_mask >> layer_idx) & 1ull));
@@ -359,10 +385,10 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
 }
 
 void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s) {
-    Workspace& ws   = *ctx_.ws;
-    const int32_t T = io.T;
-    const int32_t tp = ctx_.tp_size;
-    const bool mtp  = l < 0;
+    Workspace& ws    = *ctx_.ws;
+    const int32_t T  = io.T;
+    const bool mtp   = l < 0;
+    const int32_t tp = (mtp && ctx_.mtp_rank0_only) ? 1 : ctx_.tp_size;
     const k::ExpertWeights& exp = mtp ? ctx_.weights->mtp().experts : ctx_.weights->layer(l).experts;
     const bool ablate_mlp =
         !mtp && ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
@@ -729,7 +755,8 @@ void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStre
                           ws.score_ws_bytes, ws.selected, ws.counts, s, pt);
     k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, 1, ws.attn_ws,
                      ws.attn_ws_bytes, ws.attn, s, pt);
-    if (ctx_.tp_size == 2) {
+    const int32_t mtp_tp = ctx_.mtp_rank0_only ? 1 : ctx_.tp_size;
+    if (mtp_tp == 2) {
         float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/0);
         dense(ws.attn, 1, w.o, k::linear_store_f32(partial), s);
         ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/0, 1, ws.inj, x_inout, s);
@@ -797,6 +824,31 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data,
                        ctx_.state->qsa_ring(ctx_.state->mtp_cache_index(), io.slot), st.block_keys, ws.q_idx, s,
                        io.page_table, rope);
+}
+
+void Forward::fold_qsa_tree(const int32_t* base_pos, const int8_t* winning_path,
+                            const int32_t* commit, const kernels::PageTableView& pt,
+                            const kernels::QsaRopeView& rope, cudaStream_t s) {
+    Workspace& ws  = *ctx_.ws;
+    ModelState& st = *ctx_.state;
+    const int32_t passes = st.loop4hc_passes();
+    const int32_t cs     = ctx_.loop4hc ? ctx_.loop4hc->config().core_start : 0;
+    const int32_t ce     = ctx_.loop4hc ? ctx_.loop4hc->config().core_end : 0;
+    for (int32_t l = 0; l < dims::kLayers; ++l) {
+        if (!dims::is_qsa_layer(l)) continue;
+        const QsaWeights& w = ctx_.weights->layer(l).attn;
+        const int32_t max_p = (passes > 1 && l >= cs && l < ce) ? passes : 1;
+        for (int32_t p = 0; p < max_p; ++p) {
+            const int32_t cache     = st.virtual_qsa_cache(l, p);
+            const QsaLayerState& qs = st.qsa(cache);
+            k::qsa_kv_compact_tree(qs.kv, base_pos, winning_path, commit, s, pt);
+            const __nv_bfloat16* raw =
+                ws.qsa_idx_raw + static_cast<std::size_t>(cache) * dims::kMaxStepTokens *
+                                     dims::kIndexerHeadDim;
+            k::indexer_fold_tree(raw, base_pos, winning_path, commit, w.idx_k_norm.data, qs.ring,
+                                 qs.block_keys, s, pt, rope);
+        }
+    }
 }
 
 void Forward::dflash_context_materialize(int32_t T, const int32_t* pos0_dev,

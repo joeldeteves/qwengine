@@ -18,6 +18,8 @@
 //   * RMSNorm multipliers are the pack's FP32 effective multipliers (1 + w already applied).
 //   * RoPE: NeoX rotation of dims [0, 64) of each head, pairs (i, i + 32), angle
 //     float(float(pos) * inv_freq[i]) with inv_freq the HF float32 table (theta 1e7, dim 64).
+#include "core/tree_spec.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -44,6 +46,7 @@ struct QsaRopeView {
     int3* mrope_ring            = nullptr;
     const int32_t* rope_delta   = nullptr;
     const int32_t* rope_deltas  = nullptr;
+    const TreeSpecDev* tree     = nullptr;  // when non-null & active: RoPE uses positions[0] + tree->depth[t]
 };
 
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
@@ -163,6 +166,15 @@ void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions,
                              __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, PageTableView pt,
                              cudaStream_t stream, QsaRopeView rope = {});
 
+// Tree-verify indexer prepare: computes q_idx[t] at logical position positions[0] + tree->depth[t]
+// + delta and saves raw keys to idx_raw_out[T][128] without mutating ring or block_keys.
+// When tree == nullptr or !tree->active, delegates to standard indexer_prepare.
+void indexer_prepare_tree(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
+                          const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
+                          __nv_bfloat16* block_keys, __nv_bfloat16* q_idx,
+                          __nv_bfloat16* idx_raw_out, const TreeSpecDev* tree, cudaStream_t stream,
+                          PageTableView pt = {}, QsaRopeView rope = {});
+
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.
 // ---------------------------------------------------------------------------------------------
@@ -181,7 +193,8 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks);
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream, PageTableView pt = {});
+                        int32_t* counts, cudaStream_t stream, PageTableView pt = {},
+                        const TreeSpecDev* tree = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.
@@ -203,6 +216,18 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens, int32_t tp = 1);
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
-                   cudaStream_t stream, PageTableView pt = {});
+                   cudaStream_t stream, PageTableView pt = {}, const TreeSpecDev* tree = nullptr);
+
+// Compacts accepted winning_path[0..*commit-1] KV slots from p0 + winning_path[i] -> p0 + i
+// in-place (conflict-free because winning_path[i] >= i), and folds idx_raw[winning_path[i]]
+// into the indexer ring and completed block_keys bit-identically to sequential T=1 steps.
+void qsa_kv_compact_tree(const QsaKvCache& cache, const int32_t* base_pos,
+                         const int8_t* winning_path, const int32_t* commit, cudaStream_t stream,
+                         PageTableView pt = {});
+
+void indexer_fold_tree(const __nv_bfloat16* idx_raw, const int32_t* base_pos,
+                       const int8_t* winning_path, const int32_t* commit, const float* k_norm,
+                       __nv_bfloat16* ring, __nv_bfloat16* block_keys, cudaStream_t stream,
+                       PageTableView pt = {}, QsaRopeView rope = {});
 
 }  // namespace qwengine::kernels

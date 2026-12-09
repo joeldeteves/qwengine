@@ -4,6 +4,7 @@
 // (PLE at layer 1, attention GR, GDN or QSA mixer, MLP GR, GPU-resident NVFP4 MoE),
 // final mixer + lm_head, and the MTP draft layer. Every launch goes to the caller's stream;
 // nothing allocates or synchronizes, so decode/verify bodies are CUDA-graph capturable.
+#include "core/tree_spec.h"
 #include "kernels/comm/p2p_comm.h"
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
@@ -62,6 +63,8 @@ struct StepIo {
     const __nv_bfloat16* vis_embeds = nullptr; // device BF16 [vis_count][2048]
     // Optional Loop4-HC per-step override: 0 = use ForwardContext default, 1 = single-pass fast path.
     int32_t loop_passes            = 0;
+    // Optional device-resident tree spec (Tree-MTP target verify or batched MTP beam step).
+    const TreeSpecDev* tree        = nullptr;
 };
 
 struct ForwardContext {
@@ -92,6 +95,7 @@ struct ForwardContext {
     kernels::P2pComm* comm               = nullptr;
     int32_t tp_size                      = 1;
     int32_t tp_rank                      = 0;
+    bool mtp_rank0_only                  = false;    // run MTP unsharded (tp=1) on rank 0 only
     const Fp8Weight* peer_lm_head        = nullptr;  // rank 1's lm_head (on rank 0 for DFlash supplement)
 };
 
@@ -132,6 +136,10 @@ public:
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s);
     void mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream_t s);
+    // Compacts accepted winning_path QSA KV slots and folds indexer ring/block_keys across all main QSA caches.
+    void fold_qsa_tree(const int32_t* base_pos, const int8_t* winning_path, const int32_t* commit,
+                       const kernels::PageTableView& pt, const kernels::QsaRopeView& rope,
+                       cudaStream_t s);
 
     // DFlash2 context KV materialization (prefill: pos0_dev=nullptr; decode/verify: device pos0 &
     // valid_count guard so only committed rows enter the sliding-window ring).

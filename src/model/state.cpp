@@ -108,10 +108,13 @@ Layout layout(const StateOptions& o) {
   l.gdn_records = off; off = align_up(off + kernels::gdn_records_bytes(o.tp, l.core.num_gdn));
   l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
   l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap, o.tp);
+  const int32_t eff_mtp_tp = (o.mtp_tp > 0) ? o.mtp_tp : o.tp;
+  const std::size_t mtp_kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap, eff_mtp_tp);
   l.ring_bytes = align_up(static_cast<std::size_t>(slots) * kQsaRingSlotBytes);
   l.block_keys_bytes = static_cast<std::size_t>(cap / 4) * 128 * sizeof(__nv_bfloat16);
   for (int i = 0; i < l.num_qsa; ++i) {
-    l.kv[std::size_t(i)] = off;         off = align_up(off + l.kv_bytes);
+    const std::size_t kv_sz = (i == l.core.num_main_qsa) ? mtp_kv_bytes : l.kv_bytes;
+    l.kv[std::size_t(i)] = off;         off = align_up(off + kv_sz);
     l.ring[std::size_t(i)] = off;       off = align_up(off + l.ring_bytes);
     l.block_keys[std::size_t(i)] = off; off = align_up(off + l.block_keys_bytes);
   }
@@ -141,9 +144,12 @@ std::vector<PositionRegion> ModelState::position_regions(const StateOptions& opt
   const Layout l = layout(options);
   const int32_t cap = round_capacity(options.max_context);
   const auto planes = kernels::qsa_kv_planes(options.kv_format, cap, options.tp);
+  const int32_t eff_mtp_tp = (options.mtp_tp > 0) ? options.mtp_tp : options.tp;
+  const auto mtp_planes = kernels::qsa_kv_planes(options.kv_format, cap, eff_mtp_tp);
   std::vector<PositionRegion> regions;
   for (int i = 0; i < l.num_qsa; ++i) {
-    for (const auto& p : planes)
+    const auto& pl = (i == l.core.num_main_qsa) ? mtp_planes : planes;
+    for (const auto& p : pl)
       if (p.bytes)
         regions.push_back(
             {l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(cap)});
@@ -183,10 +189,12 @@ ModelState::ModelState(const StateOptions& options, void* memory)
   num_qsa_caches_ = l.num_qsa;
   qsa_.resize(std::size_t(l.num_qsa));
   qsa_kv_offsets_ = l.kv;
+  const int32_t eff_mtp_tp = (options.mtp_tp > 0) ? options.mtp_tp : options.tp;
   for (int i = 0; i < l.num_qsa; ++i) {
     QsaLayerState& q = qsa_[std::size_t(i)];
+    const int32_t qtp = (i == l.core.num_main_qsa) ? eff_mtp_tp : options.tp;
     q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_,
-                                      options.tp);
+                                      qtp);
     q.ring = reinterpret_cast<__nv_bfloat16*>(base + l.ring[std::size_t(i)]);
     q.block_keys = reinterpret_cast<__nv_bfloat16*>(base + l.block_keys[std::size_t(i)]);
   }

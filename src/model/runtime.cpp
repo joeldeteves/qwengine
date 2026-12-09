@@ -42,6 +42,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     if (options_.dflash_hops < 1 || options_.dflash_hops > 2) {
         throw std::invalid_argument("dflash_hops must be 1 or 2");
     }
+    if (options_.mtp_drafts < 1 || options_.mtp_drafts > 7) {
+        throw std::invalid_argument("mtp_drafts must be in [1, 7]");
+    }
     if (options_.prefill_chunk < dims::kMaxStepTokens ||
         options_.prefill_chunk % dims::kMaxStepTokens != 0) {
         throw std::invalid_argument("prefill_chunk must be a positive multiple of " +
@@ -103,7 +106,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
             WeightsOptions wopt;
             wopt.dense_bf16       = options_.dense_bf16;
-            wopt.load_mtp_experts = options_.mtp;
+            wopt.load_mtp_experts = options_.mtp && (r == 0);
+            wopt.mtp_unsharded    = options_.mtp && (r == 0) && (tp_size_ == 2);
             wopt.read_threads     = options_.read_threads;
             wopt.tp_size          = tp_size_;
             wopt.tp_rank          = r;
@@ -225,9 +229,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             StateOptions sopt;
             sopt.max_context    = options_.max_context;
             sopt.kv_format      = options_.kv;
-            sopt.has_mtp        = options_.mtp;
+            sopt.has_mtp        = options_.mtp && (r == 0);
             sopt.has_dflash     = has_dflash;
             sopt.tp             = tp_size_;
+            sopt.mtp_tp         = (options_.mtp && r == 0 && tp_size_ == 2) ? 1 : 0;
             sopt.max_parallel   = options_.max_parallel;
             sopt.loop4hc_passes = has_loop4hc ? options_.loop4hc_passes : 1;
             if (has_loop4hc) {
@@ -242,6 +247,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             wsopt.max_blocks           = (state_[std::size_t(r)]->capacity() + 3) / 4;
             wsopt.dense_bf16           = options_.dense_bf16;
             wsopt.has_dflash           = has_dflash;
+            wsopt.mtp_unsharded        = options_.mtp && (r == 0) && (tp_size_ == 2);
             wsopt.tp                   = tp_size_;
             wsopt.loop4hc_passes       = has_loop4hc ? options_.loop4hc_passes : 1;
             wsopt.loop4hc_prompt_split = has_loop4hc && options_.loop4hc_prompt_split;
@@ -295,6 +301,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ctx.comm                 = comm_.get();
         ctx.tp_size          = tp_size_;
         ctx.tp_rank          = r;
+        ctx.mtp_rank0_only   = (tp_size_ == 2);
         ctx.peer_lm_head     = (r == 0 && tp_size_ == 2) ? &weights_[1].lm_head() : nullptr;
         forward_[std::size_t(r)] = std::make_unique<Forward>(ctx);
     }
@@ -687,15 +694,13 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     if (options_.mtp) {
         const int32_t cols = has_next ? T : T - 1;
         if (cols > 0) {
-            for (int r = 0; r < tp_size_; ++r) {
-                CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
-                Workspace& w      = ws(r);
-                StepIo mio        = io[std::size_t(r)];
-                mio.T             = cols;
-                mio.tokens        = w.tokens + 1;
-                mio.last_position = p0 + cols - 1;
-                forward_[std::size_t(r)]->mtp_layer_prefill(w.X, mio, stream_[std::size_t(r)]);
-            }
+            CUDA_CHECK(cudaSetDevice(devices_[0]));
+            Workspace& w      = ws(0);
+            StepIo mio        = io[0];
+            mio.T             = cols;
+            mio.tokens        = w.tokens + 1;
+            mio.last_position = p0 + cols - 1;
+            forward_[0]->mtp_layer_prefill(w.X, mio, stream_[0]);
         }
     }
     if (has_dflash()) {
