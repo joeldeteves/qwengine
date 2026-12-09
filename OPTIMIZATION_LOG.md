@@ -451,3 +451,29 @@ Auditing the broader `Qwen4-35B-A3B` NVFP4 ecosystem specifically for `qwengine`
 - **Grafting `Enntity` Cholesky-GPTQ experts degraded real-world quality:** Despite stronger single-step W4A16 perplexity numbers on paper, overriding routed experts with `Enntity/Qwen4-35B-A3B-NVFP4` via `--experts-dir` performed worse than `Integral-Inference`'s native experts in practice. Direct tensor diffs between `Enntity` and `Integral-Inference` show an `8.5%–11.8%` dequantized weight RMS divergence across layers 0–35 (`26%–57%` of group-16 FP8 scales differing). Cross-column GPTQ error compensation calibrated against `Enntity`'s `MXFP8`-quantized dense spine and unlooped forward pass introduces distribution shift when grafted onto a separate BF16 spine or run through Loop4-HC's recurrent passes.
 - **Loop4-HC (`--dense fp8`) beats unlooped `--dense fp8`:** Enabling Loop4-HC (`T=3`, `prompt-split`, `thinking-only`) on `--dense fp8` produced clearly stronger reasoning than unlooped `--dense fp8`; recurrent depth during thinking provides a larger quality gain than removing row-wise FP8 rounding on dense projections.
 - **`--dense bf16` optimization (`31a1586`):** For users who do want unquantized BF16 dense projections, `--dense bf16` was made a first-class path by dropping duplicate FP8 weight/scale allocations (`-1.44 GiB/GPU`, `-2.88 GiB` across TP=2), adding fused `gr_norm_down_bf16` (`rel_rmse=0` vs unfused), enabling `aux_stream` overlap for `T <= 16`, and matching `bf16_reg_mma` launch bounds to FP8. This brings `--dense bf16` within ~18% of `--dense fp8` per verify step (sitting near the GDDR6 bandwidth floor for reading 2× dense weight bytes).
+
+---
+
+## Native `compressed-tensors` INT4/INT5 MoE (`QAT-HAWQ`) Baseline Snapshot (`f590c66`)
+
+Pre-Tree-MTP rollback snapshot recording the verified A/B baseline of `cyankiwi/Qwen4-35B-A3B-QAT-HAWQ` (per-layer mixed `(4,64)`, `(4,128)`, `(5,128)` `compressed-tensors` routed experts + 2026-12-07 refreshed multi-step MTP head) against `Integral-Inference/Qwen4-35B-A3B-NVFP4` on `llamatron` (`2 × NVIDIA RTX A6000`, `sm_86`, TP=2, `--kv bf16 --dense fp8`).
+
+### Verification Status
+- `test_int_moe` + `test_nvfp4_moe`: **PASS** on `sm_86` (`prefill_rel_rmse = 0.00163–0.00177`, `decode_rel_rmse = 0.00134–0.00232`).
+- Dequantized weight correlation vs `NVFP4-Integral`: `r = 0.9924` (Layer 0, INT4 g64) and `r = 0.9954` (Layer 5, INT5 g128).
+- Live `qwengine.service` on `127.0.0.1:8002` serving `/tmp/qwengine-models/Qwen4-35B-A3B-QAT-HAWQ` (`--spec mtp --kv bf16 --dense fp8 --tp 2 --ctx 524288 --loop4hc-passes 3 --loop4hc-prompt-split --loop4hc-thinking-only`).
+
+### A/B Throughput Baseline (`2 × RTX A6000`, TP=2, `--kv bf16 --dense fp8`)
+
+| Benchmark | Spec Mode | `NVFP4-Integral` | `QAT-HAWQ` | Notes |
+|---|---|---:|---:|---|
+| Raw decode (`pp1024+tg256`) | `--spec none` | `202.9 tok/s` (`4,875.1` pp) | **`198.0 tok/s`** (`4,687.4` pp) | INT4/INT5 within `2.4%` of NVFP4 (`+0.12 ms/step`) |
+| `coding-chat` turn 1 / turn 2 (greedy) | `--spec dflash` (7 drafts) | `640.3 tok/s` (`4.31 a/r`) / `448.5 tok/s` (`2.71 a/r`) | `565.4 tok/s` (`3.83 a/r`) / `389.8 tok/s` (`2.28 a/r`) | `T=8` verify round time: `8.29 ms` vs `8.54 ms` (`+3.0%`) |
+| `coding-chat` turn 1 / turn 2 (greedy) | `--spec mtp` (`kMtpDrafts=3`) | `371.7 tok/s` (`1.65 a/r`) / `299.5 tok/s` (`1.33 a/r`) | **`435.3 tok/s`** (`2.15 a/r`) / **`404.9 tok/s`** (`1.95 a/r`) | Pinned at `kMtpDrafts=3` cap |
+| `pp16384+tg256` (greedy) | `--spec mtp` (`kMtpDrafts=3`) | — | **`475.6 tok/s`** (`2.74 / 3.00 a/r`) | `91.3%` acceptance across all 3 drafts |
+| `Loop4-HC T=3` (C++ prompt, greedy) | `--spec mtp` (`kMtpDrafts=3`) | `163.2 tok/s` (`2.19 tok/r`; pos2 `2.1%`) | **`187.9 tok/s`** (`2.54 tok/r`; pos2 `32.3%`) | `NVFP4 + DFlash2 + Loop4-HC`: `192.0 tok/s` |
+
+### MTP Acceptance-by-Position (`QAT-HAWQ`, `kMtpDrafts=3` Ceiling)
+- Math prompt 1 (`67` rounds): pos0 **`97.0%`** (`65/67`), pos1 **`94.0%`** (`63/67`), pos2 **`85.1%`** (`57/67`), pos3+ `0` (capped).
+- Math prompt 2 (`138` rounds): pos0 **`92.0%`** (`127/138`), pos1 **`80.4%`** (`111/138`), pos2 **`68.1%`** (`94/138`), pos3+ `0` (capped).
+- `Loop4-HC T=3` (`201` rounds): pos0 **`73.6%`** (`148/201`), pos1 **`48.3%`** (`97/201`), pos2 **`32.3%`** (`65/201`), pos3+ `0` (capped).
