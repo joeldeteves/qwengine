@@ -98,7 +98,7 @@ struct LayerWeights {
     GdnWeights gdn;
     QsaWeights attn;
     MoeWeights moe;
-    kernels::Nvfp4Experts experts;
+    kernels::ExpertWeights experts;
 };
 
 struct MtpWeights {
@@ -111,7 +111,7 @@ struct MtpWeights {
     QsaWeights attn;
     MoeWeights moe;
     MixerWeights mixer;
-    kernels::Nvfp4Experts experts;
+    kernels::ExpertWeights experts;
 };
 
 struct EmbeddingTable {
@@ -157,7 +157,7 @@ public:
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_bf16() const noexcept { return bf16_.bytes != 0; }
-    [[nodiscard]] bool has_mtp() const noexcept { return mtp_.experts.w13 != nullptr; }
+    [[nodiscard]] bool has_mtp() const noexcept { return mtp_.experts.loaded(); }
     [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
     [[nodiscard]] int tp_rank() const noexcept { return tp_rank_; }
 

@@ -363,7 +363,7 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
     const int32_t T = io.T;
     const int32_t tp = ctx_.tp_size;
     const bool mtp  = l < 0;
-    const k::Nvfp4Experts& exp = mtp ? ctx_.weights->mtp().experts : ctx_.weights->layer(l).experts;
+    const k::ExpertWeights& exp = mtp ? ctx_.weights->mtp().experts : ctx_.weights->layer(l).experts;
     const bool ablate_mlp =
         !mtp && ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
         (io.pass != Pass::Prefill || ((ctx_.ablation->mlp_mask >> l) & 1ull));
@@ -650,7 +650,7 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     Workspace& ws           = *ctx_.ws;
     const MtpWeights& m     = ctx_.weights->mtp();
     const QsaLayerState& st = ctx_.state->qsa(ctx_.state->mtp_cache_index());
-    if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
+    if (!m.experts.loaded()) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
     const int32_t T        = io.T;
     const cudaStream_t aux = fork_aux(io, s);
@@ -743,7 +743,7 @@ void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStre
 void Forward::mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s) {
     Workspace& ws       = *ctx_.ws;
     const MtpWeights& m = ctx_.weights->mtp();
-    if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
+    if (!m.experts.loaded()) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
     const int32_t T        = io.T;
     const cudaStream_t aux = fork_aux(io, s);
@@ -772,7 +772,7 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     Workspace& ws           = *ctx_.ws;
     const MtpWeights& m     = ctx_.weights->mtp();
     const QsaLayerState& st = ctx_.state->qsa(ctx_.state->mtp_cache_index());
-    if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
+    if (!m.experts.loaded()) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
     const int32_t T = io.T;
     k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.pre_fc_norm_hidden.data, ws.hid_n, s);

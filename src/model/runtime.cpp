@@ -797,7 +797,7 @@ std::string ModelRuntime::summary() const {
         o << "tp 2 (gpus " << devices_[0] << "," << devices_[1] << "), per-gpu: ";
     }
     o << "dense " << double(weights_[0].dense_vram_bytes()) / kGiB << " GiB, "
-      << "NVFP4 experts " << double(weights_[0].experts_vram_bytes()) / kGiB << " GiB, "
+      << "experts " << double(weights_[0].experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_[0]->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_[0]->bytes()) / kGiB << " GiB, "
       << "PLE mmap " << double(ple_store_->table_bytes()) / kGiB << " GiB, "

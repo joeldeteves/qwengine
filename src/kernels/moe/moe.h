@@ -29,15 +29,109 @@
 
 namespace qwengine::kernels {
 
+enum class ExpertQuant : std::uint8_t {
+    Nvfp4    = 0,  // E2M1 + group-16 E4M3 scales + F32 weight_scale_2
+    Int4G64  = 1,  // Asymmetric/symmetric INT4, group_size=64, BF16 scales, u8 zps
+    Int4G128 = 2,  // Asymmetric/symmetric INT4, group_size=128, BF16 scales, u8 zps
+    Int5G128 = 3,  // Asymmetric/symmetric INT5 (split 4+1 plane), group_size=128, BF16 scales, u8 zps
+};
+
 struct Nvfp4Experts {
-    const std::uint8_t* w13           = nullptr;  // [256][1024][1024]
-    const std::uint8_t* w13_scale     = nullptr;  // [256][1024][128]
+    const std::uint8_t* w13           = nullptr;  // [256][1024/tp][1024]
+    const std::uint8_t* w13_scale     = nullptr;  // [256][1024/tp][128]
     const float* w13_gate_factor      = nullptr;  // [256]
     const float* w13_up_factor        = nullptr;  // [256]
-    const std::uint8_t* w2            = nullptr;  // [256][2048][256]
-    const std::uint8_t* w2_scale      = nullptr;  // [256][2048][32]
+    const std::uint8_t* w2            = nullptr;  // [256][2048][256/tp]
+    const std::uint8_t* w2_scale      = nullptr;  // [256][2048][32/tp]
     const float* w2_factor            = nullptr;  // [256]
 };
+
+// GPU-resident INT4/INT5 expert storage (split 4+1 bit-plane, Marlin nibble order):
+//   w13_lo4    u8    [256][1024/tp][1024]  low 4 bits in Marlin nibble order (16 B / 32 weights)
+//   w13_hi1    u32   [256][1024/tp][64]    high 5th bit (INT5 only; nullptr for INT4)
+//   w13_scale  bf16  [256][1024/tp][2048/G]
+//   w13_zp     u8    [256][1024/tp][2048/G] unsigned zp_u in [0..31]
+//   w2_lo4     u8    [256][2048][256/tp]   low 4 bits in Marlin nibble order
+//   w2_hi1     u32   [256][2048][16/tp]    high 5th bit (INT5 only; nullptr for INT4)
+//   w2_scale   bf16  [256][2048][512/(tp*G)]
+//   w2_zp      u8    [256][2048][512/(tp*G)] unsigned zp_u in [0..31]
+struct IntExperts {
+    const std::uint8_t* w13_lo4    = nullptr;
+    const std::uint32_t* w13_hi1   = nullptr;
+    const __nv_bfloat16* w13_scale = nullptr;
+    const std::uint8_t* w13_zp     = nullptr;
+    const std::uint8_t* w2_lo4     = nullptr;
+    const std::uint32_t* w2_hi1    = nullptr;
+    const __nv_bfloat16* w2_scale  = nullptr;
+    const std::uint8_t* w2_zp      = nullptr;
+};
+
+inline constexpr int expert_quant_bits(ExpertQuant q) noexcept {
+    switch (q) {
+    case ExpertQuant::Int4G64:
+    case ExpertQuant::Int4G128: return 4;
+    case ExpertQuant::Int5G128: return 5;
+    case ExpertQuant::Nvfp4: return 4;
+    }
+    return 0;
+}
+
+inline constexpr int expert_quant_group_size(ExpertQuant q) noexcept {
+    switch (q) {
+    case ExpertQuant::Nvfp4: return 16;
+    case ExpertQuant::Int4G64: return 64;
+    case ExpertQuant::Int4G128:
+    case ExpertQuant::Int5G128: return 128;
+    }
+    return 0;
+}
+
+inline constexpr const char* expert_quant_name(ExpertQuant q) noexcept {
+    switch (q) {
+    case ExpertQuant::Nvfp4: return "nvfp4";
+    case ExpertQuant::Int4G64: return "int4_g64";
+    case ExpertQuant::Int4G128: return "int4_g128";
+    case ExpertQuant::Int5G128: return "int5_g128";
+    }
+    return "unknown";
+}
+
+struct ExpertWeights {
+    ExpertQuant quant = ExpertQuant::Nvfp4;
+    Nvfp4Experts nvfp4{};
+    IntExperts intq{};
+
+    static ExpertWeights from_nvfp4(const Nvfp4Experts& e) noexcept {
+        ExpertWeights w{};
+        w.quant = ExpertQuant::Nvfp4;
+        w.nvfp4 = e;
+        return w;
+    }
+
+    static ExpertWeights from_int(ExpertQuant q, const IntExperts& e) noexcept {
+        ExpertWeights w{};
+        w.quant = q;
+        w.intq  = e;
+        return w;
+    }
+
+    [[nodiscard]] bool loaded() const noexcept {
+        return quant == ExpertQuant::Nvfp4 ? (nvfp4.w13 != nullptr) : (intq.w13_lo4 != nullptr);
+    }
+};
+
+// Repacks a batch of compressed-tensors pack-quantized I32 experts on GPU into qwengine's
+// split 4+1 bit-plane Marlin nibble layout + unpacked u8 zero-points, interleaving gate|up
+// rows and slicing intermediate_size for TP when requested.
+//   src_packed: [batch, n_out, k_in * num_bits / 32] (u32, packed along K)
+//   src_scale:  [batch, n_out, k_in / group_size]    (bf16)
+//   src_zp:     [batch, n_out * num_bits / 32, k_in / group_size] (u32, packed along N) or nullptr
+void repack_ct_int_experts(const std::uint32_t* src_packed, const __nv_bfloat16* src_scale,
+                           const std::uint32_t* src_zp, std::int32_t batch_experts,
+                           std::int32_t n_out, std::int32_t k_in, std::int32_t num_bits,
+                           std::int32_t group_size, bool is_gate_up, std::int32_t tp_size,
+                           std::int32_t tp_rank, std::uint8_t* dst_lo4, std::uint32_t* dst_hi1,
+                           __nv_bfloat16* dst_scale, std::uint8_t* dst_zp, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------- decode
 // Decode/verify (1 <= M <= 16, CUDA-graph capturable, deterministic, PDL-capable).
@@ -59,10 +153,17 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
                    const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream,
                    std::int32_t tp = 1);
+void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
+                   const ExpertWeights& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream,
+                   std::int32_t tp = 1);
 
 // Routed expert down + weighted sum + y_shared + 4-stream GR write into X FP32 [M][4][2048].
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
+                             const float* inj, float* X, bool pdl, cudaStream_t stream,
+                             std::int32_t tp = 1);
+void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+                             const float* wts, const ExpertWeights& experts, const float* y_shared,
                              const float* inj, float* X, bool pdl, cudaStream_t stream,
                              std::int32_t tp = 1);
 
@@ -72,8 +173,16 @@ void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M, cons
                                   const float* wts, const Nvfp4Experts& experts,
                                   const float* y_shared, __nv_bfloat16* y_out, bool pdl,
                                   cudaStream_t stream, std::int32_t tp = 2);
+void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+                                  const float* wts, const ExpertWeights& experts,
+                                  const float* y_shared, __nv_bfloat16* y_out, bool pdl,
+                                  cudaStream_t stream, std::int32_t tp = 2);
 void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                                  const float* wts, const Nvfp4Experts& experts,
+                                 const float* y_shared, float* y_out, bool pdl,
+                                 cudaStream_t stream, std::int32_t tp = 2);
+void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+                                 const float* wts, const ExpertWeights& experts,
                                  const float* y_shared, float* y_out, bool pdl,
                                  cudaStream_t stream, std::int32_t tp = 2);
 
@@ -101,5 +210,18 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
                  std::int32_t tp = 1, float* y_partial_out = nullptr);
+void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
+                 std::int32_t T, const ExpertWeights& experts, const float* y_shared,
+                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
+                 std::int32_t tp = 1, float* y_partial_out = nullptr);
+
+// Shared prefill routing and combine stages used by both NVFP4 and INT4/INT5 prefill paths.
+namespace detail {
+int moe_prefill_route_stage(const float* router_logits, std::int32_t router_ld, std::int32_t T,
+                            const MoePrefillWorkspace& ws, cudaStream_t stream, int* out_tm);
+void moe_prefill_combine_stage(std::int32_t T, const float* y_shared, const float* inj, float* X,
+                               const MoePrefillWorkspace& ws, float* y_partial_out,
+                               cudaStream_t stream);
+}  // namespace detail
 
 }  // namespace qwengine::kernels

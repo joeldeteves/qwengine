@@ -82,6 +82,164 @@ kernels::Nvfp4Experts bind_experts(std::uint8_t* base, const ExpertLayerLayout& 
     return e;
 }
 
+// Per-layer compressed-tensors INT4/INT5 expert byte sizes (256 experts, H=2048, local_inter=512/tp).
+struct IntExpertLayerLayout {
+    kernels::ExpertQuant quant  = kernels::ExpertQuant::Int4G64;
+    int bits                    = 4;
+    int group_size              = 64;
+    std::int32_t local_inter    = kExpertInter;
+    std::uint64_t w13_lo4       = 0;
+    std::uint64_t w13_hi1       = 0;
+    std::uint64_t w13_scale     = 0;
+    std::uint64_t w13_zp        = 0;
+    std::uint64_t w2_lo4        = 0;
+    std::uint64_t w2_hi1        = 0;
+    std::uint64_t w2_scale      = 0;
+    std::uint64_t w2_zp         = 0;
+    std::uint64_t off_w13_lo4   = 0;
+    std::uint64_t off_w13_hi1   = 0;
+    std::uint64_t off_w13_scale = 0;
+    std::uint64_t off_w13_zp    = 0;
+    std::uint64_t off_w2_lo4    = 0;
+    std::uint64_t off_w2_hi1    = 0;
+    std::uint64_t off_w2_scale  = 0;
+    std::uint64_t off_w2_zp     = 0;
+    std::uint64_t total         = 0;
+
+    static IntExpertLayerLayout make(kernels::ExpertQuant q, int tp) {
+        IntExpertLayerLayout L;
+        L.quant       = q;
+        L.bits        = kernels::expert_quant_bits(q);
+        L.group_size  = kernels::expert_quant_group_size(q);
+        L.local_inter = kExpertInter / tp;
+        const std::uint64_t e   = kExperts;
+        const std::uint64_t n13 = std::uint64_t(2 * L.local_inter);
+        const std::uint64_t h   = kHidden;
+        const std::uint64_t li  = std::uint64_t(L.local_inter);
+
+        L.w13_lo4   = e * n13 * (h / 2);
+        L.w13_hi1   = (L.bits == 5) ? (e * n13 * (h / 8)) : 0;
+        L.w13_scale = e * n13 * (h / std::uint64_t(L.group_size)) * sizeof(__nv_bfloat16);
+        L.w13_zp    = e * n13 * (h / std::uint64_t(L.group_size));
+
+        L.w2_lo4   = e * h * (li / 2);
+        L.w2_hi1   = (L.bits == 5) ? (e * h * (li / 8)) : 0;
+        L.w2_scale = e * h * (li / std::uint64_t(L.group_size)) * sizeof(__nv_bfloat16);
+        L.w2_zp    = e * h * (li / std::uint64_t(L.group_size));
+
+        L.off_w13_lo4   = 0;
+        L.off_w13_hi1   = align_up_u64(L.off_w13_lo4 + L.w13_lo4);
+        L.off_w13_scale = align_up_u64(L.off_w13_hi1 + L.w13_hi1);
+        L.off_w13_zp    = align_up_u64(L.off_w13_scale + L.w13_scale);
+        L.off_w2_lo4    = align_up_u64(L.off_w13_zp + L.w13_zp);
+        L.off_w2_hi1    = align_up_u64(L.off_w2_lo4 + L.w2_lo4);
+        L.off_w2_scale  = align_up_u64(L.off_w2_hi1 + L.w2_hi1);
+        L.off_w2_zp     = align_up_u64(L.off_w2_scale + L.w2_scale);
+        L.total         = align_up_u64(L.off_w2_zp + L.w2_zp);
+        return L;
+    }
+};
+
+kernels::IntExperts bind_int_experts(std::uint8_t* base, const IntExpertLayerLayout& L) {
+    kernels::IntExperts e{};
+    e.w13_lo4   = base + L.off_w13_lo4;
+    e.w13_hi1   = (L.bits == 5) ? reinterpret_cast<const std::uint32_t*>(base + L.off_w13_hi1) : nullptr;
+    e.w13_scale = reinterpret_cast<const __nv_bfloat16*>(base + L.off_w13_scale);
+    e.w13_zp    = base + L.off_w13_zp;
+    e.w2_lo4    = base + L.off_w2_lo4;
+    e.w2_hi1    = (L.bits == 5) ? reinterpret_cast<const std::uint32_t*>(base + L.off_w2_hi1) : nullptr;
+    e.w2_scale  = reinterpret_cast<const __nv_bfloat16*>(base + L.off_w2_scale);
+    e.w2_zp     = base + L.off_w2_zp;
+    return e;
+}
+
+kernels::ExpertQuant detect_layer_expert_quant(const SafetensorsModel& exp_model,
+                                               const std::string& lpfx) {
+    const std::string gup_name = lpfx + "gate_up_proj_packed";
+    if (!exp_model.contains(gup_name)) return kernels::ExpertQuant::Nvfp4;
+
+    const auto gup_p  = exp_model.at(gup_name);
+    const auto gup_s  = exp_model.at(lpfx + "gate_up_proj_scale");
+    const auto gup_zp = exp_model.at(lpfx + "gate_up_proj_zero_point");
+    const auto dn_p   = exp_model.at(lpfx + "down_proj_packed");
+    const auto dn_s   = exp_model.at(lpfx + "down_proj_scale");
+    const auto dn_zp  = exp_model.at(lpfx + "down_proj_zero_point");
+
+    if (gup_p->dtype != "I32" || gup_s->dtype != "BF16" || gup_zp->dtype != "I32" ||
+        dn_p->dtype != "I32" || dn_s->dtype != "BF16" || dn_zp->dtype != "I32") {
+        throw std::runtime_error("weights: compressed-tensors expert dtype mismatch at " + lpfx);
+    }
+    if (gup_p->shape.size() != 3 || gup_s->shape.size() != 3 || gup_zp->shape.size() != 3 ||
+        dn_p->shape.size() != 3 || dn_s->shape.size() != 3 || dn_zp->shape.size() != 3) {
+        throw std::runtime_error("weights: compressed-tensors expert rank mismatch at " + lpfx);
+    }
+    if (gup_p->shape[0] != kExperts || gup_p->shape[1] != 2 * kExpertInter ||
+        dn_p->shape[0] != kExperts || dn_p->shape[1] != kHidden) {
+        throw std::runtime_error("weights: compressed-tensors expert dim mismatch at " + lpfx);
+    }
+
+    const std::int64_t k_packed_up = gup_p->shape[2];
+    const std::int64_t g_up        = gup_s->shape[2];
+    const int bits                 = static_cast<int>((k_packed_up * 32) / kHidden);
+    const int group_size           = static_cast<int>(kHidden / g_up);
+
+    const std::int64_t exp_k_packed_up = (std::int64_t(kHidden) * bits) / 32;
+    const std::int64_t exp_k_packed_dn = (std::int64_t(kExpertInter) * bits) / 32;
+    const std::int64_t exp_n_zp_up     = (std::int64_t(2 * kExpertInter) * bits + 31) / 32;
+    const std::int64_t exp_n_zp_dn     = (std::int64_t(kHidden) * bits + 31) / 32;
+    const std::int64_t exp_g_dn        = kExpertInter / group_size;
+
+    if (k_packed_up != exp_k_packed_up || dn_p->shape[2] != exp_k_packed_dn ||
+        gup_s->shape[0] != kExperts || gup_s->shape[1] != 2 * kExpertInter ||
+        gup_zp->shape[0] != kExperts || gup_zp->shape[1] != exp_n_zp_up ||
+        gup_zp->shape[2] != g_up || dn_s->shape[0] != kExperts || dn_s->shape[1] != kHidden ||
+        dn_s->shape[2] != exp_g_dn || dn_zp->shape[0] != kExperts ||
+        dn_zp->shape[1] != exp_n_zp_dn || dn_zp->shape[2] != exp_g_dn) {
+        throw std::runtime_error("weights: compressed-tensors expert shape mismatch at " + lpfx);
+    }
+
+    if (bits == 4 && group_size == 64) return kernels::ExpertQuant::Int4G64;
+    if (bits == 4 && group_size == 128) return kernels::ExpertQuant::Int4G128;
+    if (bits == 5 && group_size == 128) return kernels::ExpertQuant::Int5G128;
+    throw std::runtime_error("weights: unsupported compressed-tensors (bits=" +
+                             std::to_string(bits) + ", group_size=" + std::to_string(group_size) +
+                             ") at " + lpfx);
+}
+
+void read_tensor_parallel(const SafetensorsRef& ref, void* dst, int nthreads,
+                          std::uint64_t& bytes_read) {
+    const std::uint64_t total = ref->bytes;
+    if (total == 0) return;
+    if (nthreads <= 1 || total < (8ull << 20)) {
+        ref.file->read_range(ref->offset, total, dst);
+        bytes_read += total;
+        return;
+    }
+    const int nt              = std::min(nthreads, 8);
+    const std::uint64_t chunk = (total + std::uint64_t(nt) - 1) / std::uint64_t(nt);
+    std::vector<std::thread> pool;
+    pool.reserve(std::size_t(nt));
+    std::exception_ptr err;
+    std::mutex err_mu;
+    for (int t = 0; t < nt; ++t) {
+        const std::uint64_t off = std::uint64_t(t) * chunk;
+        if (off >= total) break;
+        const std::uint64_t len = std::min(chunk, total - off);
+        pool.emplace_back([&, off, len] {
+            try {
+                ref.file->read_range(ref->offset + off, len,
+                                     static_cast<std::uint8_t*>(dst) + off);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+    if (err) std::rethrow_exception(err);
+    bytes_read += total;
+}
+
 // Tracks two linear arenas during layout (pass 1: size, pass 2: bind & upload).
 struct DenseBuilder {
     std::uint64_t dense_cur = 0;
@@ -441,14 +599,51 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         add_mixer(w.mtp_.mixer, "mtp.hyper_connection_mixer");
     }
 
-    // Allocate device buffers for dense weights and routed experts.
+    // Detect per-layer routed expert format (NVFP4 or compressed-tensors INT4/INT5).
+    const SafetensorsModel& exp_model =
+        options.experts_model != nullptr ? *options.experts_model : model;
     const ExpertLayerLayout EL = ExpertLayerLayout::make(tp);
+    std::array<kernels::ExpertQuant, kLayers> layer_quant{};
+    std::array<std::uint64_t, kLayers> layer_off{};
+    std::uint64_t cur_exp_off = 0;
+    bool has_nvfp4_layers     = false;
+    bool has_int_layers       = false;
+    std::uint64_t max_ct_stage = 0;
+    for (int l = 0; l < kLayers; ++l) {
+        const std::string lpfx = hfp + "layers." + std::to_string(l) + ".mlp.experts.";
+        layer_quant[std::size_t(l)] = detect_layer_expert_quant(exp_model, lpfx);
+        layer_off[std::size_t(l)]   = cur_exp_off;
+        if (layer_quant[std::size_t(l)] == kernels::ExpertQuant::Nvfp4) {
+            has_nvfp4_layers = true;
+            cur_exp_off += EL.total;
+        } else {
+            has_int_layers = true;
+            const IntExpertLayerLayout IL =
+                IntExpertLayerLayout::make(layer_quant[std::size_t(l)], tp);
+            cur_exp_off += IL.total;
+            const auto gp = exp_model.at(lpfx + "gate_up_proj_packed");
+            const auto gs = exp_model.at(lpfx + "gate_up_proj_scale");
+            const auto gz = exp_model.at(lpfx + "gate_up_proj_zero_point");
+            const auto dp = exp_model.at(lpfx + "down_proj_packed");
+            const auto ds = exp_model.at(lpfx + "down_proj_scale");
+            const auto dz = exp_model.at(lpfx + "down_proj_zero_point");
+            const std::uint64_t up_stage =
+                align_up_u64(gp->bytes) + align_up_u64(gs->bytes) + align_up_u64(gz->bytes);
+            const std::uint64_t dn_stage =
+                align_up_u64(dp->bytes) + align_up_u64(ds->bytes) + align_up_u64(dz->bytes);
+            max_ct_stage = std::max(max_ct_stage, std::max(up_stage, dn_stage));
+        }
+    }
+    const std::uint64_t main_experts_bytes  = cur_exp_off;
+    const std::uint64_t mtp_experts_off     = main_experts_bytes;
+    const std::uint64_t total_experts_bytes = main_experts_bytes + (has_mtp ? EL.total : 0u);
+
+    // Allocate device buffers for dense weights and routed experts.
     w.dense_ = DeviceBuffer(align_up_u64(b.dense_cur));
     if (options.dense_bf16 && b.bf16_cur > 0) {
         w.bf16_ = DeviceBuffer(align_up_u64(b.bf16_cur));
     }
-    const std::uint64_t total_expert_layers = std::uint64_t(kLayers) + (has_mtp ? 1u : 0u);
-    w.experts_ = DeviceBuffer(total_expert_layers * EL.total);
+    w.experts_ = DeviceBuffer(total_experts_bytes);
 
     auto* d_base   = static_cast<std::uint8_t*>(w.dense_.p);
     auto* d16_base = static_cast<std::uint8_t*>(w.bf16_.p);
@@ -598,13 +793,20 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         bytes_read += expect_bytes;
     }
 
-    // 3. Load 40 main layers' NVFP4 routed experts (interleaving gate/up rows into w13,
+    // 3. Load 40 main layers' routed experts (NVFP4 or compressed-tensors INT4/INT5,
     //    sharding intermediate dimension by `tp` across ranks).
     {
-        const SafetensorsModel& exp_model =
-            options.experts_model != nullptr ? *options.experts_model : model;
-        PinnedHostBuffer layer_host(EL.total);
-        auto* h_layer      = static_cast<std::uint8_t*>(layer_host.data());
+        std::optional<PinnedHostBuffer> layer_host;
+        if (has_nvfp4_layers) layer_host.emplace(EL.total);
+        auto* h_layer = layer_host ? static_cast<std::uint8_t*>(layer_host->data()) : nullptr;
+        std::optional<PinnedHostBuffer> ct_host;
+        std::optional<DeviceBuffer> ct_dev;
+        if (has_int_layers) {
+            ct_host.emplace(max_ct_stage);
+            ct_dev.emplace(max_ct_stage);
+        }
+        auto* h_ct_stage = ct_host ? static_cast<std::uint8_t*>(ct_host->data()) : nullptr;
+        auto* d_ct_stage = ct_dev ? static_cast<std::uint8_t*>(ct_dev->p) : nullptr;
         auto* d_exps       = static_cast<std::uint8_t*>(w.experts_.p);
         const int nthreads = std::clamp(options.read_threads, 1, 16);
 
@@ -628,6 +830,63 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         const std::uint64_t loc_w2_s      = std::uint64_t(kHidden) * loc_w2_s_row;
 
         for (int l = 0; l < kLayers; ++l) {
+            const std::string lpfx    = hfp + "layers." + std::to_string(l) + ".mlp.experts.";
+            const auto q              = layer_quant[std::size_t(l)];
+            std::uint8_t* d_layer     = d_exps + layer_off[std::size_t(l)];
+
+            if (q != kernels::ExpertQuant::Nvfp4) {
+                const IntExpertLayerLayout IL = IntExpertLayerLayout::make(q, tp);
+                auto load_and_repack = [&](const std::string& stem, std::int32_t N_full,
+                                           std::int32_t K_full, bool is_gate_up,
+                                           std::uint8_t* dst_lo4, std::uint32_t* dst_hi1,
+                                           __nv_bfloat16* dst_scale, std::uint8_t* dst_zp) {
+                    const auto r_p = exp_model.at(lpfx + stem + "_packed");
+                    const auto r_s = exp_model.at(lpfx + stem + "_scale");
+                    const auto r_z = exp_model.at(lpfx + stem + "_zero_point");
+                    const std::uint64_t off_p = 0;
+                    const std::uint64_t off_s = align_up_u64(r_p->bytes);
+                    const std::uint64_t off_z = off_s + align_up_u64(r_s->bytes);
+                    const std::uint64_t total = off_z + r_z->bytes;
+
+                    read_tensor_parallel(r_p, h_ct_stage + off_p, nthreads, bytes_read);
+                    read_tensor_parallel(r_s, h_ct_stage + off_s, nthreads, bytes_read);
+                    read_tensor_parallel(r_z, h_ct_stage + off_z, nthreads, bytes_read);
+                    CUDA_CHECK(cudaMemcpyAsync(d_ct_stage, h_ct_stage, total,
+                                               cudaMemcpyHostToDevice, stream));
+                    h2d_bytes += total;
+
+                    kernels::repack_ct_int_experts(
+                        reinterpret_cast<const std::uint32_t*>(d_ct_stage + off_p),
+                        reinterpret_cast<const __nv_bfloat16*>(d_ct_stage + off_s),
+                        reinterpret_cast<const std::uint32_t*>(d_ct_stage + off_z),
+                        kExperts, N_full, K_full, IL.bits, IL.group_size, is_gate_up, tp, rank,
+                        dst_lo4, dst_hi1, dst_scale, dst_zp, stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                };
+
+                // w13: [E, 2*512, 2048] -> TP rank takes gate/up rows [rank*li .. (rank+1)*li)
+                load_and_repack(
+                    "gate_up_proj", 2 * kExpertInter, kHidden, /*is_gate_up=*/true,
+                    d_layer + IL.off_w13_lo4,
+                    IL.bits == 5 ? reinterpret_cast<std::uint32_t*>(d_layer + IL.off_w13_hi1)
+                                 : nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(d_layer + IL.off_w13_scale),
+                    d_layer + IL.off_w13_zp);
+
+                // w2: [E, 2048, 512] -> TP rank takes K columns [rank*li .. (rank+1)*li)
+                load_and_repack(
+                    "down_proj", kHidden, kExpertInter, /*is_gate_up=*/false,
+                    d_layer + IL.off_w2_lo4,
+                    IL.bits == 5 ? reinterpret_cast<std::uint32_t*>(d_layer + IL.off_w2_hi1)
+                                 : nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(d_layer + IL.off_w2_scale),
+                    d_layer + IL.off_w2_zp);
+
+                w.layers_[std::size_t(l)].experts =
+                    kernels::ExpertWeights::from_int(q, bind_int_experts(d_layer, IL));
+                continue;
+            }
+
             std::atomic<int> next_e{0};
             std::atomic<std::uint64_t> layer_read{0};
             std::exception_ptr err;
@@ -641,7 +900,6 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             auto* h_w2_s   = h_layer + EL.off_w2_scales;
             auto* h_w2_f   = reinterpret_cast<float*>(h_layer + EL.off_w2_f);
 
-            const std::string lpfx = hfp + "layers." + std::to_string(l) + ".mlp.experts.";
             auto worker = [&] {
                 std::vector<std::uint8_t> gc(loc_gate_c), uc(loc_gate_c);
                 std::vector<std::uint8_t> gs(loc_gate_s), us(loc_gate_s);
@@ -726,11 +984,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             for (auto& th : pool) th.join();
             if (err) std::rethrow_exception(err);
 
-            std::uint8_t* d_layer = d_exps + std::uint64_t(l) * EL.total;
             CUDA_CHECK(
                 cudaMemcpyAsync(d_layer, h_layer, EL.total, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            w.layers_[std::size_t(l)].experts = bind_experts(d_layer, EL);
+            w.layers_[std::size_t(l)].experts =
+                kernels::ExpertWeights::from_nvfp4(bind_experts(d_layer, EL));
             bytes_read += layer_read.load();
             h2d_bytes += EL.total;
         }
@@ -740,7 +998,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     // and per-expert FP8-E4M3 block-128 weight + weight_scale_inv checkpoints, for TP1 and TP2).
     if (has_mtp) {
         if (d_stage.p == nullptr) d_stage = DeviceBuffer(kStageElems * sizeof(__nv_bfloat16));
-        auto* d_mtp = static_cast<std::uint8_t*>(w.experts_.p) + std::uint64_t(kLayers) * EL.total;
+        auto* d_mtp = static_cast<std::uint8_t*>(w.experts_.p) + mtp_experts_off;
         const std::int32_t li = EL.local_inter;
         if (model.contains("mtp.layers.0.mlp.experts.gate_up_proj")) {
             constexpr int kBatch = 32;
@@ -972,7 +1230,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             throw std::runtime_error(
                 "weights: unsupported MTP expert layout (expected fused BF16 or per-expert FP8)");
         }
-        w.mtp_.experts = bind_experts(d_mtp, EL);
+        w.mtp_.experts = kernels::ExpertWeights::from_nvfp4(bind_experts(d_mtp, EL));
     }
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -981,7 +1239,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     w.stats_.bytes_read   = bytes_read;
     w.stats_.h2d_bytes    = h2d_bytes;
     w.stats_.dense_vram   = w.dense_.bytes + w.bf16_.bytes;
-    w.stats_.experts_vram = std::uint64_t(kLayers) * EL.total;
+    w.stats_.experts_vram = main_experts_bytes;
     w.stats_.mtp_vram     = has_mtp ? EL.total : 0;
 
     spdlog::info(

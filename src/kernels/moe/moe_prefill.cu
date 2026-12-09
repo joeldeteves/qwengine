@@ -588,20 +588,46 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
     return ws;
 }
 
+namespace detail {
+
+int moe_prefill_route_stage(const float* router_logits, std::int32_t router_ld, std::int32_t T,
+                            const MoePrefillWorkspace& ws, cudaStream_t stream, int* out_tm) {
+    CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
+    prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
+                                                         ws.wts, ws.counts);
+    CUDA_CHECK(cudaGetLastError());
+    const int tm        = moe_tile_rows(T);
+    const int max_tiles = moe_max_tiles_for(T, tm);
+    prefill_route_kernel<<<1, 1024, 0, stream>>>(ws.idx, T, tm, ws);
+    CUDA_CHECK(cudaGetLastError());
+    *out_tm = tm;
+    return max_tiles;
+}
+
+void moe_prefill_combine_stage(std::int32_t T, const float* y_shared, const float* inj, float* X,
+                               const MoePrefillWorkspace& ws, float* y_partial_out,
+                               cudaStream_t stream) {
+    if (y_partial_out != nullptr) {
+        prefill_combine_gr_kernel<true><<<T, kHidden / 4, 0, stream>>>(
+            reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, nullptr, nullptr,
+            y_partial_out);
+    } else {
+        prefill_combine_gr_kernel<false><<<T, kHidden / 4, 0, stream>>>(
+            reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, inj, X, nullptr);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace detail
+
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
                  std::int32_t tp, float* y_partial_out) {
     if (T <= 0) return;
     if (tp != 1 && tp != 2) throw std::invalid_argument("moe_prefill: tp must be 1 or 2");
-    CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
-    prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
-                                                         ws.wts, ws.counts);
-    CUDA_CHECK(cudaGetLastError());
-    const int tm = moe_tile_rows(T);
-    const int max_tiles = moe_max_tiles_for(T, tm);
-    prefill_route_kernel<<<1, 1024, 0, stream>>>(ws.idx, T, tm, ws);
-    CUDA_CHECK(cudaGetLastError());
+    int tm              = 32;
+    const int max_tiles = detail::moe_prefill_route_stage(router_logits, router_ld, T, ws, stream, &tm);
 
     GemmArgs up_args;
     up_args.codes = experts.w13;
@@ -640,14 +666,7 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
         }
     }
 
-    if (y_partial_out != nullptr) {
-        prefill_combine_gr_kernel<true><<<T, kHidden / 4, 0, stream>>>(
-            reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, nullptr, nullptr, y_partial_out);
-    } else {
-        prefill_combine_gr_kernel<false><<<T, kHidden / 4, 0, stream>>>(
-            reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, inj, X, nullptr);
-    }
-    CUDA_CHECK(cudaGetLastError());
+    detail::moe_prefill_combine_stage(T, y_shared, inj, X, ws, y_partial_out, stream);
 }
 
 }  // namespace qwengine::kernels
