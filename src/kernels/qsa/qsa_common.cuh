@@ -2,6 +2,7 @@
 // Only the text 1-D rotation is kept; the frequency table is HF's float32 table (rope_freq.h).
 #pragma once
 
+#include "kernels/qsa/qsa.h"
 #include "kernels/qsa/rope_freq.h"
 
 #include <cuda_runtime.h>
@@ -25,7 +26,7 @@ inline constexpr int kIdxDim      = 128;
 inline constexpr int kIdxLd       = (kIdxHeads + 1) * kIdxDim;  // 640
 inline constexpr int kBlock       = 4;
 inline constexpr int kTopBlocks   = 512;
-inline constexpr int kRing        = 16;
+inline constexpr int kRing        = kQsaIndexerRing;
 inline constexpr int kMaxKeys     = kTopBlocks * kBlock + kBlock - 1;  // 2051
 inline constexpr float kEps       = 1e-6f;
 

@@ -294,7 +294,9 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     }
     k::QsaRopeView rope = io.rope;
     if (rope.mrope_positions != nullptr && rope.mrope_ring == nullptr) {
-        rope.mrope_ring = ctx_.state->mrope_ring_base();
+        rope.mrope_ring = (io.single_slot == nullptr && io.pass != Pass::BatchedDecode)
+                              ? ctx_.state->mrope_ring(io.slot)
+                              : ctx_.state->mrope_ring_base();
     }
     auto run_indexer = [&](cudaStream_t st_s) {
         if (io.pass == Pass::BatchedDecode) {
@@ -682,7 +684,9 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     }
     k::QsaRopeView rope = io.rope;
     if (rope.mrope_positions != nullptr && rope.mrope_ring == nullptr) {
-        rope.mrope_ring = ctx_.state->mrope_ring_base();
+        rope.mrope_ring = (io.single_slot == nullptr && io.pass != Pass::BatchedDecode)
+                              ? ctx_.state->mrope_ring(io.slot)
+                              : ctx_.state->mrope_ring_base();
     }
     auto run_idx_prep = [&](cudaStream_t st_s) {
         if (io.pass == Pass::BatchedDecode) {
@@ -784,7 +788,9 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::QsaRopeView rope = io.rope;
     if (rope.mrope_positions != nullptr && rope.mrope_ring == nullptr) {
-        rope.mrope_ring = ctx_.state->mrope_ring_base();
+        rope.mrope_ring = (io.single_slot == nullptr && io.pass != Pass::BatchedDecode)
+                              ? ctx_.state->mrope_ring(io.slot)
+                              : ctx_.state->mrope_ring_base();
     }
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
                                   ws.k, s, io.page_table, rope);

@@ -35,9 +35,15 @@ struct Loop4HCConfig {
     std::int32_t query_dim         = 64;
     std::int32_t max_trained_passes = 4;
     float rms_eps                  = 1e-6f;
+    bool per_pass_conditioning     = true;
     std::int32_t lora_rank         = 0;
     std::int32_t coda_lora_rank    = 0;
     std::int32_t router_lora_rank  = 0;
+};
+
+enum class Loop4HCPrecision {
+    Fp32,
+    Bf16Mixed,
 };
 
 class Loop4HCWeights {
@@ -57,6 +63,7 @@ public:
     [[nodiscard]] bool loaded() const noexcept { return buf_.p != nullptr; }
     [[nodiscard]] int device() const noexcept { return device_; }
     [[nodiscard]] std::int32_t num_passes() const noexcept { return num_passes_; }
+    [[nodiscard]] Loop4HCPrecision precision() const noexcept { return precision_; }
     [[nodiscard]] const Loop4HCConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] const std::filesystem::path& source_path() const noexcept { return source_path_; }
     [[nodiscard]] std::size_t vram_bytes() const noexcept { return vram_bytes_; }
@@ -101,9 +108,10 @@ private:
         const float* gamma_eff     = nullptr;  // [4][2048]
     };
 
-    int device_               = 0;
-    std::int32_t num_passes_  = 1;
-    std::size_t vram_bytes_   = 0;
+    int device_                 = 0;
+    std::int32_t num_passes_    = 1;
+    Loop4HCPrecision precision_ = Loop4HCPrecision::Fp32;
+    std::size_t vram_bytes_     = 0;
     std::filesystem::path source_path_;
     Loop4HCConfig cfg_;
     DeviceBuffer buf_;

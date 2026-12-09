@@ -321,10 +321,10 @@ public:
         }
         state.in_reasoning        = split_reasoning;
         semantic.budget           = thinking.budget;
-        // The presentation decoder already tracks normal reasoning output. Keep the independent
-        // semantic tracker dormant unless a cap needs it, so the default unlimited path does not
-        // decode every model token twice.
-        semantic.in_reasoning = starts_in_reasoning && thinking.budget.has_value();
+        // The presentation decoder already tracks normal reasoning output when split_reasoning is
+        // enabled. Keep the independent semantic tracker dormant unless a thinking budget or raw
+        // output mode needs it, so the default unlimited path does not decode every token twice.
+        semantic.in_reasoning = starts_in_reasoning && (thinking.budget.has_value() || output.raw);
     }
 
     std::shared_ptr<const Tokenizer> tokenizer;
@@ -423,10 +423,12 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
 
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
         if (impl_->preview_semantic.in_reasoning) {
-            ++impl_->preview_semantic.model_thinking_tokens;
-            if (impl_->preview_semantic.budget &&
-                impl_->preview_semantic.model_thinking_tokens > *impl_->preview_semantic.budget) {
-                throw std::logic_error("model output exceeded the licensed thinking budget");
+            if (impl_->preview_semantic.budget) {
+                ++impl_->preview_semantic.model_thinking_tokens;
+                if (impl_->preview_semantic.model_thinking_tokens >
+                    *impl_->preview_semantic.budget) {
+                    throw std::logic_error("model output exceeded the licensed thinking budget");
+                }
             }
             feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
         }
@@ -622,7 +624,11 @@ ToolCallParseDiagnostics OutputSession::tool_call_parse_diagnostics() const noex
 }
 
 bool OutputSession::in_reasoning() const noexcept {
-    return impl_ != nullptr && impl_->semantic.in_reasoning;
+    if (impl_ == nullptr) { return false; }
+    if (impl_->semantic.budget.has_value() || !impl_->split_reasoning) {
+        return impl_->semantic.in_reasoning;
+    }
+    return impl_->state.in_reasoning;
 }
 
 std::uint32_t OutputSession::reasoning_tokens() const noexcept {

@@ -217,11 +217,13 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
         w.l4_taps[m][p] = c.take<float>(std::size_t(tap_rows) * dims::kStreamHidden);
       }
     }
-    w.l4_scratch_bytes = kernels::loop4hc_scratch_bytes(tap_rows, o.loop4hc_passes);
+    w.l4_scratch_bytes = kernels::loop4hc_scratch_bytes(
+        tap_rows, o.loop4hc_passes, o.loop4hc_max_rank, o.loop4hc_query_dim);
     void* l4_mem = c.bytes(w.l4_scratch_bytes);
     if (base) {
       w.l4_scratch = kernels::loop4hc_scratch_bind(l4_mem, w.l4_scratch_bytes, tap_rows,
-                                                   o.loop4hc_passes);
+                                                   o.loop4hc_passes, o.loop4hc_max_rank,
+                                                   o.loop4hc_query_dim);
     }
   }
 

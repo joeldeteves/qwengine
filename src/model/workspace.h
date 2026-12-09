@@ -25,6 +25,8 @@ struct WorkspaceOptions {
   int32_t tp = 1;                    // tensor-parallel factor (1 or 2)
   int32_t loop4hc_passes = 1;        // Loop4-HC recurrent passes (1 = disabled)
   bool loop4hc_prompt_split = false; // Prompt-Split only needs decode/verify tap rows (16)
+  int32_t loop4hc_max_rank = 128;    // max(entry_rank, mixer_rank)
+  int32_t loop4hc_query_dim = 64;    // Depth-AttnRes query_dim
 };
 
 struct Workspace {

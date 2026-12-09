@@ -74,6 +74,28 @@ void test_ngram_hashing() {
     for (int i = 0; i < 4 * io::kNgramHeads; ++i) {
         require(ids[i] == stream_ids[i], "streaming vs batched ngram_row_ids mismatch");
     }
+
+    // Regression: multipliers whose 64-bit product overflows signed int64_t and sets bit 63
+    // must wrap cleanly in uint64_t and use non-negative Euclidean modulo (matching PyTorch %).
+    {
+        io::PleParams pb = p;
+        pb.multipliers[0] = 0x5851f42d4c957f2dLL;  // > 2^62; product with token > 2 sets bit 63
+        pb.multipliers[1] = 0x2545f4914f6cdd1dLL;
+        pb.multipliers[2] = 0x14057b7ef767814fLL;
+        const int32_t big_toks[3] = {123456, 200001, 240000};
+        uint64_t big_ids[3 * io::kNgramHeads] = {};
+        auto hb = io::NgramHistory::start(pb.eos);
+        io::ngram_row_ids(pb, big_toks, 3, hb, big_ids);
+        for (int t = 0; t < 3; ++t) {
+            for (int h = 0; h < io::kNgramHeads; ++h) {
+                const uint64_t got = big_ids[t * io::kNgramHeads + h];
+                const uint64_t lo = uint64_t(pb.head_offsets[h]);
+                const uint64_t hi = lo + uint64_t(pb.head_sizes[h]);
+                require(got >= lo && got < hi,
+                        "ngram_row_ids out of head range on bit-63 overflow hash");
+            }
+        }
+    }
     std::cout << "  ngram_row_ids ok\n";
 }
 

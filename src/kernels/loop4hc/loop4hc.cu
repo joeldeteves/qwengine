@@ -51,7 +51,9 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
         if (lane == 0) smem[0] = out;
     }
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 // Fast compute-stream float4 copy for saving Loop4-HC anchor/tap stream buffers inside CUDA Graphs
@@ -560,7 +562,13 @@ __global__ void bridge_epilogue_kernel(const float* __restrict__ ref_in,
 
     for (int d = threadIdx.x; d < kD; d += kThreads) {
         const float rv = ref_p[d];
-        out_p[d]       = rv + go_p[d] * (st_p[d] - rv) + gm_p[d] * (del_p[d] * match_s);
+        const float go = go_p[d];
+        const float gm = gm_p[d];
+        if (go == 0.0f && gm == 0.0f) {
+            out_p[d] = rv;
+        } else {
+            out_p[d] = rv + go * (st_p[d] - rv) + gm * (del_p[d] * match_s);
+        }
     }
 }
 

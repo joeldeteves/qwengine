@@ -170,7 +170,7 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     std::int32_t tokens, const float2* __restrict__ q_norm, const float2* __restrict__ k_norm,
     __nv_bfloat16* __restrict__ ring, __nv_bfloat16* __restrict__ block_keys,
     __nv_bfloat16* __restrict__ q_idx, PageTableView pt, QsaRopeView rope) {
-    pdl_trigger();
+    if constexpr (SingleCta) pdl_trigger();
     pdl_wait();
     idx                 = pdl_coherent(idx);
     const int warp      = static_cast<int>(threadIdx.x) >> 5;
@@ -197,6 +197,9 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
             prepare_row(row, idx, p0, tokens, q_norm, k_norm, slot_ring, block_keys, pt_row, q_idx,
                         lane, rope, slot_mrope_ring);
         }
+        // Only allow indexer_ring_update_kernel to start after this CTA's slot_ring reads finish.
+        __syncthreads();
+        pdl_trigger();
     }
 }
 

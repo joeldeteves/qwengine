@@ -245,6 +245,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             wsopt.tp                   = tp_size_;
             wsopt.loop4hc_passes       = has_loop4hc ? options_.loop4hc_passes : 1;
             wsopt.loop4hc_prompt_split = has_loop4hc && options_.loop4hc_prompt_split;
+            if (has_loop4hc) {
+                const auto& l4cfg       = loop4hc_weights_[0].config();
+                wsopt.loop4hc_max_rank  = std::max(l4cfg.entry_rank, l4cfg.mixer_rank);
+                wsopt.loop4hc_query_dim = l4cfg.query_dim;
+            }
             workspace_[std::size_t(r)] = std::make_unique<WorkspaceBuffer>(wsopt);
 
             cublas_[std::size_t(r)] = std::make_unique<kernels::CublasLtContext>();
@@ -588,7 +593,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
                                            sizeof(int3) * std::size_t(T), cudaMemcpyHostToDevice,
                                            stream_[std::size_t(r)]));
                 io[std::size_t(r)].rope.mrope_positions = w.mrope_positions;
-                io[std::size_t(r)].rope.mrope_ring      = state_[std::size_t(r)]->mrope_ring_base();
+                io[std::size_t(r)].rope.mrope_ring      = state_[std::size_t(r)]->mrope_ring(slot);
             }
             if (vision->vis_count > 0 && vision->vis_rows != nullptr &&
                 vision->vis_embeds_host != nullptr) {

@@ -739,6 +739,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     // 4. Quantize MTP's 256 experts to NVFP4 on GPU (supports both fused BF16 gate_up_proj/down_proj
     // and per-expert FP8-E4M3 block-128 weight + weight_scale_inv checkpoints, for TP1 and TP2).
     if (has_mtp) {
+        if (d_stage.p == nullptr) d_stage = DeviceBuffer(kStageElems * sizeof(__nv_bfloat16));
         auto* d_mtp = static_cast<std::uint8_t*>(w.experts_.p) + std::uint64_t(kLayers) * EL.total;
         const std::int32_t li = EL.local_inter;
         if (model.contains("mtp.layers.0.mlp.experts.gate_up_proj")) {

@@ -9,6 +9,7 @@
 #include "text/output_session.h"
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -189,12 +190,114 @@ void test_qwen4_frontend_if_present() {
     std::cout << "  qwen4 frontend + reasoning + tool-call parsing ok\n";
 }
 
+void test_output_session_in_reasoning() {
+    // Minimal synthetic Frontend directory containing </think> and <|im_end|> so this runs
+    // unconditionally without a model directory on disk.
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "qwengine_test_output_session_tok";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+    auto write_file = [&](const char* name, std::string_view content) {
+        std::ofstream out(tmp / name, std::ios::binary);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+    // Build minimal byte-level BPE vocab covering printable ASCII, space (U+0120), newline (U+010A),
+    // plus <|im_end|>, <|endoftext|>, </think>, "think", and "answer".
+    std::string vocab = "\"\\u0120\": 5, \"\\u010a\": 6";
+    int next_id = 7;
+    for (int ch = 33; ch <= 126; ++ch) {
+        vocab += ", \"";
+        if (ch == '"' || ch == '\\') vocab.push_back('\\');
+        vocab.push_back(static_cast<char>(ch));
+        vocab += "\": " + std::to_string(next_id++);
+    }
+    const auto mk_added = [](int id, const char* content, bool special) {
+        return "{\"id\":" + std::to_string(id) + ",\"content\":\"" + content +
+               "\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,"
+               "\"special\":" + (special ? "true" : "false") + "}";
+    };
+    write_file("tokenizer.json",
+               "{\"version\":\"1.0\",\"added_tokens\":[" +
+                   mk_added(0, "<|im_end|>", true) + "," + mk_added(1, "</think>", true) + "," +
+                   mk_added(2, "think", false) + "," + mk_added(3, "answer", false) + "," +
+                   mk_added(4, "<|endoftext|>", true) + "],\"model\":{\"type\":\"BPE\",\"vocab\":{" +
+                   vocab + "},\"merges\":[]}}");
+    write_file("tokenizer_config.json",
+               R"({"add_bos_token": false, "add_prefix_space": false, "pad_token": "<|endoftext|>", "eos_token": "<|im_end|>", "added_tokens_decoder": {}})");
+    write_file("generation_config.json", R"({"eos_token_id": [0]})");
+    write_file("chat_template.jinja", "{{ messages[0].content }}<think>\n");
+
+    auto fe = text::Frontend::load(tmp);
+    fs::remove_all(tmp, ec);
+
+    text::PreparedText p_think;
+    p_think.starts_in_reasoning = true;
+    text::PreparedText p_no_think;
+    p_no_think.starts_in_reasoning = false;
+
+    const std::vector<TokenId> seq = {2, 1, 3, 0};  // think </think> answer <|im_end|>
+
+    // 1. Default split_reasoning=true, NO thinking budget: must start in_reasoning and flip on </think>.
+    {
+        auto sess = fe.make_output_session(p_think, StopPolicy{}, OutputOptions{},
+                                           ThinkingControlOptions{});
+        require(sess.in_reasoning(), "unlimited split_reasoning session must start in_reasoning");
+        (void)sess.preview_model(std::span<const TokenId>(&seq[0], 1), 16, FinishReason::OutputLimit);
+        (void)sess.commit_preview();
+        require(sess.in_reasoning(),
+                "unlimited split_reasoning session must stay in_reasoning before </think>");
+        (void)sess.preview_model(std::span<const TokenId>(&seq[1], 1), 16, FinishReason::OutputLimit);
+        (void)sess.commit_preview();
+        require(!sess.in_reasoning(),
+                "unlimited split_reasoning session must exit in_reasoning after </think>");
+    }
+
+    // 2. output.raw=true, NO thinking budget: must still track </think> without throwing budget errors.
+    {
+        auto sess = fe.make_output_session(p_think, StopPolicy{}, OutputOptions{.raw = true},
+                                           ThinkingControlOptions{});
+        require(sess.in_reasoning(), "raw unlimited session must start in_reasoning");
+        (void)sess.preview_model(std::span<const TokenId>(&seq[0], 1), 16, FinishReason::OutputLimit);
+        (void)sess.commit_preview();
+        require(sess.in_reasoning(),
+                "raw unlimited session must stay in_reasoning before </think>");
+        (void)sess.preview_model(std::span<const TokenId>(&seq[1], 1), 16, FinishReason::OutputLimit);
+        (void)sess.commit_preview();
+        require(!sess.in_reasoning(),
+                "raw unlimited session must exit in_reasoning after </think>");
+    }
+
+    // 3. Explicit thinking budget: tracks reasoning and flips on </think>.
+    {
+        ThinkingControlOptions tc;
+        tc.budget = 4;
+        auto sess = fe.make_output_session(p_think, StopPolicy{}, OutputOptions{}, tc);
+        require(sess.in_reasoning(), "budgeted session must start in_reasoning");
+        (void)sess.preview_model(std::span<const TokenId>(&seq[0], 1), 16, FinishReason::OutputLimit);
+        (void)sess.commit_preview();
+        require(sess.in_reasoning(), "budgeted session must stay in_reasoning before </think>");
+        (void)sess.preview_model(std::span<const TokenId>(&seq[1], 1), 16, FinishReason::OutputLimit);
+        (void)sess.commit_preview();
+        require(!sess.in_reasoning(), "budgeted session must exit in_reasoning after </think>");
+    }
+
+    // 4. starts_in_reasoning=false: never in_reasoning.
+    {
+        auto sess = fe.make_output_session(p_no_think, StopPolicy{}, OutputOptions{},
+                                           ThinkingControlOptions{});
+        require(!sess.in_reasoning(), "non-reasoning session must not start in_reasoning");
+    }
+    std::cout << "  output_session in_reasoning (unlimited, raw, budgeted, off) ok\n";
+}
+
 }  // namespace
 
 int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
     test_speculation_controller();
+    test_output_session_in_reasoning();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

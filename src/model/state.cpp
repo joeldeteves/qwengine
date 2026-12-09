@@ -13,9 +13,10 @@ namespace {
 
 constexpr std::size_t kAlign = 256;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
-constexpr std::size_t kQsaRingSlotElems = 16 * 128;
+constexpr std::size_t kQsaRingSlotElems =
+    static_cast<std::size_t>(kernels::kQsaIndexerRing) * 128;
 constexpr std::size_t kQsaRingSlotBytes = kQsaRingSlotElems * sizeof(__nv_bfloat16);
-constexpr std::size_t kMropeRingSlotElems = 16;
+constexpr std::size_t kMropeRingSlotElems = static_cast<std::size_t>(kernels::kQsaIndexerRing);
 constexpr std::size_t kMropeRingSlotBytes = kMropeRingSlotElems * sizeof(int3);
 constexpr std::size_t kPleSlotElems =
     static_cast<std::size_t>(dims::kPleConvState) * dims::kStreamHidden;

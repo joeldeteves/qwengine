@@ -211,7 +211,8 @@ void test_qsa_paged_and_batched(k::QsaKvFormat fmt, int32_t tp) {
     // Scratch buffers.
     const std::size_t kv_bytes  = k::qsa_kv_layer_bytes(fmt, kCapTokens, tp);
     const std::size_t blk_bytes = std::size_t(kCapTokens / 4) * dims::kIndexerHeadDim * sizeof(__nv_bfloat16);
-    const std::size_t ring_bytes = std::size_t(16) * dims::kIndexerHeadDim * sizeof(__nv_bfloat16);
+    const std::size_t ring_bytes =
+        std::size_t(k::kQsaIndexerRing) * dims::kIndexerHeadDim * sizeof(__nv_bfloat16);
     const std::size_t idx_ws_bytes = k::indexer_score_workspace_bytes(kTotalToks, kCapTokens / 4);
     const std::size_t attn_ws_bytes = k::qsa_attention_workspace_bytes(kTotalToks, tp);
 
@@ -747,10 +748,123 @@ void test_sample_batched() {
                 bat_out[2], bat_out[3]);
 }
 
+void test_indexer_wide_verify_rollback() {
+    // Regression test for kQsaIndexerRing=32: wide verify T=16 starting at p0=10 (p0%4 == 2)
+    // followed by rollback to n=1 (p=11) must preserve committed raw keys at p0-2=8 and p0-1=9
+    // so block_keys[2] matches a clean single-pass reference.
+    std::printf("[test_indexer_wide_verify_rollback]\n");
+    cudaStream_t s = nullptr;
+    constexpr int32_t kP0 = 10;
+    constexpr int32_t kVerifyT = 16;
+    constexpr int32_t kTotalClean = 12;  // positions 0..11 (completes block 2 = pos 8..11)
+    constexpr int32_t kCapTokens = 64;
+
+    std::mt19937 rng(7741);
+    auto h_idx_clean =
+        make_random_vec<__nv_bfloat16>(std::size_t(kTotalClean) * dims::kIndexerRows, rng, -0.5f, 0.5f);
+    auto h_idx_spec =
+        make_random_vec<__nv_bfloat16>(std::size_t(kVerifyT) * dims::kIndexerRows, rng, -0.5f, 0.5f);
+    // Position 10 (token 0 of verify) is the committed token; copy it from clean[10].
+    std::copy(h_idx_clean.begin() + std::size_t(kP0) * dims::kIndexerRows,
+              h_idx_clean.begin() + std::size_t(kP0 + 1) * dims::kIndexerRows,
+              h_idx_spec.begin());
+    auto h_qnorm = make_random_vec<float>(dims::kIndexerHeadDim, rng, -0.2f, 0.2f);
+    auto h_knorm = make_random_vec<float>(dims::kIndexerHeadDim, rng, -0.2f, 0.2f);
+    for (auto& v : h_qnorm) v += 1.0f;
+    for (auto& v : h_knorm) v += 1.0f;
+
+    const std::size_t ring_bytes =
+        std::size_t(k::kQsaIndexerRing) * dims::kIndexerHeadDim * sizeof(__nv_bfloat16);
+    const std::size_t blk_bytes =
+        std::size_t(kCapTokens / 4) * dims::kIndexerHeadDim * sizeof(__nv_bfloat16);
+
+    DeviceBuffer d_qnorm(h_qnorm.size() * sizeof(float));
+    DeviceBuffer d_knorm(h_knorm.size() * sizeof(float));
+    upload(d_qnorm, h_qnorm);
+    upload(d_knorm, h_knorm);
+
+    DeviceBuffer d_qidx(std::size_t(kVerifyT) * 4 * dims::kIndexerHeadDim * sizeof(__nv_bfloat16));
+    DeviceBuffer d_pos(std::size_t(kVerifyT) * sizeof(int32_t));
+    DeviceBuffer d_idx(std::size_t(kVerifyT) * dims::kIndexerRows * sizeof(__nv_bfloat16));
+
+    // Reference: single clean pass over positions 0..11.
+    DeviceBuffer ref_ring(ring_bytes), ref_bk(blk_bytes);
+    CUDA_CHECK(cudaMemset(ref_ring.p, 0, ring_bytes));
+    CUDA_CHECK(cudaMemset(ref_bk.p, 0, blk_bytes));
+    {
+        std::vector<int32_t> pos(kTotalClean);
+        std::iota(pos.begin(), pos.end(), 0);
+        upload(d_pos, pos);
+        upload(d_idx, h_idx_clean);
+        k::indexer_prepare(static_cast<const __nv_bfloat16*>(d_idx.p),
+                           static_cast<const int32_t*>(d_pos.p), kTotalClean,
+                           static_cast<const float*>(d_qnorm.p),
+                           static_cast<const float*>(d_knorm.p),
+                           static_cast<__nv_bfloat16*>(ref_ring.p),
+                           static_cast<__nv_bfloat16*>(ref_bk.p),
+                           static_cast<__nv_bfloat16*>(d_qidx.p), s);
+    }
+
+    // Test: prefill 0..9, then wide verify T=16 at 10..25, rollback to n=1 (keep 10), then step at 11.
+    DeviceBuffer tst_ring(ring_bytes), tst_bk(blk_bytes);
+    CUDA_CHECK(cudaMemset(tst_ring.p, 0, ring_bytes));
+    CUDA_CHECK(cudaMemset(tst_bk.p, 0, blk_bytes));
+    {
+        std::vector<int32_t> pos_pref(kP0);
+        std::iota(pos_pref.begin(), pos_pref.end(), 0);
+        std::vector<__nv_bfloat16> idx_pref(h_idx_clean.begin(),
+                                            h_idx_clean.begin() + std::size_t(kP0) * dims::kIndexerRows);
+        upload(d_pos, pos_pref);
+        upload(d_idx, idx_pref);
+        k::indexer_prepare(static_cast<const __nv_bfloat16*>(d_idx.p),
+                           static_cast<const int32_t*>(d_pos.p), kP0,
+                           static_cast<const float*>(d_qnorm.p),
+                           static_cast<const float*>(d_knorm.p),
+                           static_cast<__nv_bfloat16*>(tst_ring.p),
+                           static_cast<__nv_bfloat16*>(tst_bk.p),
+                           static_cast<__nv_bfloat16*>(d_qidx.p), s);
+
+        // Wide verify T=16 at positions 10..25 (previously overwrote slots 8 and 9 when kRing==16).
+        std::vector<int32_t> pos_ver(kVerifyT);
+        std::iota(pos_ver.begin(), pos_ver.end(), kP0);
+        upload(d_pos, pos_ver);
+        upload(d_idx, h_idx_spec);
+        k::indexer_prepare(static_cast<const __nv_bfloat16*>(d_idx.p),
+                           static_cast<const int32_t*>(d_pos.p), kVerifyT,
+                           static_cast<const float*>(d_qnorm.p),
+                           static_cast<const float*>(d_knorm.p),
+                           static_cast<__nv_bfloat16*>(tst_ring.p),
+                           static_cast<__nv_bfloat16*>(tst_bk.p),
+                           static_cast<__nv_bfloat16*>(d_qidx.p), s);
+
+        // Rollback to n=1: next token is at position 11, which completes block 2 using ring[8..10].
+        std::vector<int32_t> pos_next = {11};
+        std::vector<__nv_bfloat16> idx_next(
+            h_idx_clean.begin() + std::size_t(11) * dims::kIndexerRows,
+            h_idx_clean.begin() + std::size_t(12) * dims::kIndexerRows);
+        upload(d_pos, pos_next);
+        upload(d_idx, idx_next);
+        k::indexer_prepare(static_cast<const __nv_bfloat16*>(d_idx.p),
+                           static_cast<const int32_t*>(d_pos.p), 1,
+                           static_cast<const float*>(d_qnorm.p),
+                           static_cast<const float*>(d_knorm.p),
+                           static_cast<__nv_bfloat16*>(tst_ring.p),
+                           static_cast<__nv_bfloat16*>(tst_bk.p),
+                           static_cast<__nv_bfloat16*>(d_qidx.p), s);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    auto h_ref_bk = download<uint16_t>(ref_bk.p, 3 * dims::kIndexerHeadDim);
+    auto h_tst_bk = download<uint16_t>(tst_bk.p, 3 * dims::kIndexerHeadDim);
+    CHECK_TRUE(h_ref_bk == h_tst_bk, "block_keys[0..2] corrupted after T=16 verify rollback");
+    std::printf("  bit-exact PASS\n");
+}
+
 }  // namespace
 
 int main() {
     test_page_pool();
+    test_indexer_wide_verify_rollback();
     test_qsa_paged_and_batched(k::QsaKvFormat::K8V8, 1);
     test_qsa_paged_and_batched(k::QsaKvFormat::K8V4, 1);
     test_qsa_paged_and_batched(k::QsaKvFormat::BF16, 1);

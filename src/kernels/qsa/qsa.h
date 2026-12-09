@@ -35,8 +35,8 @@ namespace qwengine::kernels {
 // q_norm/k_norm: FP32 [256] multipliers. Output q bf16 [T][24][256], k bf16 [T][2][256]:
 //   x_n = bf16(x * rsqrt(mean(x^2) + 1e-6) * mult);  out = bf16(rope(x_n, positions[t])).
 // Optional RoPE position override (all-null = standard 1D RoPE at positions[token]):
-//   - Prefill: mrope_positions [T] supplies 3D (t, h, w) per token; mrope_ring [max_parallel][16]
-//     caches the last 16 tokens' 3D positions so 4-token indexer blocks spanning chunks match HF.
+//   - Prefill: mrope_positions [T] supplies 3D (t, h, w) per token; mrope_ring [max_parallel][32]
+//     caches the last 32 tokens' 3D positions so 4-token indexer blocks spanning chunks match HF.
 //   - Decode / Verify / MTP: rope_delta [1] shifts 1D RoPE to positions[token] + *rope_delta.
 //   - BatchedDecode: rope_deltas [T] shifts per-slot 1D RoPE to positions[token] + rope_deltas[token].
 struct QsaRopeView {
@@ -124,8 +124,12 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
 // ---------------------------------------------------------------------------------------------
+// Ring capacity for raw indexer keys and 3D M-RoPE positions (power of two).
+// Rollback-safe verify width is at most kQsaIndexerRing - 2 = 30 (covers kMaxStepTokens = 16).
+inline constexpr int32_t kQsaIndexerRing = 32;
+
 // Per-layer indexer state:
-//   ring        bf16 [16][128]          raw key of position p at slot p % 16
+//   ring        bf16 [32][128]          raw key of position p at slot p % 32
 //   block_keys  bf16 [max_blocks][128]  block b = RoPE(k_norm(bf16(mean_fp32(raw[4b..4b+3]))), 4b)
 // Zero-initialize nothing: every slot is written before it is read.
 size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for capacity/4 blocks
@@ -134,18 +138,18 @@ size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for c
 // Outputs q_idx bf16 [T][4][128] = bf16(rope(bf16(rmsnorm(q_h) * q_norm), positions[t])).
 // For every position p in the batch with p % 4 == 3, writes block_keys[p / 4]; raw keys of
 // in-batch positions come from `idx`, earlier ones from the ring. Afterwards the ring holds the
-// raw keys of the batch's last min(T, 16) positions.
+// raw keys of the batch's last min(T, kQsaIndexerRing) positions.
 //
 // Rollback safety. A verify batch of T tokens at positions p0 .. p0+T-1 may later commit only
 // n >= 1 of them; the next batch starts at p0+n and reads the ring only for positions in
 // [4*floor((p0+n)/4), p0+n), i.e. at most 3 positions back, all >= p0+n-3 >= p0-2.
 //   * Positions >= p0 among them are committed (< p0+n) and were written correctly by this batch.
-//   * Positions p0-2 .. p0-1 sit in slots (p0-2) % 16, (p0-1) % 16, which this batch overwrites
-//     only if p0+j == p0-k (mod 16) for some j < T, k <= 2, i.e. j >= 14: never for T <= 14.
+//   * Positions p0-2 .. p0-1 sit in slots (p0-2) % 32, (p0-1) % 32, which this batch overwrites
+//     only if p0+j == p0-k (mod 32) for some j < T, k <= 2, i.e. j >= 30: never for T <= 30.
 // Block keys of rejected positions are garbage but are rewritten when the positions are
 // re-processed, before any later query can select them (a query at p only scores b < (p+1)/4).
-// So verify batches of up to 14 tokens are rollback safe; qwengine uses <= 9 (graph widths) and the
-// plan's bound of 12 holds. Prefill batches (any T) are always fully committed.
+// So verify batches of up to 30 tokens are rollback safe (qwengine uses <= 16, including 2-hop
+// DFlash2 T=15 and wide lookup T=16). Prefill batches (any T) are always fully committed.
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
