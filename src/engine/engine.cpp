@@ -1138,6 +1138,17 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
         }
 
         s.vis.release_embeds();
+        // Ensure physical pages cover MTP drafting spillover (up to n + mtp_extra - 1) before first_token.
+        const int mtp_extra =
+            mtp_tree_enabled_
+                ? static_cast<int>(options.mtp_tree_width * options.mtp_tree_depth)
+                : (mtp_enabled_ ? static_cast<int>(options.mtp_drafts) : 0);
+        if (mtp_extra > 0) {
+            const int max_written_pos =
+                std::min(static_cast<int>(rt_->options().max_context) - 1, n + mtp_extra - 1);
+            const std::int32_t needed_pages = max_written_pos / engine::kPageTokens + 1;
+            (void)ensure_slot_pages(s, needed_pages);
+        }
         // Prompt complete: sample first token immediately while ws.X holds the last prefilled row.
         model::StepResult step = runner_->first_token(n, s.slot_id);
         s.t_first              = Clock::now();
@@ -1341,19 +1352,29 @@ void Engine::Impl::step_decode_single(ActiveSlot& s) {
             drafts = std::span<const std::int32_t>(look.data(), std::size_t(choice.k));
         }
 
-        // Ensure physical pages cover every token that this verify/decode step can write.
-        const int width = 1 + static_cast<int>(drafts.size());
-        const std::int32_t needed_pages =
-            (pos + width - 1) / engine::kPageTokens + 1;
+        // Ensure physical pages cover every token that this verify/decode step + MTP beam can write.
+        const int mtp_extra =
+            mtp_tree_enabled_
+                ? static_cast<int>(options.mtp_tree_width * options.mtp_tree_depth)
+                : (mtp_enabled_ ? static_cast<int>(options.mtp_drafts) : 0);
+        const int max_ctx_pos = static_cast<int>(rt_->options().max_context) - 1;
+        const int width       = 1 + static_cast<int>(drafts.size());
+        const int max_pos     = std::min(max_ctx_pos, pos + width + mtp_extra - 1);
+        const std::int32_t needed_pages = max_pos / engine::kPageTokens + 1;
+        bool allow_mtp_draft  = true;
         if (!ensure_slot_pages(s, needed_pages)) {
-            // Fall back to width=1 if only the draft spillover page couldn't be allocated.
+            // Fall back to width=1 (and no MTP spillover if needed) if spillover pages couldn't be allocated.
             drafts = {};
-            const std::int32_t min_pages = (pos / engine::kPageTokens) + 1;
-            if (!ensure_slot_pages(s, min_pages)) {
-                s.decision = s.session.preview_terminal(FinishReason::ContextCapacity);
-                publish_slot_output(s, s.session.commit_preview());
-                finalize_slot(s);
-                return;
+            const int fallback_pos = std::min(max_ctx_pos, pos + mtp_extra);
+            if (!ensure_slot_pages(s, fallback_pos / engine::kPageTokens + 1)) {
+                allow_mtp_draft = false;
+                const std::int32_t min_pages = (pos / engine::kPageTokens) + 1;
+                if (!ensure_slot_pages(s, min_pages)) {
+                    s.decision = s.session.preview_terminal(FinishReason::ContextCapacity);
+                    publish_slot_output(s, s.session.commit_preview());
+                    finalize_slot(s);
+                    return;
+                }
             }
         }
 
@@ -1372,8 +1393,8 @@ void Engine::Impl::step_decode_single(ActiveSlot& s) {
             }
         }
         const model::StepResult r = runner_->step(
-            s.anchor, drafts, used_k > 0 && choice.source == engine::SpecSource::Mtp, s.slot_id,
-            loop4hc_active, step_tree);
+            s.anchor, drafts, allow_mtp_draft && used_k > 0 && choice.source == engine::SpecSource::Mtp,
+            s.slot_id, loop4hc_active, step_tree);
         ++local_.decode_steps;
         local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
         s.timed = {1 + used_k, r.seconds};

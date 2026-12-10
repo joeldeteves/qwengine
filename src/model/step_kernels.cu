@@ -251,7 +251,7 @@ __launch_bounds__(256) __global__
       scratch->alignment_ids[0] = picked;
       scratch->bridge_pos = p0;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + 1 + j;
+      for (int j = 0; j < kMaxMtpDrafts; ++j) scratch->ar_positions[j] = p0 + 1 + j;
     }
   }
 }
@@ -415,7 +415,7 @@ __launch_bounds__(256) __global__
       scratch->alignment_ids[0] = picked;
       scratch->bridge_pos = p0;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + 1 + j;
+      for (int j = 0; j < kMaxMtpDrafts; ++j) scratch->ar_positions[j] = p0 + 1 + j;
     }
   }
 }

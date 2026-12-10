@@ -154,8 +154,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.x_beam[0] = c.take<float>(4u * dims::kStreamHidden);
   w.x_beam[1] = c.take<float>(4u * dims::kStreamHidden);
   const std::size_t max_qsa_caches =
-      static_cast<std::size_t>(dims::kQsaLayers) +
-      static_cast<std::size_t>(std::max<int32_t>(0, o.loop4hc_passes - 1)) * 4u;
+      static_cast<std::size_t>(std::max<int32_t>(dims::kQsaLayers, o.num_main_qsa_caches));
   w.qsa_idx_raw = c.take<__nv_bfloat16>(max_qsa_caches * std::size_t(dims::kMaxStepTokens) *
                                         dims::kIndexerHeadDim);
   w.hid_n = c.take<__nv_bfloat16>(T * dims::kStreamHidden);

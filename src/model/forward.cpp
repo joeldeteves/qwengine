@@ -828,10 +828,11 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
 
 void Forward::fold_qsa_tree(const int32_t* base_pos, const int8_t* winning_path,
                             const int32_t* commit, const kernels::PageTableView& pt,
-                            const kernels::QsaRopeView& rope, cudaStream_t s) {
+                            const kernels::QsaRopeView& rope, cudaStream_t s,
+                            bool loop4hc_active) {
     Workspace& ws  = *ctx_.ws;
     ModelState& st = *ctx_.state;
-    const int32_t passes = st.loop4hc_passes();
+    const int32_t passes = loop4hc_active ? st.loop4hc_passes() : 1;
     const int32_t cs     = ctx_.loop4hc ? ctx_.loop4hc->config().core_start : 0;
     const int32_t ce     = ctx_.loop4hc ? ctx_.loop4hc->config().core_end : 0;
     for (int32_t l = 0; l < dims::kLayers; ++l) {

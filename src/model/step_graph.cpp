@@ -547,7 +547,7 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
                     fs, &in_dev_[0]->slot, wpath);
         if (mtp_tree_) {
             fwd.fold_qsa_tree(&in_dev_[0]->positions[0], wpath, &out_dev_[0]->licensed_count,
-                              io.page_table, io.rope, fs);
+                              io.page_table, io.rope, fs, loop4hc_active);
         }
     }
     if (dflash_) {
@@ -655,7 +655,7 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
                     fs, &in_dev_[1]->slot, wpath);
         if (mtp_tree_) {
             fwd.fold_qsa_tree(&in_dev_[1]->positions[0], wpath, &out_dev_[1]->licensed_count,
-                              io.page_table, io.rope, fs);
+                              io.page_table, io.rope, fs, loop4hc_active);
         }
     }
     if (dflash_) {
@@ -839,7 +839,7 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
         if (mtp_tree_) {
             rt_.forward(0).fold_qsa_tree(&in_dev_[0]->positions[0], wpath0,
                                          &out_dev_[0]->licensed_count, io[0].page_table,
-                                         io[0].rope, s0);
+                                         io[0].rope, s0, loop4hc_active);
         }
         CUDA_CHECK(cudaSetDevice(rt_.device(1)));
         ModelState& st1 = rt_.state(1);
@@ -852,7 +852,7 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
         if (mtp_tree_) {
             rt_.forward(1).fold_qsa_tree(&in_dev_[1]->positions[0], wpath1,
                                          &out_dev_[1]->licensed_count, io[1].page_table,
-                                         io[1].rope, s1);
+                                         io[1].rope, s1, loop4hc_active);
         }
     }
     if (dflash_) {
@@ -1194,7 +1194,7 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
     const int32_t pos       = rt_.position(slot);
     const int32_t mtp_margin =
         mtp_tree_ ? (rt_.options().mtp_tree_width * rt_.options().mtp_tree_depth)
-                  : (rt_.options().mtp_drafts - 1);
+                  : rt_.options().mtp_drafts;
     const bool draft_mtp    = mtp_ && rt_.options().max_context - pos >= mtp_margin;
     const bool draft_dflash = dflash_ && rt_.options().max_context - pos >= 1;
     const bool draft        = draft_mtp || draft_dflash;
@@ -1289,7 +1289,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     const int l_idx          = effective_loop ? 1 : 0;
     const int32_t mtp_margin =
         mtp_tree_ ? (rt_.options().mtp_tree_width * rt_.options().mtp_tree_depth)
-                  : (rt_.options().mtp_drafts - 1);
+                  : rt_.options().mtp_drafts;
     const bool draft      = (mtp_ && rt_.options().max_context - p0 - T >= mtp_margin) ||
                             (dflash_ && rt_.options().max_context - p0 - T >= 1);
     const bool graph      = use_graphs_ && ((!mtp_ && !dflash_) || draft);

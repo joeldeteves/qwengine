@@ -251,6 +251,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             wsopt.tp                   = tp_size_;
             wsopt.loop4hc_passes       = has_loop4hc ? options_.loop4hc_passes : 1;
             wsopt.loop4hc_prompt_split = has_loop4hc && options_.loop4hc_prompt_split;
+            wsopt.num_main_qsa_caches  = state_[std::size_t(r)]->mtp_cache_index();
             if (has_loop4hc) {
                 const auto& l4cfg       = loop4hc_weights_[0].config();
                 wsopt.loop4hc_max_rank  = std::max(l4cfg.entry_rank, l4cfg.mixer_rank);

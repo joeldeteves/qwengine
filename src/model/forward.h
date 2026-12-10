@@ -139,7 +139,7 @@ public:
     // Compacts accepted winning_path QSA KV slots and folds indexer ring/block_keys across all main QSA caches.
     void fold_qsa_tree(const int32_t* base_pos, const int8_t* winning_path, const int32_t* commit,
                        const kernels::PageTableView& pt, const kernels::QsaRopeView& rope,
-                       cudaStream_t s);
+                       cudaStream_t s, bool loop4hc_active = true);
 
     // DFlash2 context KV materialization (prefill: pos0_dev=nullptr; decode/verify: device pos0 &
     // valid_count guard so only committed rows enter the sliding-window ring).
