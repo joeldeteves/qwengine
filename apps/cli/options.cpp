@@ -23,7 +23,7 @@ ReasoningEffort parse_cli_reasoning_effort(std::string_view text) {
     if (text == "high") return ReasoningEffort::High;
     if (text == "low" || text == "medium") return ReasoningEffort::Low;
     if (text == "off" || text == "none") return ReasoningEffort::None;
-    throw std::invalid_argument("invalid --reasoning-effort (expected xhigh|high|medium|low|off): " +
+    throw std::invalid_argument("invalid --reasoning-effort (expected xhigh|high|low|off): " +
                                 std::string(text));
 }
 

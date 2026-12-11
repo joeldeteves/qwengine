@@ -296,7 +296,12 @@ cmd_status() {
   if health="$(http_get /health)"; then
     models="$(http_get /v1/models || true)"
     say "Health:  $(json_field status "$health")"
-    rest="$models" re='\{([^{}]*)\}(.*)'
+    rest="$models"
+    local nested='^(.*)"reasoning":\{[^{}]*\}(.*)$'
+    while [[ "$rest" =~ $nested ]]; do
+      rest="${BASH_REMATCH[1]}\"reasoning\":null${BASH_REMATCH[2]}"
+    done
+    re='\{([^{}]*)\}(.*)'
     while [[ "$rest" =~ $re ]]; do
       value="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
       key="$(json_field id "$value")"

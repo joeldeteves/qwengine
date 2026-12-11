@@ -40,27 +40,38 @@ std::string responses_identifier(std::string_view prefix) {
 
 using Json = nlohmann::json;
 
+namespace {
+
+Json make_model_json(const std::string& model_id, std::int64_t created,
+                     std::uint32_t max_model_len, bool default_thinking_enabled) {
+    // vLLM/llama.cpp/tensorfold-compatible discovery metadata for context limit and Qwen4
+    // reasoning capabilities. Advertise only native Qwen4 levels (medium routes to low silently).
+    return Json{{"id", model_id},
+                {"object", "model"},
+                {"created", created},
+                {"owned_by", "qwengine"},
+                {"max_model_len", max_model_len},
+                {"reasoning",
+                 {{"default_enabled", default_thinking_enabled},
+                  {"default_effort", default_thinking_enabled ? "high" : "off"},
+                  {"supported_efforts", Json::array({"off", "low", "high", "xhigh"})}}}};
+}
+
+} // namespace
+
 std::string make_models_list(const std::string& model_id, std::int64_t created,
-                             std::uint32_t max_model_len) {
-    // vLLM/llama.cpp-compatible discovery metadata for the configured per-request context limit.
-    const Json payload = {{"object", "list"},
-                          {"data", Json::array({Json{{"id", model_id},
-                                                     {"object", "model"},
-                                                     {"created", created},
-                                                     {"owned_by", "qwengine"},
-                                                     {"max_model_len", max_model_len}}})}};
+                             std::uint32_t max_model_len, bool default_thinking_enabled) {
+    const Json payload = {
+        {"object", "list"},
+        {"data", Json::array({make_model_json(model_id, created, max_model_len,
+                                              default_thinking_enabled)})},
+    };
     return payload.dump();
 }
 
 std::string make_model_object(const std::string& model_id, std::int64_t created,
-                              std::uint32_t max_model_len) {
-    // vLLM/llama.cpp-compatible discovery metadata for the configured per-request context limit.
-    const Json payload = {{"id", model_id},
-                          {"object", "model"},
-                          {"created", created},
-                          {"owned_by", "qwengine"},
-                          {"max_model_len", max_model_len}};
-    return payload.dump();
+                              std::uint32_t max_model_len, bool default_thinking_enabled) {
+    return make_model_json(model_id, created, max_model_len, default_thinking_enabled).dump();
 }
 
 std::string make_error_body(const ApiError& error) {

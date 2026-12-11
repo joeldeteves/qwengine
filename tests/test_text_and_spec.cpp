@@ -3,10 +3,13 @@
 #include "engine/speculation.h"
 #include "qwengine/types.h"
 #include "serve/cli_common.h"
+#include "serve/openai_common.h"
 #include "serve/translate.h"
 #include "text/chat_template.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
+
+#include <nlohmann/json.hpp>
 
 #include <filesystem>
 #include <fstream>
@@ -77,6 +80,34 @@ void test_reasoning_effort_and_cli() {
         auto sem                      = serve::resolve_prompt_semantics(req, server);
         require(sem.reasoning_effort == ReasoningEffort::Low,
                 "serve kwargs medium should map -> low");
+    }
+
+    // /v1/models and /v1/models/:id advertise native Qwen4 reasoning levels (no medium).
+    {
+        const auto expected_efforts =
+            nlohmann::json::array({"off", "low", "high", "xhigh"});
+        const auto list = nlohmann::json::parse(
+            serve::make_models_list("qwen4-35b-a3b", 1700000000, 524288));
+        require(list.at("object") == "list" && list.at("data").size() == 1,
+                "models list shape");
+        const auto& m = list.at("data").at(0);
+        require(m.at("id") == "qwen4-35b-a3b" && m.at("owned_by") == "qwengine" &&
+                    m.at("max_model_len") == 524288,
+                "models list base fields");
+        require(m.at("reasoning").at("default_enabled") == true &&
+                    m.at("reasoning").at("default_effort") == "high" &&
+                    m.at("reasoning").at("supported_efforts") == expected_efforts,
+                "models list default reasoning metadata");
+
+        const auto obj = nlohmann::json::parse(
+            serve::make_model_object("qwen4-35b-a3b", 1700000000, 524288, false));
+        require(obj.at("id") == "qwen4-35b-a3b" && obj.at("object") == "model" &&
+                    obj.at("max_model_len") == 524288,
+                "model object base fields");
+        require(obj.at("reasoning").at("default_enabled") == false &&
+                    obj.at("reasoning").at("default_effort") == "off" &&
+                    obj.at("reasoning").at("supported_efforts") == expected_efforts,
+                "model object --no-thinking reasoning metadata");
     }
 
     EngineOptions opts;
