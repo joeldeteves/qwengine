@@ -322,6 +322,107 @@ void test_output_session_in_reasoning() {
     std::cout << "  output_session in_reasoning (unlimited, raw, budgeted, off) ok\n";
 }
 
+void test_system_prefix_boundary_and_completion_id() {
+    // 1. CompiledChatTemplate::render() tracks consecutive leading closed System/Developer blocks.
+    const char* kChatmlTpl =
+        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}"
+        "<|im_start|>assistant\n";
+    auto tpl = text::CompiledChatTemplate::resolve(kChatmlTpl);
+    {
+        const std::vector<ChatMessage> msgs = {
+            ChatMessage{.role = ChatRole::System,
+                        .content = "You are helpful.\n<tools>\n{\"name\":\"bash\"}\n</tools>"},
+            ChatMessage{.role = ChatRole::User, .content = "Run ls"},
+        };
+        auto rendered = tpl.render(msgs, text::ChatRenderOptions{});
+        const std::size_t expected_end =
+            rendered.text.find("<|im_start|>user\n");
+        require(expected_end != std::string::npos, "expected user block in rendered prompt");
+        require(rendered.system_prefix_end_byte > 0 &&
+                    rendered.system_prefix_end_byte <= expected_end,
+                "system_prefix_end_byte should mark end of leading system+tools block");
+        require(rendered.text.substr(0, rendered.system_prefix_end_byte)
+                    .find("<tools>") != std::string::npos,
+                "system prefix slice must include <tools> block");
+        require(rendered.text.substr(0, rendered.system_prefix_end_byte)
+                    .find("Run ls") == std::string::npos,
+                "system prefix slice must exclude user turn");
+    }
+    {
+        // Leading User message -> system_prefix_end_byte must be 0.
+        const std::vector<ChatMessage> msgs = {
+            ChatMessage{.role = ChatRole::User, .content = "Hello"},
+        };
+        auto rendered = tpl.render(msgs, text::ChatRenderOptions{});
+        require(rendered.system_prefix_end_byte == 0,
+                "prompt without leading system message must have system_prefix_end_byte == 0");
+    }
+
+    // 2. Frontend::prepare() maps system_prefix_end_byte to exact token frontier shared across turns.
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "qwengine_test_sys_prefix_tok";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+    auto write_file = [&](const char* name, std::string_view content) {
+        std::ofstream out(tmp / name, std::ios::binary);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+    std::string vocab = "\"\\u0120\": 5, \"\\u010a\": 6";
+    int next_id = 7;
+    for (int ch = 33; ch <= 126; ++ch) {
+        vocab += ", \"";
+        if (ch == '"' || ch == '\\') vocab.push_back('\\');
+        vocab.push_back(static_cast<char>(ch));
+        vocab += "\": " + std::to_string(next_id++);
+    }
+    const auto mk_added = [](int id, const char* content, bool special) {
+        return "{\"id\":" + std::to_string(id) + ",\"content\":\"" + content +
+               "\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,"
+               "\"special\":" + (special ? "true" : "false") + "}";
+    };
+    write_file("tokenizer.json",
+               "{\"version\":\"1.0\",\"added_tokens\":[" +
+                   mk_added(0, "<|im_end|>", true) + "," + mk_added(1, "<|im_start|>", true) + "," +
+                   mk_added(2, "</think>", true) + "," + mk_added(4, "<|endoftext|>", true) +
+                   "],\"model\":{\"type\":\"BPE\",\"vocab\":{" + vocab + "},\"merges\":[]}}");
+    write_file("tokenizer_config.json",
+               R"({"add_bos_token": false, "add_prefix_space": false, "pad_token": "<|endoftext|>", "eos_token": "<|im_end|>", "added_tokens_decoder": {}})");
+    write_file("generation_config.json", R"({"eos_token_id": [0]})");
+    write_file("chat_template.jinja", kChatmlTpl);
+
+    auto fe = text::Frontend::load(tmp);
+    fs::remove_all(tmp, ec);
+
+    PromptInput req_a;
+    req_a.messages.push_back(
+        ChatMessage{.role = ChatRole::System, .content = "System instructions + <tools>schema</tools>"});
+    req_a.messages.push_back(ChatMessage{.role = ChatRole::User, .content = "First user question"});
+    PromptInput req_b;
+    req_b.messages.push_back(
+        ChatMessage{.role = ChatRole::System, .content = "System instructions + <tools>schema</tools>"});
+    req_b.messages.push_back(ChatMessage{.role = ChatRole::User, .content = "Different user prompt"});
+
+    auto pa = fe.prepare(req_a);
+    auto pb = fe.prepare(req_b);
+    require(pa.system_prefix_tokens > 0 && pa.system_prefix_tokens < pa.token_ids.size(),
+            "system_prefix_tokens must be strictly within prompt token range");
+    require(pa.system_prefix_tokens == pb.system_prefix_tokens,
+            "identical system+tools prefix must yield identical system_prefix_tokens");
+    for (std::uint32_t i = 0; i < pa.system_prefix_tokens; ++i) {
+        require(pa.token_ids[i] == pb.token_ids[i],
+                "token_ids up to system_prefix_tokens must match across divergent user turns");
+    }
+
+    // 3. OpenAI legacy /v1/completions ID helper.
+    const std::string id1 = serve::new_openai_completion_id();
+    const std::string id2 = serve::new_openai_completion_id();
+    require(id1.rfind("cmpl-", 0) == 0 && id2.rfind("cmpl-", 0) == 0,
+            "completion id must have cmpl- prefix");
+    require(id1 != id2, "completion ids must be unique");
+    std::cout << "  system_prefix boundary & completion id ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -329,6 +430,7 @@ int main() {
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_output_session_in_reasoning();
+    test_system_prefix_boundary_and_completion_id();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

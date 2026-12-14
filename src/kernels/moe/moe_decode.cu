@@ -183,26 +183,6 @@ __device__ __forceinline__ void load_w(Frag& f, const std::uint8_t* codes,
 //   - Epilogue restores the exact 2^7 = 128.0f scale via factor / wf.
 constexpr float kAmpereWeightRestore = 128.0f;
 
-__device__ __forceinline__ __half2 e2m1x2_raw_half2(std::uint32_t byte_val) {
-    const std::uint32_t s   = ((byte_val & 0x08u) << 12) | ((byte_val & 0x80u) << 24);
-    const std::uint32_t em  = ((byte_val & 0x07u) << 9) | ((byte_val & 0x70u) << 21);
-    const std::uint32_t raw = s | em;
-    return *reinterpret_cast<const __half2*>(&raw);
-}
-
-__device__ __forceinline__ std::uint32_t e2m1x2_scaled_f16_bits(std::uint32_t byte_val,
-                                                                __half2 sc_x128) {
-    const __half2 prod = __hmul2(e2m1x2_raw_half2(byte_val), sc_x128);
-    return *reinterpret_cast<const std::uint32_t*>(&prod);
-}
-
-__device__ __forceinline__ std::uint32_t e2m1x2_scaled_bf16_bits(std::uint32_t byte_val,
-                                                                 __half2 sc_x128) {
-    const __half2 prod = __hmul2(e2m1x2_raw_half2(byte_val), sc_x128);
-    const float2 f     = __half22float2(prod);
-    return pack_bf16x2(f.x, f.y);
-}
-
 __device__ __forceinline__ void mma_f16_acc(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
                                             std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
                                             std::uint32_t b1) {
@@ -235,16 +215,14 @@ __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c
 
 // pdl_wait / pdl_trigger / pdl_coherent / pdl_load_settled come from kernels/common/pdl.cuh.
 
-template <bool UseFp16Mma>
+template <bool UseFp16Mma, bool AllNormalScales = false>
 __device__ __forceinline__ void mma_frag_pair(const ChunkNvfp4& r0, const ChunkNvfp4& r1,
                                               const std::uint32_t (&x0)[16],
                                               const std::uint32_t (&x1)[16],
                                               float (&d0)[4], float (&d1)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-    constexpr std::uint32_t k128Bits = 0x58005800u;  // (128.0h, 128.0h)
-    const __half2 k128 = *reinterpret_cast<const __half2*>(&k128Bits);
-    const __half2 s0   = __hmul2(fp8_e4m3x2_to_half2(r0.s), k128);
-    const __half2 s1   = __hmul2(fp8_e4m3x2_to_half2(r1.s), k128);
+    const __half2 s0   = fp8_e4m3x2_to_half2_p7<AllNormalScales>(r0.s);
+    const __half2 s1   = fp8_e4m3x2_to_half2_p7<AllNormalScales>(r1.s);
     const __half2 s0lo = __low2half2(s0);
     const __half2 s0hi = __high2half2(s0);
     const __half2 s1lo = __low2half2(s1);
@@ -259,35 +237,35 @@ __device__ __forceinline__ void mma_frag_pair(const ChunkNvfp4& r0, const ChunkN
         const std::uint32_t q1 = w1[w];
         if constexpr (UseFp16Mma) {
             {
-                const std::uint32_t a0 = e2m1x2_scaled_f16_bits(q0, sc0);
-                const std::uint32_t a1 = e2m1x2_scaled_f16_bits(q1, sc1);
-                const std::uint32_t a2 = e2m1x2_scaled_f16_bits(q0 >> 8, sc0);
-                const std::uint32_t a3 = e2m1x2_scaled_f16_bits(q1 >> 8, sc1);
+                const std::uint32_t a0 = e2m1x2_raw_scaled_f16_bits(q0, sc0);
+                const std::uint32_t a1 = e2m1x2_raw_scaled_f16_bits(q1, sc1);
+                const std::uint32_t a2 = e2m1x2_raw_scaled_f16_bits(q0 >> 8, sc0);
+                const std::uint32_t a3 = e2m1x2_raw_scaled_f16_bits(q1 >> 8, sc1);
                 mma_f16_acc(d0, a0, a1, a2, a3, x0[4 * w + 0], x0[4 * w + 1]);
                 mma_f16_acc(d1, a0, a1, a2, a3, x1[4 * w + 0], x1[4 * w + 1]);
             }
             {
-                const std::uint32_t a0 = e2m1x2_scaled_f16_bits(q0 >> 16, sc0);
-                const std::uint32_t a1 = e2m1x2_scaled_f16_bits(q1 >> 16, sc1);
-                const std::uint32_t a2 = e2m1x2_scaled_f16_bits(q0 >> 24, sc0);
-                const std::uint32_t a3 = e2m1x2_scaled_f16_bits(q1 >> 24, sc1);
+                const std::uint32_t a0 = e2m1x2_raw_scaled_f16_bits(q0 >> 16, sc0);
+                const std::uint32_t a1 = e2m1x2_raw_scaled_f16_bits(q1 >> 16, sc1);
+                const std::uint32_t a2 = e2m1x2_raw_scaled_f16_bits(q0 >> 24, sc0);
+                const std::uint32_t a3 = e2m1x2_raw_scaled_f16_bits(q1 >> 24, sc1);
                 mma_f16_acc(d0, a0, a1, a2, a3, x0[4 * w + 2], x0[4 * w + 3]);
                 mma_f16_acc(d1, a0, a1, a2, a3, x1[4 * w + 2], x1[4 * w + 3]);
             }
         } else {
             {
-                const std::uint32_t a0 = e2m1x2_scaled_bf16_bits(q0, sc0);
-                const std::uint32_t a1 = e2m1x2_scaled_bf16_bits(q1, sc1);
-                const std::uint32_t a2 = e2m1x2_scaled_bf16_bits(q0 >> 8, sc0);
-                const std::uint32_t a3 = e2m1x2_scaled_bf16_bits(q1 >> 8, sc1);
+                const std::uint32_t a0 = e2m1x2_raw_scaled_bf16_bits(q0, sc0);
+                const std::uint32_t a1 = e2m1x2_raw_scaled_bf16_bits(q1, sc1);
+                const std::uint32_t a2 = e2m1x2_raw_scaled_bf16_bits(q0 >> 8, sc0);
+                const std::uint32_t a3 = e2m1x2_raw_scaled_bf16_bits(q1 >> 8, sc1);
                 mma_bf16(d0, a0, a1, a2, a3, x0[4 * w + 0], x0[4 * w + 1]);
                 mma_bf16(d1, a0, a1, a2, a3, x1[4 * w + 0], x1[4 * w + 1]);
             }
             {
-                const std::uint32_t a0 = e2m1x2_scaled_bf16_bits(q0 >> 16, sc0);
-                const std::uint32_t a1 = e2m1x2_scaled_bf16_bits(q1 >> 16, sc1);
-                const std::uint32_t a2 = e2m1x2_scaled_bf16_bits(q0 >> 24, sc0);
-                const std::uint32_t a3 = e2m1x2_scaled_bf16_bits(q1 >> 24, sc1);
+                const std::uint32_t a0 = e2m1x2_raw_scaled_bf16_bits(q0 >> 16, sc0);
+                const std::uint32_t a1 = e2m1x2_raw_scaled_bf16_bits(q1 >> 16, sc1);
+                const std::uint32_t a2 = e2m1x2_raw_scaled_bf16_bits(q0 >> 24, sc0);
+                const std::uint32_t a3 = e2m1x2_raw_scaled_bf16_bits(q1 >> 24, sc1);
                 mma_bf16(d0, a0, a1, a2, a3, x0[4 * w + 2], x0[4 * w + 3]);
                 mma_bf16(d1, a0, a1, a2, a3, x1[4 * w + 2], x1[4 * w + 3]);
             }
@@ -295,6 +273,7 @@ __device__ __forceinline__ void mma_frag_pair(const ChunkNvfp4& r0, const ChunkN
     }
 #else
     (void)UseFp16Mma;
+    (void)AllNormalScales;
     std::uint32_t a[16], b[16];
     decode_nvfp4(r0, a);
     decode_nvfp4(r1, b);
@@ -306,13 +285,11 @@ __device__ __forceinline__ void mma_frag_pair(const ChunkNvfp4& r0, const ChunkN
 #endif
 }
 
-template <bool UseFp16Mma>
+template <bool UseFp16Mma, bool AllNormalScales = false>
 __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-    constexpr std::uint32_t k128Bits = 0x58005800u;  // (128.0h, 128.0h)
-    const __half2 k128 = *reinterpret_cast<const __half2*>(&k128Bits);
-    const __half2 s0   = __hmul2(fp8_e4m3x2_to_half2(f.r0.s), k128);
-    const __half2 s1   = __hmul2(fp8_e4m3x2_to_half2(f.r1.s), k128);
+    const __half2 s0   = fp8_e4m3x2_to_half2_p7<AllNormalScales>(f.r0.s);
+    const __half2 s1   = fp8_e4m3x2_to_half2_p7<AllNormalScales>(f.r1.s);
     const __half2 s0lo = __low2half2(s0);
     const __half2 s0hi = __high2half2(s0);
     const __half2 s1lo = __low2half2(s1);
@@ -327,38 +304,39 @@ __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
         const std::uint32_t q1 = w1[w];
         if constexpr (UseFp16Mma) {
             {
-                const std::uint32_t a0 = e2m1x2_scaled_f16_bits(q0, sc0);
-                const std::uint32_t a1 = e2m1x2_scaled_f16_bits(q1, sc1);
-                const std::uint32_t a2 = e2m1x2_scaled_f16_bits(q0 >> 8, sc0);
-                const std::uint32_t a3 = e2m1x2_scaled_f16_bits(q1 >> 8, sc1);
+                const std::uint32_t a0 = e2m1x2_raw_scaled_f16_bits(q0, sc0);
+                const std::uint32_t a1 = e2m1x2_raw_scaled_f16_bits(q1, sc1);
+                const std::uint32_t a2 = e2m1x2_raw_scaled_f16_bits(q0 >> 8, sc0);
+                const std::uint32_t a3 = e2m1x2_raw_scaled_f16_bits(q1 >> 8, sc1);
                 mma_f16_acc(d, a0, a1, a2, a3, f.x[4 * w + 0], f.x[4 * w + 1]);
             }
             {
-                const std::uint32_t a0 = e2m1x2_scaled_f16_bits(q0 >> 16, sc0);
-                const std::uint32_t a1 = e2m1x2_scaled_f16_bits(q1 >> 16, sc1);
-                const std::uint32_t a2 = e2m1x2_scaled_f16_bits(q0 >> 24, sc0);
-                const std::uint32_t a3 = e2m1x2_scaled_f16_bits(q1 >> 24, sc1);
+                const std::uint32_t a0 = e2m1x2_raw_scaled_f16_bits(q0 >> 16, sc0);
+                const std::uint32_t a1 = e2m1x2_raw_scaled_f16_bits(q1 >> 16, sc1);
+                const std::uint32_t a2 = e2m1x2_raw_scaled_f16_bits(q0 >> 24, sc0);
+                const std::uint32_t a3 = e2m1x2_raw_scaled_f16_bits(q1 >> 24, sc1);
                 mma_f16_acc(d, a0, a1, a2, a3, f.x[4 * w + 2], f.x[4 * w + 3]);
             }
         } else {
             {
-                const std::uint32_t a0 = e2m1x2_scaled_bf16_bits(q0, sc0);
-                const std::uint32_t a1 = e2m1x2_scaled_bf16_bits(q1, sc1);
-                const std::uint32_t a2 = e2m1x2_scaled_bf16_bits(q0 >> 8, sc0);
-                const std::uint32_t a3 = e2m1x2_scaled_bf16_bits(q1 >> 8, sc1);
+                const std::uint32_t a0 = e2m1x2_raw_scaled_bf16_bits(q0, sc0);
+                const std::uint32_t a1 = e2m1x2_raw_scaled_bf16_bits(q1, sc1);
+                const std::uint32_t a2 = e2m1x2_raw_scaled_bf16_bits(q0 >> 8, sc0);
+                const std::uint32_t a3 = e2m1x2_raw_scaled_bf16_bits(q1 >> 8, sc1);
                 mma_bf16(d, a0, a1, a2, a3, f.x[4 * w + 0], f.x[4 * w + 1]);
             }
             {
-                const std::uint32_t a0 = e2m1x2_scaled_bf16_bits(q0 >> 16, sc0);
-                const std::uint32_t a1 = e2m1x2_scaled_bf16_bits(q1 >> 16, sc1);
-                const std::uint32_t a2 = e2m1x2_scaled_bf16_bits(q0 >> 24, sc0);
-                const std::uint32_t a3 = e2m1x2_scaled_bf16_bits(q1 >> 24, sc1);
+                const std::uint32_t a0 = e2m1x2_raw_scaled_bf16_bits(q0 >> 16, sc0);
+                const std::uint32_t a1 = e2m1x2_raw_scaled_bf16_bits(q1 >> 16, sc1);
+                const std::uint32_t a2 = e2m1x2_raw_scaled_bf16_bits(q0 >> 24, sc0);
+                const std::uint32_t a3 = e2m1x2_raw_scaled_bf16_bits(q1 >> 24, sc1);
                 mma_bf16(d, a0, a1, a2, a3, f.x[4 * w + 2], f.x[4 * w + 3]);
             }
         }
     }
 #else
     (void)UseFp16Mma;
+    (void)AllNormalScales;
     std::uint32_t a[16], b[16];
     decode_nvfp4(f.r0, a);
     decode_nvfp4(f.r1, b);
@@ -464,7 +442,7 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
 
 // --------------------------------------------------------------------------------------- moe_up
 
-template <int I>
+template <int I, bool AllNormalScales = false>
 __global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 6 : (UP_WARPS == 8 ? 4 : 2))
 moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx,
                      const std::uint8_t* __restrict__ w, const std::uint8_t* __restrict__ ws,
@@ -510,7 +488,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
             load_w<K>(nxt, wrow, wsrow, cn, wpol);
             load_x(nxt, xrow, cn);
         }
-        mma_frag<false>(cur, d);
+        mma_frag<false, AllNormalScales>(cur, d);
     }
 
 #pragma unroll
@@ -573,7 +551,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
 
 // Wide-verify specialization (M = 9..16, nslots = 72..128): reads each unique expert weight ONCE
 // and runs paired 8-token MMA tiles for tokens [0..7] and [8..15].
-template <int I>
+template <int I, bool AllNormalScales = false>
 __global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 4 : 2)
 moe_up_decode_kernel_16(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx,
                         const std::uint8_t* __restrict__ w, const std::uint8_t* __restrict__ ws,
@@ -637,19 +615,19 @@ moe_up_decode_kernel_16(const __nv_bfloat16* __restrict__ x, const int* __restri
             std::uint32_t x0[16], x1[16];
             load_x_arr(x0, xrow_lo, c);
             load_x_arr(x1, xrow_hi, c);
-            mma_frag_pair<false>(cr0, cr1, x0, x1, d0, d1);
+            mma_frag_pair<false, AllNormalScales>(cr0, cr1, x0, x1, d0, d1);
         } else if (has_lo) {
             Frag cur;
             cur.r0 = cr0;
             cur.r1 = cr1;
             load_x_arr(cur.x, xrow_lo, c);
-            mma_frag<false>(cur, d0);
+            mma_frag<false, AllNormalScales>(cur, d0);
         } else {
             Frag cur;
             cur.r0 = cr0;
             cur.r1 = cr1;
             load_x_arr(cur.x, xrow_hi, c);
-            mma_frag<false>(cur, d1);
+            mma_frag<false, AllNormalScales>(cur, d1);
         }
     }
 
@@ -717,7 +695,7 @@ moe_up_decode_kernel_16(const __nv_bfloat16* __restrict__ x, const int* __restri
 }
 // ------------------------------------------------------------------------------------- moe_down
 
-template <int I, int MaxM, bool kPartialOut, typename TPartial>
+template <int I, int MaxM, bool kPartialOut, typename TPartial, bool AllNormalScales = false>
 __global__ void __launch_bounds__((I / 128) * DOWN_PAR * 32)
 moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx,
                                const float* __restrict__ wts, const std::uint8_t* __restrict__ w,
@@ -813,7 +791,7 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         const int u = base + p;
         if (u + DOWN_PAR < U) load(u + DOWN_PAR, nxt), load_x(nxt, xrow(u + DOWN_PAR), c);
         float d[4] = {0.f, 0.f, 0.f, 0.f};
-        if (u < U) mma_frag<true>(cur, d);
+        if (u < U) mma_frag<true, AllNormalScales>(cur, d);
 #pragma unroll
         for (int v = 0; v < 4; ++v) part[st][warp][lane][v] = d[v];
         __syncthreads();
@@ -887,7 +865,7 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
 
 // Wide-verify specialization (M = 9..16, nslots = 72..128): deduplicates up to 128 slots with
 // paired 64-bit masks, reads each unique expert W2 ONCE, and runs paired 8-token MMA tiles.
-template <int I, bool kPartialOut, typename TPartial>
+template <int I, bool kPartialOut, typename TPartial, bool AllNormalScales = false>
 __global__ void __launch_bounds__((I / 128) * DOWN_PAR * 32)
 moe_down_combine_decode_kernel_16(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx,
                                   const float* __restrict__ wts, const std::uint8_t* __restrict__ w,
@@ -1005,19 +983,19 @@ moe_down_combine_decode_kernel_16(const __nv_bfloat16* __restrict__ act, const i
                 std::uint32_t x0[16], x1[16];
                 load_x_arr(x0, xrow_lo(u), c);
                 load_x_arr(x1, xrow_hi(u), c);
-                mma_frag_pair<true>(cr0, cr1, x0, x1, d0, d1);
+                mma_frag_pair<true, AllNormalScales>(cr0, cr1, x0, x1, d0, d1);
             } else if (has_lo) {
                 Frag cur;
                 cur.r0 = cr0;
                 cur.r1 = cr1;
                 load_x_arr(cur.x, xrow_lo(u), c);
-                mma_frag<true>(cur, d0);
+                mma_frag<true, AllNormalScales>(cur, d0);
             } else {
                 Frag cur;
                 cur.r0 = cr0;
                 cur.r1 = cr1;
                 load_x_arr(cur.x, xrow_hi(u), c);
-                mma_frag<true>(cur, d1);
+                mma_frag<true, AllNormalScales>(cur, d1);
             }
         }
 #pragma unroll
@@ -1159,6 +1137,20 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
 }
 
 
+template <typename Fn>
+void dispatch_normal_scales(bool flag, Fn&& fn) {
+#if defined(QWENGINE_MIN_ARCH) && QWENGINE_MIN_ARCH < 90
+    if (flag) {
+        fn(std::true_type{});
+    } else {
+        fn(std::false_type{});
+    }
+#else
+    (void)flag;
+    fn(std::false_type{});
+#endif
+}
+
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
                    const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream,
                    std::int32_t tp) {
@@ -1167,30 +1159,33 @@ void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* i
     require(x && idx && experts.w13 && experts.w13_scale && experts.w13_gate_factor &&
                 experts.w13_up_factor && act,
             "moe_up_decode: null pointer");
-    if (tp == 1) {
-        const dim3 grid(2 * I_FULL / TILE, M * TOPK);
-        if (M <= 8) {
-            launch_pdl(moe_up_decode_kernel<I_FULL>, grid, UP_WARPS * 32, pdl, stream, x, idx,
-                       experts.w13, experts.w13_scale, experts.w13_gate_factor,
-                       experts.w13_up_factor, int(M), act);
+    dispatch_normal_scales(experts.w13_all_normal_scales, [&](auto all_norm) {
+        constexpr bool kNorm = decltype(all_norm)::value;
+        if (tp == 1) {
+            const dim3 grid(2 * I_FULL / TILE, M * TOPK);
+            if (M <= 8) {
+                launch_pdl(moe_up_decode_kernel<I_FULL, kNorm>, grid, UP_WARPS * 32, pdl, stream, x,
+                           idx, experts.w13, experts.w13_scale, experts.w13_gate_factor,
+                           experts.w13_up_factor, int(M), act);
+            } else {
+                launch_pdl(moe_up_decode_kernel_16<I_FULL, kNorm>, grid, UP_WARPS * 32, pdl, stream,
+                           x, idx, experts.w13, experts.w13_scale, experts.w13_gate_factor,
+                           experts.w13_up_factor, int(M), act);
+            }
         } else {
-            launch_pdl(moe_up_decode_kernel_16<I_FULL>, grid, UP_WARPS * 32, pdl, stream, x, idx,
-                       experts.w13, experts.w13_scale, experts.w13_gate_factor,
-                       experts.w13_up_factor, int(M), act);
+            constexpr int I_TP2 = I_FULL / 2;
+            const dim3 grid(2 * I_TP2 / TILE, M * TOPK);
+            if (M <= 8) {
+                launch_pdl(moe_up_decode_kernel<I_TP2, kNorm>, grid, UP_WARPS * 32, pdl, stream, x,
+                           idx, experts.w13, experts.w13_scale, experts.w13_gate_factor,
+                           experts.w13_up_factor, int(M), act);
+            } else {
+                launch_pdl(moe_up_decode_kernel_16<I_TP2, kNorm>, grid, UP_WARPS * 32, pdl, stream,
+                           x, idx, experts.w13, experts.w13_scale, experts.w13_gate_factor,
+                           experts.w13_up_factor, int(M), act);
+            }
         }
-    } else {
-        constexpr int I_TP2 = I_FULL / 2;
-        const dim3 grid(2 * I_TP2 / TILE, M * TOPK);
-        if (M <= 8) {
-            launch_pdl(moe_up_decode_kernel<I_TP2>, grid, UP_WARPS * 32, pdl, stream, x, idx,
-                       experts.w13, experts.w13_scale, experts.w13_gate_factor,
-                       experts.w13_up_factor, int(M), act);
-        } else {
-            launch_pdl(moe_up_decode_kernel_16<I_TP2>, grid, UP_WARPS * 32, pdl, stream, x, idx,
-                       experts.w13, experts.w13_scale, experts.w13_gate_factor,
-                       experts.w13_up_factor, int(M), act);
-        }
-    }
+    });
 }
 
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
@@ -1201,38 +1196,47 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
     require(tp == 1 || tp == 2, "moe_down_combine_decode: tp must be 1 or 2");
     require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && inj && X,
             "moe_down_combine_decode: null pointer");
-    if (tp == 1) {
-        constexpr int W = (I_FULL / 128) * DOWN_PAR * 32;
-        if (M <= 4) {
-            launch_pdl(moe_down_combine_decode_kernel<I_FULL, 4, false, float>, dim3(H / TILE), W,
-                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                       int(M), y_shared, inj, X, static_cast<float*>(nullptr));
-        } else if (M <= 8) {
-            launch_pdl(moe_down_combine_decode_kernel<I_FULL, 8, false, float>, dim3(H / TILE), W,
-                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                       int(M), y_shared, inj, X, static_cast<float*>(nullptr));
+    dispatch_normal_scales(experts.w2_all_normal_scales, [&](auto all_norm) {
+        constexpr bool kNorm = decltype(all_norm)::value;
+        if (tp == 1) {
+            constexpr int W = (I_FULL / 128) * DOWN_PAR * 32;
+            if (M <= 4) {
+                launch_pdl(moe_down_combine_decode_kernel<I_FULL, 4, false, float, kNorm>,
+                           dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2,
+                           experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X,
+                           static_cast<float*>(nullptr));
+            } else if (M <= 8) {
+                launch_pdl(moe_down_combine_decode_kernel<I_FULL, 8, false, float, kNorm>,
+                           dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2,
+                           experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X,
+                           static_cast<float*>(nullptr));
+            } else {
+                launch_pdl(moe_down_combine_decode_kernel_16<I_FULL, false, float, kNorm>,
+                           dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2,
+                           experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X,
+                           static_cast<float*>(nullptr));
+            }
         } else {
-            launch_pdl(moe_down_combine_decode_kernel_16<I_FULL, false, float>, dim3(H / TILE), W,
-                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                       int(M), y_shared, inj, X, static_cast<float*>(nullptr));
+            constexpr int I_TP2 = I_FULL / 2;
+            constexpr int W     = (I_TP2 / 128) * DOWN_PAR * 32;
+            if (M <= 4) {
+                launch_pdl(moe_down_combine_decode_kernel<I_TP2, 4, false, float, kNorm>,
+                           dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2,
+                           experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X,
+                           static_cast<float*>(nullptr));
+            } else if (M <= 8) {
+                launch_pdl(moe_down_combine_decode_kernel<I_TP2, 8, false, float, kNorm>,
+                           dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2,
+                           experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X,
+                           static_cast<float*>(nullptr));
+            } else {
+                launch_pdl(moe_down_combine_decode_kernel_16<I_TP2, false, float, kNorm>,
+                           dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2,
+                           experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X,
+                           static_cast<float*>(nullptr));
+            }
         }
-    } else {
-        constexpr int I_TP2 = I_FULL / 2;
-        constexpr int W     = (I_TP2 / 128) * DOWN_PAR * 32;
-        if (M <= 4) {
-            launch_pdl(moe_down_combine_decode_kernel<I_TP2, 4, false, float>, dim3(H / TILE), W,
-                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                       int(M), y_shared, inj, X, static_cast<float*>(nullptr));
-        } else if (M <= 8) {
-            launch_pdl(moe_down_combine_decode_kernel<I_TP2, 8, false, float>, dim3(H / TILE), W,
-                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                       int(M), y_shared, inj, X, static_cast<float*>(nullptr));
-        } else {
-            launch_pdl(moe_down_combine_decode_kernel_16<I_TP2, false, float>, dim3(H / TILE), W,
-                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                       int(M), y_shared, inj, X, static_cast<float*>(nullptr));
-        }
-    }
+    });
 }
 
 void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
@@ -1245,22 +1249,25 @@ void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M, cons
             "moe_down_partial_decode_bf16: null pointer");
     constexpr int I_TP2 = I_FULL / 2;
     constexpr int W     = (I_TP2 / 128) * DOWN_PAR * 32;
-    if (M <= 4) {
-        launch_pdl(moe_down_combine_decode_kernel<I_TP2, 4, true, __nv_bfloat16>, dim3(H / TILE), W,
-                   pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                   int(M), y_shared, static_cast<const float*>(nullptr),
-                   static_cast<float*>(nullptr), y_out);
-    } else if (M <= 8) {
-        launch_pdl(moe_down_combine_decode_kernel<I_TP2, 8, true, __nv_bfloat16>, dim3(H / TILE), W,
-                   pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                   int(M), y_shared, static_cast<const float*>(nullptr),
-                   static_cast<float*>(nullptr), y_out);
-    } else {
-        launch_pdl(moe_down_combine_decode_kernel_16<I_TP2, true, __nv_bfloat16>, dim3(H / TILE), W,
-                   pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                   int(M), y_shared, static_cast<const float*>(nullptr),
-                   static_cast<float*>(nullptr), y_out);
-    }
+    dispatch_normal_scales(experts.w2_all_normal_scales, [&](auto all_norm) {
+        constexpr bool kNorm = decltype(all_norm)::value;
+        if (M <= 4) {
+            launch_pdl(moe_down_combine_decode_kernel<I_TP2, 4, true, __nv_bfloat16, kNorm>,
+                       dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2, experts.w2_scale,
+                       experts.w2_factor, int(M), y_shared, static_cast<const float*>(nullptr),
+                       static_cast<float*>(nullptr), y_out);
+        } else if (M <= 8) {
+            launch_pdl(moe_down_combine_decode_kernel<I_TP2, 8, true, __nv_bfloat16, kNorm>,
+                       dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2, experts.w2_scale,
+                       experts.w2_factor, int(M), y_shared, static_cast<const float*>(nullptr),
+                       static_cast<float*>(nullptr), y_out);
+        } else {
+            launch_pdl(moe_down_combine_decode_kernel_16<I_TP2, true, __nv_bfloat16, kNorm>,
+                       dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2, experts.w2_scale,
+                       experts.w2_factor, int(M), y_shared, static_cast<const float*>(nullptr),
+                       static_cast<float*>(nullptr), y_out);
+        }
+    });
 }
 
 void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
@@ -1273,22 +1280,25 @@ void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M, const
             "moe_down_partial_decode_f32: null pointer");
     constexpr int I_TP2 = I_FULL / 2;
     constexpr int W     = (I_TP2 / 128) * DOWN_PAR * 32;
-    if (M <= 4) {
-        launch_pdl(moe_down_combine_decode_kernel<I_TP2, 4, true, float>, dim3(H / TILE), W, pdl,
-                   stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor, int(M),
-                   y_shared, static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
-                   y_out);
-    } else if (M <= 8) {
-        launch_pdl(moe_down_combine_decode_kernel<I_TP2, 8, true, float>, dim3(H / TILE), W, pdl,
-                   stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor, int(M),
-                   y_shared, static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
-                   y_out);
-    } else {
-        launch_pdl(moe_down_combine_decode_kernel_16<I_TP2, true, float>, dim3(H / TILE), W, pdl,
-                   stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor, int(M),
-                   y_shared, static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
-                   y_out);
-    }
+    dispatch_normal_scales(experts.w2_all_normal_scales, [&](auto all_norm) {
+        constexpr bool kNorm = decltype(all_norm)::value;
+        if (M <= 4) {
+            launch_pdl(moe_down_combine_decode_kernel<I_TP2, 4, true, float, kNorm>,
+                       dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2, experts.w2_scale,
+                       experts.w2_factor, int(M), y_shared, static_cast<const float*>(nullptr),
+                       static_cast<float*>(nullptr), y_out);
+        } else if (M <= 8) {
+            launch_pdl(moe_down_combine_decode_kernel<I_TP2, 8, true, float, kNorm>,
+                       dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2, experts.w2_scale,
+                       experts.w2_factor, int(M), y_shared, static_cast<const float*>(nullptr),
+                       static_cast<float*>(nullptr), y_out);
+        } else {
+            launch_pdl(moe_down_combine_decode_kernel_16<I_TP2, true, float, kNorm>,
+                       dim3(H / TILE), W, pdl, stream, act, idx, wts, experts.w2, experts.w2_scale,
+                       experts.w2_factor, int(M), y_shared, static_cast<const float*>(nullptr),
+                       static_cast<float*>(nullptr), y_out);
+        }
+    });
 }
 
 }  // namespace qwengine::kernels

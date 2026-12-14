@@ -211,7 +211,78 @@ __global__ void conv_record_tree_kernel(const __nv_bfloat16* __restrict__ x,
             __float2bfloat16_rn(conv4_silu(w, x0, x1, x2, x3));
     }
 }
-// Prefill: one thread per (token, channel pair).
+// Prefill (T >= 32): 2D-tiled vectorized depthwise conv1d (BT=32 tokens x 4 channels/thread).
+// Keeps all 4 conv weight vectors and the 3-tap history shift register in registers across the
+// 32-token tile (~10-12x less global traffic than 1-CTA-per-token) while evaluating conv4_silu
+// identically in FP32 so decode, record, and prefill remain bit-for-bit equal.
+template <int TP>
+__global__ void conv_prefill_tiled_kernel(const __nv_bfloat16* __restrict__ x,
+                                          const float* __restrict__ weight,
+                                          const __nv_bfloat16* __restrict__ state_in,
+                                          __nv_bfloat16* __restrict__ out, std::int32_t T) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr std::int64_t kConvC = D::kConvChannels;
+    constexpr std::int64_t kXLd   = D::kQkvzLd;
+    constexpr std::int32_t kBT    = 32;
+
+    const std::int64_t c0 =
+        (static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+    if (c0 + 3 >= kConvC) { return; }
+
+    const std::int32_t t0   = static_cast<std::int32_t>(blockIdx.y) * kBT;
+    const std::int32_t t_end = min(t0 + kBT, T);
+    if (t0 >= t_end) { return; }
+
+    const float4 w0 = conv_weight(weight, c0 + 0);
+    const float4 w1 = conv_weight(weight, c0 + 1);
+    const float4 w2 = conv_weight(weight, c0 + 2);
+    const float4 w3 = conv_weight(weight, c0 + 3);
+
+    auto load_pair4 = [&](std::int32_t pos, __nv_bfloat162& lo, __nv_bfloat162& hi) {
+        if (pos < 0) {
+            const __nv_bfloat16* p = state_in + static_cast<std::int64_t>(pos + 3) * kConvC + c0;
+            lo = load_vec<__nv_bfloat162>(p);
+            hi = load_vec<__nv_bfloat162>(p + 2);
+        } else {
+            const __nv_bfloat16* p = x + static_cast<std::int64_t>(pos) * kXLd + c0;
+            lo = load_vec<__nv_bfloat162>(p);
+            hi = load_vec<__nv_bfloat162>(p + 2);
+        }
+    };
+
+    __nv_bfloat162 s0_lo, s0_hi, s1_lo, s1_hi, s2_lo, s2_hi;
+    load_pair4(t0 - 3, s0_lo, s0_hi);
+    load_pair4(t0 - 2, s1_lo, s1_hi);
+    load_pair4(t0 - 1, s2_lo, s2_hi);
+
+    for (std::int32_t t = t0; t < t_end; ++t) {
+        const __nv_bfloat16* xp = x + static_cast<std::int64_t>(t) * kXLd + c0;
+        const __nv_bfloat162 x3_lo = load_vec<__nv_bfloat162>(xp);
+        const __nv_bfloat162 x3_hi = load_vec<__nv_bfloat162>(xp + 2);
+
+        const float y0 = conv4_silu(w0, __low2bfloat16(s0_lo), __low2bfloat16(s1_lo),
+                                    __low2bfloat16(s2_lo), __low2bfloat16(x3_lo));
+        const float y1 = conv4_silu(w1, __high2bfloat16(s0_lo), __high2bfloat16(s1_lo),
+                                    __high2bfloat16(s2_lo), __high2bfloat16(x3_lo));
+        const float y2 = conv4_silu(w2, __low2bfloat16(s0_hi), __low2bfloat16(s1_hi),
+                                    __low2bfloat16(s2_hi), __low2bfloat16(x3_hi));
+        const float y3 = conv4_silu(w3, __high2bfloat16(s0_hi), __high2bfloat16(s1_hi),
+                                    __high2bfloat16(s2_hi), __high2bfloat16(x3_hi));
+
+        __nv_bfloat16* op = out + static_cast<std::int64_t>(t) * kConvC + c0;
+        store_vec(op, __floats2bfloat162_rn(y0, y1));
+        store_vec(op + 2, __floats2bfloat162_rn(y2, y3));
+
+        s0_lo = s1_lo;
+        s0_hi = s1_hi;
+        s1_lo = s2_lo;
+        s1_hi = s2_hi;
+        s2_lo = x3_lo;
+        s2_hi = x3_hi;
+    }
+}
+
+// Prefill (short T < 32): one thread per (token, channel pair).
 template <int TP>
 __global__ void conv_prefill_kernel(const __nv_bfloat16* __restrict__ x,
                                     const float* __restrict__ weight,

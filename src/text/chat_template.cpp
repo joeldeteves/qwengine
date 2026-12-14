@@ -208,10 +208,19 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .control_variables = control_variables};
     auto output       = compiled_.render(context, execution);
     const auto layout = inspect_prompt_layout(output);
+    std::size_t sys_end = 0;
+    for (const auto& msg : layout.messages) {
+        if ((msg.role == ChatRole::System || msg.role == ChatRole::Developer) && msg.closed) {
+            sys_end = msg.end;
+        } else {
+            break;
+        }
+    }
     RenderedChat result;
-    result.starts_in_reasoning = layout.starts_in_reasoning;
-    result.text                = std::move(output.text);
-    result.literal_spans       = std::move(output.literal_spans);
+    result.starts_in_reasoning    = layout.starts_in_reasoning;
+    result.system_prefix_end_byte = sys_end;
+    result.text                   = std::move(output.text);
+    result.literal_spans          = std::move(output.literal_spans);
     return result;
 }
 

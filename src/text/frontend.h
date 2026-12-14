@@ -34,7 +34,8 @@ struct FrontendOptions {
 struct PreparedText {
     std::string rendered; // empty for prepare_tokens()
     std::vector<TokenId> token_ids;
-    bool starts_in_reasoning = false;
+    std::uint32_t system_prefix_tokens = 0;
+    bool starts_in_reasoning           = false;
     // Present iff the request declared tools; drives the streaming tool-call decoder.
     std::shared_ptr<const ToolCallOutputContract> tool_call_output;
     bool allow_prefix_reuse = true;

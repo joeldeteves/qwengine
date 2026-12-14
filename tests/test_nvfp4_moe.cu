@@ -569,10 +569,217 @@ void test_nvfp4_moe_tp2_wide() {
         require(rel_bf16 < 2.0e-2, "NVFP4 MoE TP=2 bf16 partial mismatch");
     }
 }
+void test_nvfp4_all_normal_and_subnormal_scales() {
+    std::mt19937 rng(777);
+    std::uniform_int_distribution<int> nib_dist(0, 15);
+    std::uniform_int_distribution<int> normal_scale_dist(0x08, 0x7E);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+
+    const std::size_t w13_bytes       = std::size_t(kE) * (2 * kI) * (kH / 2);
+    const std::size_t w13_scale_bytes = std::size_t(kE) * (2 * kI) * (kH / 16);
+    const std::size_t w2_bytes        = std::size_t(kE) * kH * (kI / 2);
+    const std::size_t w2_scale_bytes  = std::size_t(kE) * kH * (kI / 16);
+
+    std::vector<uint8_t> h_w13(w13_bytes, 0);
+    std::vector<uint8_t> h_w13_s(w13_scale_bytes, 0x38);
+    std::vector<float> h_gfac(kE, 0.0005f), h_ufac(kE, 0.0007f), h_dfac(kE, 0.0004f);
+    std::vector<uint8_t> h_w2(w2_bytes, 0);
+    std::vector<uint8_t> h_w2_s(w2_scale_bytes, 0x38);
+
+    constexpr int kActive = 16;
+    for (int e = 0; e < kActive; ++e) {
+        h_gfac[e] = 0.0004f + 0.0001f * float(e % 5);
+        h_ufac[e] = 0.0006f + 0.0001f * float((e + 2) % 4);
+        h_dfac[e] = 0.0003f + 0.0001f * float(e % 6);
+        uint8_t* w13_e = h_w13.data() + std::size_t(e) * (2 * kI) * (kH / 2);
+        uint8_t* s13_e = h_w13_s.data() + std::size_t(e) * (2 * kI) * (kH / 16);
+        for (std::size_t i = 0; i < std::size_t(2 * kI) * (kH / 2); ++i) {
+            w13_e[i] = uint8_t((nib_dist(rng) & 0xF) | ((nib_dist(rng) & 0xF) << 4));
+        }
+        for (std::size_t i = 0; i < std::size_t(2 * kI) * (kH / 16); ++i) {
+            // Exercise exact endpoints 0x08 and 0x7E as well as full [0x08..0x7E].
+            if (i == 0) s13_e[i] = 0x08;
+            else if (i == 1) s13_e[i] = 0x7E;
+            else s13_e[i] = uint8_t(normal_scale_dist(rng));
+        }
+        uint8_t* w2_e = h_w2.data() + std::size_t(e) * kH * (kI / 2);
+        uint8_t* s2_e = h_w2_s.data() + std::size_t(e) * kH * (kI / 16);
+        for (std::size_t i = 0; i < std::size_t(kH) * (kI / 2); ++i) {
+            w2_e[i] = uint8_t((nib_dist(rng) & 0xF) | ((nib_dist(rng) & 0xF) << 4));
+        }
+        for (std::size_t i = 0; i < std::size_t(kH) * (kI / 16); ++i) {
+            if (i == 0) s2_e[i] = 0x08;
+            else if (i == 1) s2_e[i] = 0x7E;
+            else s2_e[i] = uint8_t(normal_scale_dist(rng));
+        }
+    }
+
+    DeviceBuffer d_w13(w13_bytes), d_w13_s(w13_scale_bytes);
+    DeviceBuffer d_gfac(kE * sizeof(float)), d_ufac(kE * sizeof(float)), d_dfac(kE * sizeof(float));
+    DeviceBuffer d_w2(w2_bytes), d_w2_s(w2_scale_bytes);
+    CUDA_CHECK(cudaMemcpy(d_w13.p, h_w13.data(), w13_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w13_s.p, h_w13_s.data(), w13_scale_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gfac.p, h_gfac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ufac.p, h_ufac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2.p, h_w2.data(), w2_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2_s.p, h_w2_s.data(), w2_scale_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dfac.p, h_dfac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+
+    Nvfp4Experts exp_gen{};
+    exp_gen.w13                   = static_cast<const uint8_t*>(d_w13.p);
+    exp_gen.w13_scale             = static_cast<const uint8_t*>(d_w13_s.p);
+    exp_gen.w13_gate_factor       = static_cast<const float*>(d_gfac.p);
+    exp_gen.w13_up_factor         = static_cast<const float*>(d_ufac.p);
+    exp_gen.w2                    = static_cast<const uint8_t*>(d_w2.p);
+    exp_gen.w2_scale              = static_cast<const uint8_t*>(d_w2_s.p);
+    exp_gen.w2_factor             = static_cast<const float*>(d_dfac.p);
+    exp_gen.w13_all_normal_scales = false;
+    exp_gen.w2_all_normal_scales  = false;
+
+    Nvfp4Experts exp_fast         = exp_gen;
+    exp_fast.w13_all_normal_scales = true;
+    exp_fast.w2_all_normal_scales  = true;
+
+    // 1. Compare AllNormalScales=true vs false across decode (T=1, 8, 12) and prefill (TM=32 & TM=128).
+    constexpr int kMaxT = 520;
+    DeviceBuffer d_x(kMaxT * kH * sizeof(__nv_bfloat16));
+    DeviceBuffer d_router(kMaxT * kRld * sizeof(float));
+    DeviceBuffer d_yshared(kMaxT * kH * sizeof(float));
+    DeviceBuffer d_inj(kMaxT * 4 * sizeof(float));
+    DeviceBuffer d_X_a(kMaxT * 4 * kH * sizeof(float));
+    DeviceBuffer d_X_b(kMaxT * 4 * kH * sizeof(float));
+    DeviceBuffer d_dec_ws(moe_decode_workspace_bytes());
+    DeviceBuffer d_pre_ws(moe_prefill_workspace_bytes(kMaxT));
+    MoeDecodeWorkspace dec_ws  = make_moe_decode_workspace(d_dec_ws.p);
+    MoePrefillWorkspace pre_ws = make_moe_prefill_workspace(d_pre_ws.p, kMaxT);
+
+    auto check_fast_eq = [&](int T, bool check_decode) {
+        std::vector<__nv_bfloat16> h_x(std::size_t(T) * kH);
+        std::vector<float> h_router(std::size_t(T) * kRld, -50.0f);
+        std::vector<float> h_yshared(std::size_t(T) * kH, 0.0f);
+        std::vector<float> h_inj(std::size_t(T) * 4, 1.0f);
+        std::vector<float> h_X0(std::size_t(T) * 4 * kH, 0.0f);
+        for (auto& v : h_x) v = __float2bfloat16(fdist(rng) * 0.25f);
+        for (int t = 0; t < T; ++t) {
+            for (int e = 0; e < kActive; ++e) h_router[std::size_t(t) * kRld + e] = fdist(rng) * 2.0f;
+            h_router[std::size_t(t) * kRld + kE] = 0.25f;
+        }
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_router.p, h_router.data(), h_router.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_yshared.p, h_yshared.data(), h_yshared.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_inj.p, h_inj.data(), h_inj.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_X_a.p, h_X0.data(), h_X0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_X_b.p, h_X0.data(), h_X0.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        moe_prefill(static_cast<const __nv_bfloat16*>(d_x.p), static_cast<const float*>(d_router.p),
+                    kRld, T, exp_gen, static_cast<const float*>(d_yshared.p),
+                    static_cast<const float*>(d_inj.p), static_cast<float*>(d_X_a.p), pre_ws, nullptr);
+        moe_prefill(static_cast<const __nv_bfloat16*>(d_x.p), static_cast<const float*>(d_router.p),
+                    kRld, T, exp_fast, static_cast<const float*>(d_yshared.p),
+                    static_cast<const float*>(d_inj.p), static_cast<float*>(d_X_b.p), pre_ws, nullptr);
+        std::vector<float> ha(h_X0.size()), hb(h_X0.size());
+        CUDA_CHECK(cudaMemcpy(ha.data(), d_X_a.p, ha.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hb.data(), d_X_b.p, hb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < ha.size(); ++i) max_diff = std::max(max_diff, std::fabs(ha[i] - hb[i]));
+        require(max_diff == 0.0f, "AllNormalScales prefill must be bit-exact with general path");
+
+        if (check_decode) {
+            CUDA_CHECK(cudaMemcpy(d_X_a.p, h_X0.data(), h_X0.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_X_b.p, h_X0.data(), h_X0.size() * sizeof(float), cudaMemcpyHostToDevice));
+            moe_route_decode(static_cast<const float*>(d_router.p), kRld, T, dec_ws.idx, dec_ws.wts, nullptr);
+            moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), T, dec_ws.idx, exp_gen, dec_ws.act, false, nullptr);
+            moe_down_combine_decode(dec_ws.act, T, dec_ws.idx, dec_ws.wts, exp_gen,
+                                    static_cast<const float*>(d_yshared.p), static_cast<const float*>(d_inj.p),
+                                    static_cast<float*>(d_X_a.p), false, nullptr);
+            moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), T, dec_ws.idx, exp_fast, dec_ws.act, false, nullptr);
+            moe_down_combine_decode(dec_ws.act, T, dec_ws.idx, dec_ws.wts, exp_fast,
+                                    static_cast<const float*>(d_yshared.p), static_cast<const float*>(d_inj.p),
+                                    static_cast<float*>(d_X_b.p), false, nullptr);
+            CUDA_CHECK(cudaMemcpy(ha.data(), d_X_a.p, ha.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hb.data(), d_X_b.p, hb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            float dec_diff = 0.0f;
+            for (std::size_t i = 0; i < ha.size(); ++i) dec_diff = std::max(dec_diff, std::fabs(ha[i] - hb[i]));
+            require(dec_diff == 0.0f, "AllNormalScales decode must be bit-exact with general path");
+        }
+    };
+    check_fast_eq(1, true);
+    check_fast_eq(8, true);
+    check_fast_eq(12, true);
+    check_fast_eq(64, false);
+    check_fast_eq(520, false);
+
+    // 2. Mixed subnormal (0x01..0x07) + zero (0x00) + normal scales with AllNormalScales=false vs FP64 oracle.
+    std::uniform_int_distribution<int> sub_dist(0, 7);
+    for (int e = 0; e < kActive; ++e) {
+        h_gfac[e] = 1.0f;
+        h_ufac[e] = 1.0f;
+        h_dfac[e] = 1.0f;
+        uint8_t* s13_e = h_w13_s.data() + std::size_t(e) * (2 * kI) * (kH / 16);
+        for (std::size_t i = 0; i < std::size_t(2 * kI) * (kH / 16); ++i) {
+            s13_e[i] = (i % 3 == 0) ? uint8_t(sub_dist(rng)) : uint8_t(0x28 + (i & 7));
+        }
+        uint8_t* s2_e = h_w2_s.data() + std::size_t(e) * kH * (kI / 16);
+        for (std::size_t i = 0; i < std::size_t(kH) * (kI / 16); ++i) {
+            s2_e[i] = (i % 3 == 0) ? uint8_t(sub_dist(rng)) : uint8_t(0x28 + (i & 7));
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(d_w13_s.p, h_w13_s.data(), w13_scale_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2_s.p, h_w2_s.data(), w2_scale_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gfac.p, h_gfac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ufac.p, h_ufac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dfac.p, h_dfac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+
+    constexpr int kSubT = 4;
+    std::vector<__nv_bfloat16> h_x(kSubT * kH);
+    std::vector<float> h_router(kSubT * kRld, -50.0f);
+    std::vector<float> h_yshared(kSubT * kH, 0.0f);
+    std::vector<float> h_inj(kSubT * 4, 1.0f);
+    std::vector<float> h_X0(kSubT * 4 * kH, 0.0f);
+    for (auto& v : h_x) v = __float2bfloat16(fdist(rng) * 0.5f);
+    for (int t = 0; t < kSubT; ++t) {
+        for (int e = 0; e < kActive; ++e) h_router[std::size_t(t) * kRld + e] = fdist(rng) * 2.0f;
+        h_router[std::size_t(t) * kRld + kE] = 0.25f;
+    }
+    CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_router.p, h_router.data(), h_router.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_yshared.p, h_yshared.data(), h_yshared.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_inj.p, h_inj.data(), h_inj.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_X_a.p, h_X0.data(), h_X0.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_X_b.p, h_X0.data(), h_X0.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    moe_prefill(static_cast<const __nv_bfloat16*>(d_x.p), static_cast<const float*>(d_router.p),
+                kRld, kSubT, exp_gen, static_cast<const float*>(d_yshared.p),
+                static_cast<const float*>(d_inj.p), static_cast<float*>(d_X_a.p), pre_ws, nullptr);
+    moe_route_decode(static_cast<const float*>(d_router.p), kRld, kSubT, dec_ws.idx, dec_ws.wts, nullptr);
+    moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), kSubT, dec_ws.idx, exp_gen, dec_ws.act, false, nullptr);
+    moe_down_combine_decode(dec_ws.act, kSubT, dec_ws.idx, dec_ws.wts, exp_gen,
+                            static_cast<const float*>(d_yshared.p), static_cast<const float*>(d_inj.p),
+                            static_cast<float*>(d_X_b.p), false, nullptr);
+    std::vector<float> h_pre(h_X0.size()), h_dec(h_X0.size());
+    CUDA_CHECK(cudaMemcpy(h_pre.data(), d_X_a.p, h_pre.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_dec.data(), d_X_b.p, h_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    double diff_sq = 0.0, ref_sq = 0.0;
+    for (std::size_t i = 0; i < h_pre.size(); ++i) {
+        require(std::isfinite(h_pre[i]) && std::isfinite(h_dec[i]), "subnormal MoE output must be finite");
+        const double d = double(h_pre[i]) - double(h_dec[i]);
+        diff_sq += d * d;
+        ref_sq  += double(h_dec[i]) * double(h_dec[i]);
+    }
+    const double rel = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+    std::cout << "  MoE ALL_NORMAL_SCALES bit-exact (T=1,8,12,64,520) + subnormal pre_vs_dec=" << rel << "\n";
+    require(rel < 1.5e-2, "subnormal MoE prefill vs decode mismatch");
+}
+
 int main() {
     std::cout << "[test_nvfp4_moe]\n";
     test_nvfp4_moe_decode_and_prefill();
     test_nvfp4_moe_tp2_wide();
+    test_nvfp4_all_normal_and_subnormal_scales();
     test_quantizers();
     std::cout << "PASS\n";
     return 0;

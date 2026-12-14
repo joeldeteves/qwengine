@@ -44,6 +44,11 @@ struct Nvfp4Experts {
     const std::uint8_t* w2            = nullptr;  // [256][2048][256/tp]
     const std::uint8_t* w2_scale      = nullptr;  // [256][2048][32/tp]
     const float* w2_factor            = nullptr;  // [256]
+    // True iff every scale byte in the tensor is a normal positive E4M3FN value in [0x08..0x7E].
+    // Validated at load time on raw safetensors (zero repacking) to unlock a branchless SIMD
+    // FP8-scale -> FP16*2^7 fastpath on Ampere (sm_80/sm_86).
+    bool w13_all_normal_scales        = false;
+    bool w2_all_normal_scales         = false;
 };
 
 // GPU-resident INT4/INT5 expert storage (split 4+1 bit-plane, Marlin nibble order):
@@ -197,31 +202,36 @@ struct MoePrefillWorkspace {
     int4* tiles              = nullptr;  // [max_tiles]: {expert, pair_begin, count, 0}
     std::int32_t* pair_token = nullptr;  // [T * 8]
     std::int32_t* pair_dst   = nullptr;  // [T * 8]
-    __nv_bfloat16* act       = nullptr;  // [T * 8][512]
+    __nv_bfloat16* act       = nullptr;  // [T * 8][512] (stored as FP16 on sm_80/86)
     __nv_bfloat16* down      = nullptr;  // [T * 8][2048]
+    std::uint16_t* x_f16     = nullptr;  // [T][2048] FP16 input scratch for sm_80/86 Direct-FP16 MMA
 };
 
 std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens);
 MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_tokens);
 
-// When `y_partial_out != nullptr` (TP2 mode), writes the local rank's combined FP32 [T][2048]
-// partial sum to `y_partial_out` instead of updating `X` (caller runs P2P all-reduce + GR write).
+// When `y_partial_out != nullptr` or `y_partial_bf16 != nullptr` (TP2 mode), writes the local
+// rank's combined [T][2048] partial sum (FP32 or BF16) instead of updating `X`.
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
-                 std::int32_t tp = 1, float* y_partial_out = nullptr);
+                 std::int32_t tp = 1, float* y_partial_out = nullptr,
+                 __nv_bfloat16* y_partial_bf16 = nullptr);
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const ExpertWeights& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
-                 std::int32_t tp = 1, float* y_partial_out = nullptr);
+                 std::int32_t tp = 1, float* y_partial_out = nullptr,
+                 __nv_bfloat16* y_partial_bf16 = nullptr);
 
-// Shared prefill routing and combine stages used by both NVFP4 and INT4/INT5 prefill paths.
+// Shared prefill routing, Direct-FP16 A conversion, and combine stages used by both NVFP4 and INT4/INT5.
 namespace detail {
 int moe_prefill_route_stage(const float* router_logits, std::int32_t router_ld, std::int32_t T,
                             const MoePrefillWorkspace& ws, cudaStream_t stream, int* out_tm);
+const std::uint16_t* moe_prefill_prepare_a(const __nv_bfloat16* x, std::int32_t T,
+                                           const MoePrefillWorkspace& ws, cudaStream_t stream);
 void moe_prefill_combine_stage(std::int32_t T, const float* y_shared, const float* inj, float* X,
                                const MoePrefillWorkspace& ws, float* y_partial_out,
-                               cudaStream_t stream);
+                               cudaStream_t stream, __nv_bfloat16* y_partial_bf16 = nullptr);
 }  // namespace detail
 
 }  // namespace qwengine::kernels

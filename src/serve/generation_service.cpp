@@ -182,6 +182,73 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     return prepared;
 }
 
+PreparedRequest GenerationService::prepare_raw_completion(
+    const RawCompletionRequest& request, GenerationConsumerMode consumer_mode,
+    qwengine::GenerationObservationOptions observation, std::function<bool()> is_cancelled) const {
+    PreparedRequest prepared;
+    prepared.lifetime = acquire_request_lifetime(DeadlinePolicy::ClientPendingTimeout);
+
+    qwengine::RequestOptions request_options;
+    request_options.execution.requested_output_tokens =
+        static_cast<std::uint32_t>(std::max(0, request.max_tokens));
+    request_options.execution.allow_prefix_reuse = true;
+    if (request.sampling.temperature) {
+        request_options.execution.sampling.temperature =
+            static_cast<float>(*request.sampling.temperature);
+    }
+    if (request.sampling.top_k) { request_options.execution.sampling.top_k = *request.sampling.top_k; }
+    if (request.sampling.top_p) {
+        request_options.execution.sampling.top_p = static_cast<float>(*request.sampling.top_p);
+    }
+    if (request.sampling.min_p) {
+        request_options.execution.sampling.min_p = static_cast<float>(*request.sampling.min_p);
+    }
+    if (request.sampling.presence_penalty) {
+        request_options.execution.sampling.presence_penalty =
+            static_cast<float>(*request.sampling.presence_penalty);
+    }
+    if (request.sampling.frequency_penalty) {
+        request_options.execution.sampling.frequency_penalty =
+            static_cast<float>(*request.sampling.frequency_penalty);
+    }
+    if (request.sampling.seed) { request_options.execution.sampling.seed = *request.sampling.seed; }
+    request_options.stop.include_model_defaults = true;
+    for (const std::string& stop : request.stop_strings) {
+        request_options.stop.strings.push_back(qwengine::StopString{
+            .text              = stop,
+            .channel           = qwengine::OutputChannel::Content,
+            .include_in_output = false,
+        });
+    }
+
+    try {
+        check_preparation_control(prepared.lifetime->deadline, is_cancelled);
+        std::vector<qwengine::TokenId> token_ids = request.prompt_tokens;
+        if (token_ids.empty()) { token_ids = engine_->tokenize_text(request.prompt_text); }
+        if (token_ids.empty()) { throw std::invalid_argument("prompt tokenized to zero tokens"); }
+        qwengine::PreparedPrompt prompt =
+            engine_->prepare_tokens(std::move(token_ids), /*allow_prefix_reuse=*/true);
+        check_preparation_control(prepared.lifetime->deadline, is_cancelled);
+        prepared.enable_thinking = false;
+        prepared.prompt_tokens   = static_cast<int>(prompt.summary().prompt_tokens);
+        prepared.preparation     = prompt.preparation_stats();
+        prepared.prepare_seconds =
+            std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count();
+        prepared.generation = engine_->submit(std::move(prompt), std::move(request_options),
+                                              consumer_mode == GenerationConsumerMode::Streaming
+                                                  ? qwengine::OutputConsumerMode::Streaming
+                                                  : qwengine::OutputConsumerMode::Aggregate,
+                                              observation, prepared.lifetime->deadline);
+        prepared.sampling = prepared.generation.resolved_sampling();
+    } catch (const ApiException&) { throw; } catch (const qwengine::RequestError& exception) {
+        throw_request_error(exception);
+    } catch (const std::out_of_range& exception) {
+        throw_invalid_input(exception, "invalid_prompt");
+    } catch (const std::invalid_argument& exception) {
+        throw_invalid_input(exception, "invalid_prompt");
+    }
+    return prepared;
+}
 int GenerationService::count_prompt_tokens(const GenerationRequest& request,
                                            std::function<bool()> is_cancelled) const {
     const Clock::time_point deadline =

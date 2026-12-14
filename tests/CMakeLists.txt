@@ -106,3 +106,12 @@ target_link_libraries(test_tree_mtp PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME tree_mtp COMMAND test_tree_mtp)
+
+add_executable(test_ampere_prefill test_ampere_prefill.cu)
+qwengine_internal_includes(test_ampere_prefill)
+target_link_libraries(test_ampere_prefill PRIVATE
+  qwengine_kernels_gdn
+  qwengine_kernels_qsa
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME ampere_prefill COMMAND test_ampere_prefill)

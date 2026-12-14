@@ -1,8 +1,10 @@
 #include "io/ple_store.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include <sys/mman.h>
@@ -203,13 +205,51 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
             std::memcpy(staging + i * kNgramRowBytes, stack_ptrs[i], kNgramRowBytes);
         }
     } else {
-        for (std::size_t i = 0; i < n; ++i) {
-            const std::uint64_t row = ids[i];
-            const std::uint64_t shard = row / sr;
-            const std::uint64_t local = row - shard * sr;
-            std::memcpy(staging + i * kNgramRowBytes,
-                        shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes,
-                        kNgramRowBytes);
+        auto gather_range = [&](std::size_t begin, std::size_t end) {
+            constexpr std::size_t kPrefetchAhead = 16;
+            const std::size_t pf_init = std::min(end, begin + kPrefetchAhead);
+            for (std::size_t j = begin; j < pf_init; ++j) {
+                const std::uint64_t row   = ids[j];
+                const std::uint64_t shard = row / sr;
+                const std::uint64_t local = row - shard * sr;
+                const std::uint8_t* src =
+                    shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
+                __builtin_prefetch(src, 0, 0);
+                __builtin_prefetch(src + 64, 0, 0);
+            }
+            for (std::size_t i = begin; i < end; ++i) {
+                if (i + kPrefetchAhead < end) {
+                    const std::uint64_t prow   = ids[i + kPrefetchAhead];
+                    const std::uint64_t pshard = prow / sr;
+                    const std::uint64_t plocal = prow - pshard * sr;
+                    const std::uint8_t* psrc =
+                        shard_base_[static_cast<std::size_t>(pshard)] + plocal * kNgramRowBytes;
+                    __builtin_prefetch(psrc, 0, 0);
+                    __builtin_prefetch(psrc + 64, 0, 0);
+                }
+                const std::uint64_t row   = ids[i];
+                const std::uint64_t shard = row / sr;
+                const std::uint64_t local = row - shard * sr;
+                std::memcpy(staging + i * kNgramRowBytes,
+                            shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes,
+                            kNgramRowBytes);
+            }
+        };
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned nthreads = (T >= 256) ? std::min(8u, hw) : 1u;
+        if (nthreads <= 1u) {
+            gather_range(0, n);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(nthreads - 1);
+            const std::size_t chunk = (n + nthreads - 1) / nthreads;
+            for (unsigned w = 1; w < nthreads; ++w) {
+                const std::size_t b = std::min(n, static_cast<std::size_t>(w) * chunk);
+                const std::size_t e = std::min(n, b + chunk);
+                if (b < e) workers.emplace_back(gather_range, b, e);
+            }
+            gather_range(0, std::min(n, chunk));
+            for (auto& th : workers) th.join();
         }
     }
     lookups_ += n;

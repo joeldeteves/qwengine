@@ -32,6 +32,8 @@ struct RenderedChat {
     // User-supplied regions: never parsed as added/special tokens.
     std::vector<text::ByteSpan> literal_spans;
     bool starts_in_reasoning = false;
+    // Byte offset right after consecutive leading closed System/Developer blocks (includes tools).
+    std::size_t system_prefix_end_byte = 0;
 };
 
 // Throws RequestError(Cancelled|QueueTimeout) when the control has expired.

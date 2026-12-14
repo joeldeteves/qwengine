@@ -91,12 +91,23 @@ template <int TP>
 void launch_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
                          const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
                          __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream) {
-    using D                            = gdn_dims::Sharded<TP>;
-    constexpr std::int64_t pair_blocks = (D::kConvChannels / 2 + kThreads - 1) / kThreads;
-    const std::int64_t blocks          = pair_blocks * tokens;
-    require(blocks <= 0x7fffffff, "gdn_conv_prefill", "grid too large");
-    gdn::conv_prefill_kernel<TP><<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
-        qkvz, conv_w, state_in, conv_out, tokens);
+    using D = gdn_dims::Sharded<TP>;
+    if (tokens >= 32) {
+        constexpr int kTiledThreads = 128;
+        constexpr int kTiledBT      = 32;
+        constexpr unsigned kChanBlocks =
+            static_cast<unsigned>(D::kConvChannels / (kTiledThreads * 4));
+        const unsigned t_blocks = static_cast<unsigned>((tokens + kTiledBT - 1) / kTiledBT);
+        gdn::conv_prefill_tiled_kernel<TP>
+            <<<dim3(kChanBlocks, t_blocks), kTiledThreads, 0, stream>>>(qkvz, conv_w, state_in,
+                                                                        conv_out, tokens);
+    } else {
+        constexpr std::int64_t pair_blocks = (D::kConvChannels / 2 + kThreads - 1) / kThreads;
+        const std::int64_t blocks          = pair_blocks * tokens;
+        require(blocks <= 0x7fffffff, "gdn_conv_prefill", "grid too large");
+        gdn::conv_prefill_kernel<TP><<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+            qkvz, conv_w, state_in, conv_out, tokens);
+    }
     CUDA_CHECK(cudaGetLastError());
     gdn::conv_prefill_state_kernel<TP><<<D::kConvChannels / kThreads, kThreads, 0, stream>>>(
         qkvz, state_in, state_out, tokens);

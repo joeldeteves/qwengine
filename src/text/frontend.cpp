@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -229,10 +230,30 @@ public:
         return chat_template->render(input.messages, render_options(input.options), control);
     }
 
-    std::vector<TokenId> encode(const RenderedChat& rendered, std::size_t max_tokens) const {
+    struct EncodedPrompt {
+        std::vector<TokenId> token_ids;
+        std::uint32_t system_prefix_tokens = 0;
+    };
+
+    EncodedPrompt encode(const RenderedChat& rendered, std::size_t max_tokens) const {
+        const std::array<std::size_t, 1> boundary_arr{rendered.system_prefix_end_byte};
+        const std::span<const std::size_t> boundaries =
+            rendered.system_prefix_end_byte > 0
+                ? std::span<const std::size_t>(boundary_arr)
+                : std::span<const std::size_t>{};
         BoundaryEncodedText encoded = tokenizer->encode_with_boundaries(
-            rendered.text, {}, EncodeOptions{.max_tokens = max_tokens}, rendered.literal_spans);
-        return std::vector<TokenId>(encoded.input_ids.begin(), encoded.input_ids.end());
+            rendered.text, boundaries, EncodeOptions{.max_tokens = max_tokens},
+            rendered.literal_spans);
+        EncodedPrompt out;
+        out.token_ids.assign(encoded.input_ids.begin(), encoded.input_ids.end());
+        if (!encoded.boundaries.empty()) {
+            const std::size_t frontier =
+                encoded.boundaries[0].exact_frontier.value_or(
+                    encoded.boundaries[0].stable_frontier);
+            out.system_prefix_tokens = static_cast<std::uint32_t>(
+                std::min<std::size_t>(frontier, std::numeric_limits<std::uint32_t>::max()));
+        }
+        return out;
     }
 
     std::string tokenizer_json;
@@ -265,8 +286,10 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
                                                               !input.options.tool_jsons.empty());
     RenderedChat rendered      = impl_->render(input, control);
     const auto rendered_at     = Clock::now();
-    result.starts_in_reasoning = rendered.starts_in_reasoning;
-    result.token_ids = impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
+    result.starts_in_reasoning  = rendered.starts_in_reasoning;
+    auto encoded                = impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
+    result.token_ids            = std::move(encoded.token_ids);
+    result.system_prefix_tokens = encoded.system_prefix_tokens;
     check_preparation_control(control, "tokenization");
     if (result.token_ids.size() > impl_->max_context) {
         throw_context_length_exceeded(result.token_ids.size(), impl_->max_context);
@@ -282,7 +305,7 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     check_preparation_control(control, "prompt preparation");
     const RenderedChat rendered = impl_->render(input, control);
-    const auto count            = impl_->encode(rendered, SIZE_MAX).size();
+    const auto count            = impl_->encode(rendered, SIZE_MAX).token_ids.size();
     check_preparation_control(control, "tokenization");
     return static_cast<std::uint32_t>(
         std::min<std::size_t>(count, std::numeric_limits<std::uint32_t>::max()));

@@ -625,6 +625,63 @@ __global__ void p2p_wait_bytes_rank1_kernel(std::uint32_t* __restrict__ rank1_fl
     }
 }
 
+// Hardware Copy-Engine DMA P2P AllReduce helpers (T > kPushMaxT):
+// 1. copy_stream runs cudaMemcpyPeerAsync (posted writes at full PCIe+UPI DMA BW, 0 SMs used)
+//    followed by p2p_dma_signal_kernel releasing peer_flag.
+// 2. compute_stream runs 1-thread p2p_dma_wait_kernel (0 SM contention), then
+//    p2p_ar_gr_write_local_bf16_kernel reduces purely from local GDDR6 in fixed rank0+rank1 order.
+__global__ void p2p_dma_signal_kernel(std::uint32_t* __restrict__ peer_flag,
+                                      std::uint32_t* __restrict__ local_seq) {
+    const std::uint32_t seq = local_seq[0] + 1u;
+    local_seq[0]            = seq;
+    __threadfence_system();
+    st_release_sys(peer_flag, seq);
+}
+
+__global__ void p2p_dma_wait_kernel(const std::uint32_t* __restrict__ local_flag,
+                                    std::uint32_t* __restrict__ wait_seq) {
+    const std::uint32_t seq = wait_seq[0] + 1u;
+    wait_seq[0]             = seq;
+    while (ld_acquire_sys(local_flag) < seq) {
+    }
+}
+
+__global__ void p2p_ar_gr_write_local_bf16_kernel(const __nv_bfloat16* __restrict__ local_partial,
+                                                  const __nv_bfloat16* __restrict__ local_dma_recv,
+                                                  const float* __restrict__ inj,
+                                                  float* __restrict__ X,
+                                                  std::int32_t T,
+                                                  int rank) {
+    const float4* __restrict__ inj_v = reinterpret_cast<const float4*>(inj);
+    const uint4* __restrict__ loc_v  = reinterpret_cast<const uint4*>(local_partial);
+    const uint4* __restrict__ rec_v  = reinterpret_cast<const uint4*>(local_dma_recv);
+    const int n8                     = T * (dims::kHidden / 8);
+    const int stride                 = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+    const int tid_glb =
+        static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    for (int idx = tid_glb; idx < n8; idx += stride) {
+        const uint4 loc          = loc_v[idx];
+        const uint4 pr           = ld_cg_u4(rec_v + idx);
+        const uint4 ua           = (rank == 0) ? loc : pr;
+        const uint4 ub           = (rank == 0) ? pr : loc;
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&ua);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&ub);
+        float yv[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 fa = __bfloat1622float2(a2[k]);
+            const float2 fb = __bfloat1622float2(b2[k]);
+            yv[2 * k]       = fa.x + fb.x;
+            yv[2 * k + 1]   = fa.y + fb.y;
+        }
+        const int t     = idx >> 8;
+        const int d     = (idx & 255) << 3;
+        const float4 it = inj_v[t];
+        gr_write_f4(X, t, d, it, make_float4(yv[0], yv[1], yv[2], yv[3]));
+        gr_write_f4(X, t, d + 4, it, make_float4(yv[4], yv[5], yv[6], yv[7]));
+    }
+}
+
 }  // namespace
 
 std::size_t P2pComm::estimate_per_gpu_bytes(std::int32_t max_tokens) noexcept {
@@ -633,14 +690,15 @@ std::size_t P2pComm::estimate_per_gpu_bytes(std::int32_t max_tokens) noexcept {
     const std::size_t recv_bytes =
         align_up(static_cast<std::size_t>(std::min<std::int32_t>(max_tokens, kPushMaxT)) *
                  dims::kHidden * sizeof(float));
+    const std::size_t dma_recv_bytes =
+        align_up(static_cast<std::size_t>(max_tokens) * dims::kHidden * sizeof(__nv_bfloat16));
     const std::size_t ctrl_bytes = align_up(sizeof(std::uint32_t) * kMaxCtas);
     const std::size_t topk_bytes =
         align_up(sizeof(unsigned long long) * kLogitMaxCols * kLogitTopK);
-    // 2 partial slots + 2 small double-buffered push recv slots (<= kPushMaxT) + ar_flags/ar_seq/ar_arrive
-    // + 2 barrier flag arrays + 2 barrier seq arrays + logit_flag/seq + ctrl_flag/seq
-    // + topk_recv + topk_flag/seq
-    return kSlots * partial_bytes + kSlots * recv_bytes + (2 * kSlots + 9) * ctrl_bytes +
-           topk_bytes;
+    // 2 partial slots + 2 push recv slots (<= kPushMaxT) + 2 BF16 DMA recv slots + 6 DMA ctrl arrays
+    // + ar_flags/ar_seq/ar_arrive + 2 barrier flag/seq arrays + logit/ctrl/topk flags/seqs + topk_recv
+    return kSlots * partial_bytes + kSlots * recv_bytes + kSlots * dma_recv_bytes +
+           (5 * kSlots + 9) * ctrl_bytes + topk_bytes;
 }
 
 P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
@@ -677,6 +735,8 @@ P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
     const std::size_t recv_bytes =
         align_up(static_cast<std::size_t>(std::min<std::int32_t>(max_tokens_, kPushMaxT)) *
                  dims::kHidden * sizeof(float));
+    const std::size_t dma_recv_bytes =
+        align_up(static_cast<std::size_t>(max_tokens_) * dims::kHidden * sizeof(__nv_bfloat16));
     const std::size_t ctrl_bytes = align_up(sizeof(std::uint32_t) * kMaxCtas);
     per_gpu_bytes_               = estimate_per_gpu_bytes(max_tokens_);
 
@@ -692,6 +752,22 @@ P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
         for (int s = 0; s < kSlots; ++s) {
             recv_[r][s] = reinterpret_cast<float*>(p);
             p += recv_bytes;
+        }
+        for (int s = 0; s < kSlots; ++s) {
+            dma_recv_[r][s] = reinterpret_cast<__nv_bfloat16*>(p);
+            p += dma_recv_bytes;
+        }
+        for (int s = 0; s < kSlots; ++s) {
+            dma_flag_[r][s] = reinterpret_cast<std::uint32_t*>(p);
+            p += ctrl_bytes;
+        }
+        for (int s = 0; s < kSlots; ++s) {
+            dma_sig_seq_[r][s] = reinterpret_cast<std::uint32_t*>(p);
+            p += ctrl_bytes;
+        }
+        for (int s = 0; s < kSlots; ++s) {
+            dma_wait_seq_[r][s] = reinterpret_cast<std::uint32_t*>(p);
+            p += ctrl_bytes;
         }
         ar_flags_[r] = reinterpret_cast<std::uint32_t*>(p);
         p += ctrl_bytes;
@@ -721,6 +797,10 @@ P2pComm::P2pComm(std::array<int, 2> devices, std::int32_t max_tokens)
         p += ctrl_bytes;
         topk_seq_[r] = reinterpret_cast<std::uint32_t*>(p);
         p += ctrl_bytes;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_[r], cudaStreamNonBlocking));
+        for (int e = 0; e < 2; ++e) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&dma_ready_ev_[r][e], cudaEventDisableTiming));
+        }
     }
 
     CUDA_CHECK(cudaSetDevice(prev_dev));
@@ -730,13 +810,59 @@ P2pComm::~P2pComm() {
     int prev_dev = 0;
     const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
     for (int r = 0; r < 2; ++r) {
+        cudaSetDevice(devices_[r]);
+        for (int e = 0; e < 2; ++e) {
+            if (dma_ready_ev_[r][e]) {
+                cudaEventDestroy(dma_ready_ev_[r][e]);
+                dma_ready_ev_[r][e] = nullptr;
+            }
+        }
+        if (copy_stream_[r]) {
+            cudaStreamDestroy(copy_stream_[r]);
+            copy_stream_[r] = nullptr;
+        }
         if (base_[r]) {
-            cudaSetDevice(devices_[r]);
             cudaFree(base_[r]);
             base_[r] = nullptr;
         }
     }
     if (has_prev) cudaSetDevice(prev_dev);
+}
+
+void P2pComm::enqueue_dma_slice_bf16(int rank, int slot, std::int32_t row_offset,
+                                     std::int32_t rows, cudaStream_t stream,
+                                     bool is_last) const {
+    const int peer    = 1 - rank;
+    const int parity  = static_cast<int>(dma_parity_[rank] & 1u);
+    const int ev_idx  = static_cast<int>(dma_ev_toggle_[rank] & 1u);
+    dma_ev_toggle_[rank] ^= 1u;
+    const std::size_t elem_off = static_cast<std::size_t>(row_offset) * dims::kHidden;
+    const std::size_t nbytes =
+        static_cast<std::size_t>(rows) * dims::kHidden * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaEventRecord(dma_ready_ev_[rank][ev_idx], stream));
+    CUDA_CHECK(cudaStreamWaitEvent(copy_stream_[rank], dma_ready_ev_[rank][ev_idx], 0));
+    if (nbytes > 0) {
+        CUDA_CHECK(cudaMemcpyPeerAsync(dma_recv_[peer][parity] + elem_off, devices_[peer],
+                                       partial_bf16(rank, slot) + elem_off, devices_[rank],
+                                       nbytes, copy_stream_[rank]));
+    }
+    if (is_last) {
+        p2p_dma_signal_kernel<<<1, 1, 0, copy_stream_[rank]>>>(dma_flag_[peer][parity],
+                                                               dma_sig_seq_[rank][parity]);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+void P2pComm::finish_allreduce_gr_write_bf16(int rank, int slot, std::int32_t T, const float* inj,
+                                             float* X, cudaStream_t stream) const {
+    const int parity = static_cast<int>(dma_parity_[rank] & 1u);
+    dma_parity_[rank] ^= 1u;
+    p2p_dma_wait_kernel<<<1, 1, 0, stream>>>(dma_flag_[rank][parity],
+                                             dma_wait_seq_[rank][parity]);
+    const int ctas = std::min<int>(84, std::max<int>(16, (T + 15) / 16));
+    p2p_ar_gr_write_local_bf16_kernel<<<ctas, kArLargeThreads, 0, stream>>>(
+        partial_bf16(rank, slot), dma_recv_[rank][parity], inj, X, T, rank);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void P2pComm::allreduce_gr_write_bf16(int rank, int slot, std::int32_t T, const float* inj,
@@ -751,12 +877,11 @@ void P2pComm::allreduce_gr_write_bf16(int rank, int slot, std::int32_t T, const 
             reinterpret_cast<const __nv_bfloat16*>(recv_[rank][0]),
             reinterpret_cast<const __nv_bfloat16*>(recv_[rank][1]),
             inj, X, ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T, rank);
+        CUDA_CHECK(cudaGetLastError());
     } else {
-        p2p_ar_gr_write_pull_large_kernel<__nv_bfloat16><<<kMaxCtas, kArLargeThreads, 0, stream>>>(
-            partial_bf16(0, slot), partial_bf16(1, slot), inj, X,
-            ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T);
+        enqueue_dma_slice_bf16(rank, slot, 0, T, stream, /*is_last=*/true);
+        finish_allreduce_gr_write_bf16(rank, slot, T, inj, X, stream);
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void P2pComm::allreduce_gr_write_f32(int rank, int slot, std::int32_t T, const float* inj,

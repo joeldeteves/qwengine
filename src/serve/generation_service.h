@@ -78,6 +78,14 @@ ApiError request_error_to_api_error(const qwengine::RequestError& exception);
 // Preparation ends by synchronously submitting the owning prompt to the Engine FIFO. The returned
 // request keeps its admission reservation until the HTTP response is released and is consumed
 // exactly once by run().
+struct RawCompletionRequest {
+    std::string prompt_text;
+    std::vector<qwengine::TokenId> prompt_tokens;
+    std::vector<std::string> stop_strings;
+    int max_tokens = 0;
+    SamplingParams sampling;
+    bool echo = false;
+};
 struct PreparedRequest {
     qwengine::GenerationHandle generation;
     qwengine::ResolvedSamplingParameters sampling;
@@ -110,6 +118,10 @@ public:
                                           GenerationConsumerMode consumer_mode,
                                           qwengine::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled = {}) const;
+    [[nodiscard]] PreparedRequest prepare_raw_completion(
+        const RawCompletionRequest& req, GenerationConsumerMode consumer_mode,
+        qwengine::GenerationObservationOptions observation = {},
+        std::function<bool()> is_cancelled                 = {}) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
 

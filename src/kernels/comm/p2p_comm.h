@@ -48,6 +48,15 @@ public:
     void allreduce_gr_write_f32(int rank, int slot, std::int32_t T, const float* inj, float* X,
                                 cudaStream_t stream) const;
 
+    // Pipelined Hardware Copy-Engine DMA BF16 AllReduce for large prefill chunks (T > 64):
+    // Enqueue one or more contiguous row slices of `partial_bf16(rank, slot)` onto the dedicated
+    // copy stream while compute continues on `stream`, then call `finish_allreduce_gr_write_bf16`
+    // once the final slice (`is_last = true`) has been enqueued.
+    void enqueue_dma_slice_bf16(int rank, int slot, std::int32_t row_offset, std::int32_t rows,
+                                cudaStream_t stream, bool is_last) const;
+    void finish_allreduce_gr_write_bf16(int rank, int slot, std::int32_t T, const float* inj,
+                                        float* X, cudaStream_t stream) const;
+
     // Fused one-shot P2P AllReduce writing into a contiguous FP32 [T][kHidden] output buffer
     // (used when ablation or custom epilogue needs the reduced delta before adding into X).
     void allreduce_sum_f32(int rank, int slot, std::int32_t T, float* out,
@@ -99,8 +108,16 @@ private:
     std::size_t per_gpu_bytes_ = 0;
 
     void* base_[2]               = {nullptr, nullptr};
-    float* partial_[2][kSlots]   = {{nullptr, nullptr}, {nullptr, nullptr}};
-    float* recv_[2][kSlots]      = {{nullptr, nullptr}, {nullptr, nullptr}};
+    float* partial_[2][kSlots]          = {{nullptr, nullptr}, {nullptr, nullptr}};
+    float* recv_[2][kSlots]             = {{nullptr, nullptr}, {nullptr, nullptr}};
+    __nv_bfloat16* dma_recv_[2][kSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    std::uint32_t* dma_flag_[2][kSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    std::uint32_t* dma_sig_seq_[2][kSlots]  = {{nullptr, nullptr}, {nullptr, nullptr}};
+    std::uint32_t* dma_wait_seq_[2][kSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    cudaStream_t copy_stream_[2]        = {nullptr, nullptr};
+    cudaEvent_t dma_ready_ev_[2][2]     = {{nullptr, nullptr}, {nullptr, nullptr}};
+    mutable std::uint32_t dma_parity_[2]    = {0u, 0u};
+    mutable std::uint32_t dma_ev_toggle_[2] = {0u, 0u};
     std::uint32_t* ar_flags_[2]  = {nullptr, nullptr};
     std::uint32_t* ar_seq_[2]    = {nullptr, nullptr};
     std::uint32_t* ar_arrive_[2] = {nullptr, nullptr};

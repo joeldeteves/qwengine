@@ -892,8 +892,18 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
             std::atomic<int> next_e{0};
             std::atomic<std::uint64_t> layer_read{0};
+            std::atomic<bool> w13_all_normal{true};
+            std::atomic<bool> w2_all_normal{true};
             std::exception_ptr err;
             std::mutex err_mu;
+
+            auto scan_normal_e4m3 = [](const std::uint8_t* data, std::uint64_t n) -> bool {
+                for (std::uint64_t i = 0; i < n; ++i) {
+                    const std::uint8_t b = data[i];
+                    if (b < 0x08u || b > 0x7Eu) return false;
+                }
+                return true;
+            };
 
             auto* h_w13_c  = h_layer + EL.off_w13_codes;
             auto* h_w13_s  = h_layer + EL.off_w13_scales;
@@ -933,6 +943,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
                         // Interleave gate row i -> 2i, up row i -> 2i+1.
                         std::uint8_t* c_dst = h_w13_c + std::uint64_t(e) * w13_code_exp;
+                        if (w13_all_normal.load(std::memory_order_relaxed)) {
+                            if (!scan_normal_e4m3(gs.data(), loc_gate_s) ||
+                                !scan_normal_e4m3(us.data(), loc_gate_s)) {
+                                w13_all_normal.store(false, std::memory_order_relaxed);
+                            }
+                        }
                         std::uint8_t* s_dst = h_w13_s + std::uint64_t(e) * w13_scale_exp;
                         for (int r = 0; r < li; ++r) {
                             std::memcpy(c_dst + std::uint64_t(2 * r) * kGateCodeRow,
@@ -972,6 +988,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                                             loc_w2_s_row);
                             }
                         }
+                        if (w2_all_normal.load(std::memory_order_relaxed)) {
+                            if (!scan_normal_e4m3(h_w2_s + std::uint64_t(e) * loc_w2_s, loc_w2_s)) {
+                                w2_all_normal.store(false, std::memory_order_relaxed);
+                            }
+                        }
                         h_w2_f[e] =
                             read_scalar_f32(exp_model, ep + "down_proj.weight_scale_2", local_bytes);
                     }
@@ -990,8 +1011,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             CUDA_CHECK(
                 cudaMemcpyAsync(d_layer, h_layer, EL.total, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            w.layers_[std::size_t(l)].experts =
-                kernels::ExpertWeights::from_nvfp4(bind_experts(d_layer, EL));
+            auto bound = bind_experts(d_layer, EL);
+            bound.w13_all_normal_scales = w13_all_normal.load(std::memory_order_relaxed);
+            bound.w2_all_normal_scales  = w2_all_normal.load(std::memory_order_relaxed);
+            w.layers_[std::size_t(l)].experts = kernels::ExpertWeights::from_nvfp4(bound);
             bytes_read += layer_read.load();
             h2d_bytes += EL.total;
         }

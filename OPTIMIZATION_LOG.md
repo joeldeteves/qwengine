@@ -505,3 +505,36 @@ Implemented lossless, CUDA-graph-capturable dynamic tree speculative decoding fo
 | `coding-turn1` / `turn2` | `--spec mtp-tree` (`W=3, D=7, T=16`) | `998.3` / `2,995.5` | `404.75` / `349.51` | **`4.31`** / **`3.64`** | Matches `NVFP4 + DFlash2` `4.31 a/r`; `T=16` crosses `M=8` tile |
 | `Loop4-HC T=3` (`coding-turn1`/`2`) | `--spec mtp-tree` (`W=2, D=6, T=8`) | `547.1` / `1,637.5` | **`235.72`** / **`210.95`** | `3.00` / `2.56` | **+22.8%** vs `NVFP4 + DFlash2 + Loop4-HC` (`192.0 tok/s`) |
 | `Loop4-HC T=3` (`coding-turn1`/`2`) | `--spec mtp-tree` (`W=3, D=7, T=16`) | `540.7` / `1,619.7` | `225.88` / `197.43` | **`4.33`** / **`3.57`** | Highest acceptance on Loop4-HC `T=3` |
+
+---
+
+## Ampere Prefill, Copy-Engine DMA AllReduce, and Agentic Serving Upgrades (`sm_86`, TP=2)
+
+Implemented four phases of Ampere prefill and agentic serving upgrades plus four targeted prefill roofline optimizations on `2 × NVIDIA RTX A6000` (`sm_86`, PCIe Gen3 + dual-socket UPI, TP=2, `Qwen4-35B-A3B-QAT-HAWQ`, `--dense bf16 --kv bf16 --spec mtp --mtp-drafts 4 --ctx 524288 --parallel 8`):
+
+- **Phase 1–4 Kernels & Agentic Serving:**
+  - `moe_prefill.cu` & `moe_decode.cu`: Direct-FP16 `sm_80/86` MoE prefill (`ws.x_f16`, FP16 `ws.act`, pure `cp.async16` `A` loads) and normal-scale fast-path decoding; zero-repack boot preserved.
+  - `src/kernels/gdn/`: Shared-memory coalesced `gdn_conv_prefill` (bit-exact `max_y=0`) and Tensor-Core WY `gdn_prefill` (`y_max=0.000244`).
+  - `src/kernels/qsa/attention.cu`: `BQ=16` multi-query sparse attention prefill (`max_abs<=0.00195`).
+  - `src/text/` & `src/serve/` & `src/engine/engine.cpp`: System-prompt + tools boundary prefix-cache checkpointing, adaptive prefill chunking (`1024`-token cap when another slot is decoding), and cached-token usage reporting (`prompt_tokens_details.cached_tokens`).
+- **Prefill Roofline Upgrades (Option A):**
+  - **Hardware Copy-Engine DMA + BF16 Prefill AllReduce + 2-Way Overlap** (`p2p_comm.h`, `p2p_comm.cu`, `forward.cpp`): Dedicated non-blocking `copy_stream_` per rank with double-buffered `dma_recv_`, system-scoped acquire/release flag signaling, local GDDR6 `rank 0 + rank 1` FP32-accumulated reduction, and 2-way micro-chunked compute/DMA overlap on `gdn.out` and `qsa.o` (`T >= 512`). Active by default for prefill chunks (`T > 64`); decode/verify (`T <= 64`) CUDA graphs remain unchanged on FP32 by default.
+  - **Direct-FP16 + `cp.async16` + `G128` Scale Hoisting in `moe_int_prefill.cu`:** Shared `detail::moe_prefill_prepare_a` into `ws.x_f16`, pure `cp.async16` `A` loads, FP16 `ws.act` output from `Mode::Up`, hoisted `GroupSize=128` scale zeroing/FMAs, and direct BF16 partial output (`y_partial_bf16`).
+  - **Vectorized BF16 `gr_up` Epilogue** (`linear_bf16.cu`): `LinearEpilogue::GrMix` cuBLASLt output switched from `CUDA_R_32F` to `CUDA_R_16BF` (keeping `CUBLAS_COMPUTE_32F` accumulation) with coalesced `uint4`/`uint2` `bf16_grmix_epilogue_kernel`, halving the 134 MB intermediate traffic per call.
+  - **Parallel + Prefetched `PleStore::gather_tokens`** (`ple_store.cpp`): 16-ahead software prefetching and up to 8-thread parallel gather for prefill chunks (`T >= 256`).
+
+### Measured Prefill & Decode Results (`2 × RTX A6000`, TP=2, `QAT-HAWQ`, `--dense bf16 --kv bf16 --spec mtp --mtp-drafts 4`)
+
+| Workload | Baseline | After Phases 1–4 | After Roofline Upgrades | Total Gain |
+|---|---:|---:|---:|---:|
+| `cold-1k` (~1K tok) | 3,484.5 tok/s (291.9 ms) | 3,553.8 tok/s (286.2 ms) | **4,764.9 tok/s** (205.3 ms, 978 tok) | **+36.7%** |
+| `cold-4k` (~4K tok) | 4,759.1 tok/s (870.3 ms) | 5,095.7 tok/s (812.8 ms) | **7,577.9 tok/s** (517.7 ms, 3,923 tok) | **+59.2%** |
+| `cold-8k` (~8K tok) | 4,761.7 tok/s (1,736.1 ms) | 4,945.8 tok/s (1,671.5 ms) | **7,684.7 tok/s** (1,017.4 ms, 7,818 tok) | **+61.4%** |
+| `cold-16k` (~16K tok) | 4,781.0 tok/s (3,455.1 ms) | 5,182.1 tok/s (3,187.7 ms) | **7,722.6 tok/s** (2,021.2 ms, 15,609 tok) | **+61.5%** |
+| `cold-32k` (~32K tok) | — | 5,140.3 tok/s (6,423.5 ms) | **7,748.5 tok/s** (4,025.2 ms, 31,189 tok) | **+50.7%** vs Phases 1–4 |
+| `decode-256` (MTP=4) | — | — | **409.4 tok/s** (625.3 ms) | Unregressed |
+
+### Agentic Serving & Verification
+- **Boundary Prefix-Cache Checkpointing:** Turn A (`1,661` tok, `cached=0`) `TTFT = 351.6 ms` -> Turn B (divergent user prompt sharing system+tools prefix, `1,658` tok, `cached=1,600`) `TTFT = 44.6 ms` (**7.9× faster**).
+- **Adaptive Prefill Chunking:** Concurrent `7,595`-tok cold prefill alongside active decode held decoder inter-token gap to `p95 = 223.2 ms`, `max = 225.2 ms`.
+- **CTest:** **11/11 passed** (`nvfp4_moe`, `int_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`, `vision`, `loop4hc`, `tree_mtp`, `ampere_prefill`).

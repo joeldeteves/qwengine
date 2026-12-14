@@ -130,6 +130,59 @@ void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     return launch_gemv_tokens<16, R, RW, KS, Kind>(x, tokens, w, ep, stream);
 }
 
+// Vectorized GrMix epilogue reading BF16 cuBLASLt output [T][4 * dims]:
+// cuts gr_up intermediate GDDR6 traffic by 2x (67 MB vs 134 MB at T=4096) and uses
+// coalesced uint4/uint2 loads/stores instead of scalar 2-byte accesses.
+__global__ __launch_bounds__(256) void bf16_grmix_epilogue_kernel(
+    const __nv_bfloat16* __restrict__ acc, const __nv_bfloat16* __restrict__ xn,
+    __nv_bfloat16* __restrict__ out, std::int32_t dims) {
+    const int g     = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int token = static_cast<int>(blockIdx.y);
+    if (g * 4 >= dims) return;
+    const int d0 = g * 4;
+    const __nv_bfloat16* acc_row = acc + static_cast<std::int64_t>(token) * 4 * dims + d0 * 4;
+    const uint4 a0 = *reinterpret_cast<const uint4*>(acc_row);
+    const uint4 a1 = *reinterpret_cast<const uint4*>(acc_row + 8);
+    const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&a0);
+    const __nv_bfloat162* v3 = reinterpret_cast<const __nv_bfloat162*>(&a1);
+
+    const __nv_bfloat16* xt = xn + static_cast<std::int64_t>(token) * 4 * dims + d0;
+    const uint2 xs0 = *reinterpret_cast<const uint2*>(xt);
+    const uint2 xs1 = *reinterpret_cast<const uint2*>(xt + dims);
+    const uint2 xs2 = *reinterpret_cast<const uint2*>(xt + 2 * dims);
+    const uint2 xs3 = *reinterpret_cast<const uint2*>(xt + 3 * dims);
+
+    const float2 x0_lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs0.x));
+    const float2 x0_hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs0.y));
+    const float2 x1_lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs1.x));
+    const float2 x1_hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs1.y));
+    const float2 x2_lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs2.x));
+    const float2 x2_hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs2.y));
+    const float2 x3_lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs3.x));
+    const float2 x3_hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs3.y));
+
+    const float xs[4][4] = {
+        {x0_lo.x, x1_lo.x, x2_lo.x, x3_lo.x},
+        {x0_lo.y, x1_lo.y, x2_lo.y, x3_lo.y},
+        {x0_hi.x, x1_hi.x, x2_hi.x, x3_hi.x},
+        {x0_hi.y, x1_hi.y, x2_hi.y, x3_hi.y},
+    };
+    const __nv_bfloat162 pairs[8] = {v2[0], v2[1], v2[2], v2[3], v3[0], v3[1], v3[2], v3[3]};
+    float res[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 p0 = __bfloat1622float2(pairs[2 * i]);
+        const float2 p1 = __bfloat1622float2(pairs[2 * i + 1]);
+        float sum       = sigmoid(p0.x) * xs[i][0];
+        sum             = fmaf(sigmoid(p0.y), xs[i][1], sum);
+        sum             = fmaf(sigmoid(p1.x), xs[i][2], sum);
+        sum             = fmaf(sigmoid(p1.y), xs[i][3], sum);
+        res[i]          = 0.25f * sum;
+    }
+    *reinterpret_cast<uint2*>(out + static_cast<std::int64_t>(token) * dims + d0) =
+        make_uint2(pack_bf16x2(res[0], res[1]), pack_bf16x2(res[2], res[3]));
+}
+
 template <LinearEpilogue Kind>
 void launch_epilogue(const float* acc, std::int32_t tokens, std::int32_t n,
                      const LinearEpilogueParams& ep, cudaStream_t stream) {
@@ -349,6 +402,17 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
         const cudaDataType_t type =
             epilogue.kind == LinearEpilogue::StoreF32 ? CUDA_R_32F : CUDA_R_16BF;
         cublas_gemm(*cublas->impl(), x, tokens, weight, epilogue.out, type, scratch, stream);
+        return;
+    }
+    if (epilogue.kind == LinearEpilogue::GrMix && (weight.n % 16) == 0) {
+        auto* acc_bf16 = reinterpret_cast<__nv_bfloat16*>(scratch + kCublasWorkspaceBytes);
+        cublas_gemm(*cublas->impl(), x, tokens, weight, acc_bf16, CUDA_R_16BF, scratch, stream);
+        const std::int32_t dims = weight.n / 4;
+        const dim3 grid(static_cast<unsigned>(div_up(dims / 4, 256)),
+                        static_cast<unsigned>(tokens));
+        bf16_grmix_epilogue_kernel<<<grid, 256, 0, stream>>>(
+            acc_bf16, epilogue.xn, static_cast<__nv_bfloat16*>(epilogue.out), dims);
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
     auto* acc = reinterpret_cast<float*>(scratch + kCublasWorkspaceBytes);

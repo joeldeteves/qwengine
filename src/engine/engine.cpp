@@ -1055,7 +1055,29 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
         const auto& prompt        = s.rq->prompt.token_ids;
         const std::int32_t n      = s.prompt_len;
         const std::int32_t max_ch = rt_->options().prefill_chunk;
-        const std::int32_t rem    = n - s.prefill_pos;
+        bool any_decoding         = false;
+        for (const auto& sl : slots_) {
+            if (&sl != &s && sl.phase == ActiveSlot::Phase::Decoding) {
+                any_decoding = true;
+                break;
+            }
+        }
+        // Cap prefill chunk when another slot is actively streaming decode to bound TPOT stalls.
+        constexpr std::int32_t kConcurrentDecodeChunkCap = 1024;
+        std::int32_t eff_chunk = max_ch;
+        if (any_decoding) {
+            const std::int32_t capped = std::min(max_ch, kConcurrentDecodeChunkCap);
+            const std::int32_t aligned_cap =
+                (capped / engine::kPageTokens) * engine::kPageTokens;
+            eff_chunk = aligned_cap > 0 ? aligned_cap : capped;
+        }
+        constexpr std::int32_t kMinSysCheckpointTokens = 256;
+        const std::int32_t sys_ckpt =
+            (static_cast<std::int32_t>(s.rq->prompt.system_prefix_tokens) / engine::kPageTokens) *
+            engine::kPageTokens;
+        const bool want_sys_ckpt =
+            (sys_ckpt >= kMinSysCheckpointTokens) && (sys_ckpt < n) && (s.prefill_pos < sys_ckpt);
+        const std::int32_t rem = n - s.prefill_pos;
         const auto run_chunk = [&](std::int32_t p0, std::int32_t p1) -> bool {
             const std::int32_t needed_pages =
                 (p1 + engine::kPageTokens - 1) / engine::kPageTokens;
@@ -1098,16 +1120,37 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
             return true;
         };
 
-        if (rem > max_ch) {
-            // Intermediate chunk: align chunk end down to a 64-token page boundary when possible.
-            std::int32_t p1 = s.prefill_pos + max_ch;
+        if (rem > eff_chunk) {
+            // Intermediate chunk: align chunk end down to a 64-token page boundary when possible,
+            // and split at the system+tools prefix boundary if this chunk would cross it.
+            std::int32_t p1 = s.prefill_pos + eff_chunk;
             const std::int32_t aligned = (p1 / engine::kPageTokens) * engine::kPageTokens;
             if (aligned > s.prefill_pos) p1 = aligned;
+            if (want_sys_ckpt && sys_ckpt < p1) p1 = sys_ckpt;
             run_chunk(s.prefill_pos, p1);
-            if (p1 % engine::kSnapshotInterval == 0) {
+            if ((want_sys_ckpt && p1 == sys_ckpt) || (p1 % engine::kSnapshotInterval == 0)) {
                 maybe_save_checkpoint(s, p1, prompt[std::size_t(p1)]);
             }
             return;
+        }
+
+        // Split at the system+tools prefix boundary before the final tail so divergent user turns
+        // immediately hit the prefix cache on the shared system+tools block.
+        if (want_sys_ckpt) {
+            run_chunk(s.prefill_pos, sys_ckpt);
+            maybe_save_checkpoint(s, sys_ckpt, prompt[std::size_t(sys_ckpt)]);
+            if (s.rq->cancelled.load()) {
+                s.result.finish_reason           = FinishReason::Cancelled;
+                s.result.timings.prefill_seconds = seconds_between(s.t_prefill, Clock::now());
+                s.result.timings.total_seconds =
+                    s.rq->preparation.seconds + seconds_between(s.rq->submitted, Clock::now());
+                auto rq     = s.rq;
+                auto result = std::move(s.result);
+                release_slot(s);
+                publish_stats();
+                rq->finish(std::move(result));
+                return;
+            }
         }
 
         // Final chunk of this prompt: if crossing the last strict page boundary
@@ -1722,7 +1765,22 @@ void Engine::Impl::process(RequestState& rq) {
         };
         try {
             if (!rq.vision.active) {
-                rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
+                constexpr std::int32_t kMinSysCheckpointTokens = 256;
+                const std::int32_t sys_ckpt =
+                    (static_cast<std::int32_t>(rq.prompt.system_prefix_tokens) /
+                     engine::kPageTokens) *
+                    engine::kPageTokens;
+                std::int32_t cur = reused;
+                if (sys_ckpt >= kMinSysCheckpointTokens && sys_ckpt > cur && sys_ckpt < n) {
+                    rt_->prefill(std::span<const std::int32_t>(prompt).subspan(
+                                     std::size_t(cur), std::size_t(sys_ckpt - cur)),
+                                 &hooks, prompt[std::size_t(sys_ckpt)]);
+                    if (sys_ckpt % engine::kSnapshotInterval != 0) {
+                        sessions_->take(*rt_);
+                    }
+                    cur = sys_ckpt;
+                }
+                rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(cur)),
                              &hooks);
             } else {
                 const std::int32_t max_ch = rt_->options().prefill_chunk;

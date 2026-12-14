@@ -267,10 +267,27 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         target_X = ws.X_mtp;
     }
     if (tp == 2) {
-        if (ctx_.tp2_ar_bf16 && io.pass != Pass::Prefill) {
+        const bool use_bf16_ar =
+            ctx_.tp2_ar_bf16 || (io.pass == Pass::Prefill && T > 64);
+        if (use_bf16_ar) {
             __nv_bfloat16* partial = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/0);
-            dense(ws.normed, T, w.out, k::linear_store_bf16(partial), s);
-            ctx_.comm->allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X, s);
+            if (io.pass == Pass::Prefill && T >= 512) {
+                const int32_t T0 = (T / 2) & ~15;
+                const int32_t T1 = T - T0;
+                dense(ws.normed, T0, w.out, k::linear_store_bf16(partial), s);
+                ctx_.comm->enqueue_dma_slice_bf16(ctx_.tp_rank, /*slot=*/0, 0, T0, s,
+                                                  /*is_last=*/false);
+                dense(ws.normed + std::size_t(T0) * w.out.k, T1, w.out,
+                      k::linear_store_bf16(partial + std::size_t(T0) * dims::kHidden), s);
+                ctx_.comm->enqueue_dma_slice_bf16(ctx_.tp_rank, /*slot=*/0, T0, T1, s,
+                                                  /*is_last=*/true);
+                ctx_.comm->finish_allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/0, T, ws.inj,
+                                                          target_X, s);
+            } else {
+                dense(ws.normed, T, w.out, k::linear_store_bf16(partial), s);
+                ctx_.comm->allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X,
+                                                   s);
+            }
         } else {
             float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/0);
             dense(ws.normed, T, w.out, k::linear_store_f32(partial), s);
@@ -363,10 +380,27 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
         target_X = ws.X_mtp;
     }
     if (tp == 2) {
-        if (ctx_.tp2_ar_bf16 && io.pass != Pass::Prefill) {
+        const bool use_bf16_ar =
+            ctx_.tp2_ar_bf16 || (io.pass == Pass::Prefill && T > 64);
+        if (use_bf16_ar) {
             __nv_bfloat16* partial = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/0);
-            dense(ws.attn, T, w.o, k::linear_store_bf16(partial), s);
-            ctx_.comm->allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X, s);
+            if (io.pass == Pass::Prefill && T >= 512) {
+                const int32_t T0 = (T / 2) & ~15;
+                const int32_t T1 = T - T0;
+                dense(ws.attn, T0, w.o, k::linear_store_bf16(partial), s);
+                ctx_.comm->enqueue_dma_slice_bf16(ctx_.tp_rank, /*slot=*/0, 0, T0, s,
+                                                  /*is_last=*/false);
+                dense(ws.attn + std::size_t(T0) * w.o.k, T1, w.o,
+                      k::linear_store_bf16(partial + std::size_t(T0) * dims::kHidden), s);
+                ctx_.comm->enqueue_dma_slice_bf16(ctx_.tp_rank, /*slot=*/0, T0, T1, s,
+                                                  /*is_last=*/true);
+                ctx_.comm->finish_allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/0, T, ws.inj,
+                                                          target_X, s);
+            } else {
+                dense(ws.attn, T, w.o, k::linear_store_bf16(partial), s);
+                ctx_.comm->allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/0, T, ws.inj, target_X,
+                                                   s);
+            }
         } else {
             float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/0);
             dense(ws.attn, T, w.o, k::linear_store_f32(partial), s);
@@ -405,11 +439,18 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
         dense(ws.shared_h, T, w.shared_down,
               k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows), s);
-        float* partial = tp == 2 ? ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/1) : nullptr;
-        k::moe_prefill(ws.mix, ws.router, dims::kRouterRows, T, exp, ws.y_shared, ws.inj, target_X,
-                       ws.moe_prefill, s, tp, partial);
-        if (tp == 2) {
-            ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/1, T, ws.inj, target_X, s);
+        if (tp == 2 && (ctx_.tp2_ar_bf16 || T > 64)) {
+            __nv_bfloat16* partial_bf16 = ctx_.comm->partial_bf16(ctx_.tp_rank, /*slot=*/1);
+            k::moe_prefill(ws.mix, ws.router, dims::kRouterRows, T, exp, ws.y_shared, ws.inj,
+                           target_X, ws.moe_prefill, s, tp, nullptr, partial_bf16);
+            ctx_.comm->allreduce_gr_write_bf16(ctx_.tp_rank, /*slot=*/1, T, ws.inj, target_X, s);
+        } else {
+            float* partial = tp == 2 ? ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/1) : nullptr;
+            k::moe_prefill(ws.mix, ws.router, dims::kRouterRows, T, exp, ws.y_shared, ws.inj,
+                           target_X, ws.moe_prefill, s, tp, partial);
+            if (tp == 2) {
+                ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/1, T, ws.inj, target_X, s);
+            }
         }
     } else {
         const cudaStream_t aux    = fork_aux(io, s);

@@ -80,11 +80,9 @@ __device__ __forceinline__ std::uint32_t pack_bf16x2(float lo, float hi) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-__device__ __forceinline__ std::uint32_t bf16x2_to_f16x2_clamped(std::uint32_t u) {
-    const float f0 = fminf(fmaxf(__uint_as_float(u << 16), -65504.0f), 65504.0f);
-    const float f1 = fminf(fmaxf(__uint_as_float(u & 0xffff0000u), -65504.0f), 65504.0f);
-    const __half2 h = __float22half2_rn(make_float2(f0, f1));
-    return *reinterpret_cast<const std::uint32_t*>(&h);
+__device__ __forceinline__ std::uint16_t f2f16_clamped_bits(float x) {
+    const float clamped = fminf(fmaxf(x, -65504.0f), 65504.0f);
+    return __half_as_ushort(__float2half_rn(clamped));
 }
 #endif
 
@@ -228,20 +226,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_int_kernel(const IntGemmArgs g) {
         for (int i = 0; i < TM / 32; ++i) {
             const int r = (tid >> 3) + 32 * i;
             const int c = tid & 7;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (r < n) {
-                const uint4 raw =
-                    *reinterpret_cast<const uint4*>(arow[i] + ks * BK + c * 8);
-                v.x = bf16x2_to_f16x2_clamped(raw.x);
-                v.y = bf16x2_to_f16x2_clamped(raw.y);
-                v.z = bf16x2_to_f16x2_clamped(raw.z);
-                v.w = bf16x2_to_f16x2_clamped(raw.w);
-            }
-            *reinterpret_cast<uint4*>(A + swz<KCH>(r, c)) = v;
-#else
             cp_async16(A + swz<KCH>(r, c), arow[i] + ks * BK + c * 8, r < n ? 16 : 0);
-#endif
         }
     };
     auto load_w = [&](int chunk) {
@@ -316,6 +301,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_int_kernel(const IntGemmArgs g) {
         }
     };
 
+    constexpr int kStepsPerGroup = GroupSize / BK;  // 1 for g64, 2 for g128
+    float dt[TM / 16][2][4];
     unsigned bcur[BK / 16][2][2], bnext[BK / 16][2][2];
 #pragma unroll 1
     for (int ks = 0; ks < KS; ++ks) {
@@ -335,13 +322,14 @@ __global__ void __launch_bounds__(NT, 1) wgemm_int_kernel(const IntGemmArgs g) {
             if (more) decode(ks + 1, kk, bnext);
         };
 
-        // Accumulate this BK=64 tile (1 group for g64, half group for g128) in FP32, then scale.
-        float dt[TM / 16][2][4];
+        // Zero group accumulator only at the start of each quantization group (hoisted for g128).
+        if (kStepsPerGroup == 1 || (ks % kStepsPerGroup) == 0) {
 #pragma unroll
-        for (int mt = 0; mt < TM / 16; ++mt)
+            for (int mt = 0; mt < TM / 16; ++mt)
 #pragma unroll
-            for (int nt = 0; nt < 2; ++nt)
-                dt[mt][nt][0] = dt[mt][nt][1] = dt[mt][nt][2] = dt[mt][nt][3] = 0.f;
+                for (int nt = 0; nt < 2; ++nt)
+                    dt[mt][nt][0] = dt[mt][nt][1] = dt[mt][nt][2] = dt[mt][nt][3] = 0.f;
+        }
 
         switch (mact) {
         case 1: if constexpr (1 <= TM / 16) mma_step<1, TM>(dt, A, bcur, lane, after); break;
@@ -354,21 +342,24 @@ __global__ void __launch_bounds__(NT, 1) wgemm_int_kernel(const IntGemmArgs g) {
         default: mma_step<TM / 16, TM>(dt, A, bcur, lane, after); break;
         }
 
-        const int grp = (ks * BK) / GroupSize;
+        // Apply group scale once per full quantization group (saves 50% scale FMAs on g128).
+        if (kStepsPerGroup == 1 || (ks % kStepsPerGroup) == (kStepsPerGroup - 1)) {
+            const int grp = (ks * BK) / GroupSize;
 #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            const int cl = warp * 16 + nt * 8 + c * 2;
-            const float s0 =
-                __uint_as_float(static_cast<std::uint32_t>(sc_smem[cl * C::GROUP_ROW + grp]) << 16);
-            const float s1 = __uint_as_float(
-                static_cast<std::uint32_t>(sc_smem[(cl + 1) * C::GROUP_ROW + grp]) << 16);
+            for (int nt = 0; nt < 2; ++nt) {
+                const int cl = warp * 16 + nt * 8 + c * 2;
+                const float s0 = __uint_as_float(
+                    static_cast<std::uint32_t>(sc_smem[cl * C::GROUP_ROW + grp]) << 16);
+                const float s1 = __uint_as_float(
+                    static_cast<std::uint32_t>(sc_smem[(cl + 1) * C::GROUP_ROW + grp]) << 16);
 #pragma unroll
-            for (int mt = 0; mt < TM / 16; ++mt) {
-                if (mt < mact) {
-                    acc[mt][nt][0] = fmaf(dt[mt][nt][0], s0, acc[mt][nt][0]);
-                    acc[mt][nt][1] = fmaf(dt[mt][nt][1], s1, acc[mt][nt][1]);
-                    acc[mt][nt][2] = fmaf(dt[mt][nt][2], s0, acc[mt][nt][2]);
-                    acc[mt][nt][3] = fmaf(dt[mt][nt][3], s1, acc[mt][nt][3]);
+                for (int mt = 0; mt < TM / 16; ++mt) {
+                    if (mt < mact) {
+                        acc[mt][nt][0] = fmaf(dt[mt][nt][0], s0, acc[mt][nt][0]);
+                        acc[mt][nt][1] = fmaf(dt[mt][nt][1], s1, acc[mt][nt][1]);
+                        acc[mt][nt][2] = fmaf(dt[mt][nt][2], s0, acc[mt][nt][2]);
+                        acc[mt][nt][3] = fmaf(dt[mt][nt][3], s1, acc[mt][nt][3]);
+                    }
                 }
             }
         }
@@ -397,8 +388,13 @@ __global__ void __launch_bounds__(NT, 1) wgemm_int_kernel(const IntGemmArgs g) {
                 const float c1 = acc[mt][nt][2 * half + 1];
                 if constexpr (MODE == Mode::Up) {
                     const float v = (c0 / (1.f + expf(-c0))) * c1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+                    g.out[static_cast<std::size_t>(pb + row) * Inter + (n0 + cl) / 2] =
+                        f2f16_clamped_bits(v);
+#else
                     g.out[static_cast<std::size_t>(pb + row) * Inter + (n0 + cl) / 2] =
                         f2bf_bits(v);
+#endif
                 } else {
                     const int dst = g.w.pair_dst[pb + row];
                     *reinterpret_cast<std::uint32_t*>(
@@ -430,14 +426,14 @@ void launch_wgemm_int(const IntGemmArgs& g, int grid, cudaStream_t stream) {
 }
 
 template <int Bits, int GroupSize>
-void dispatch_int_prefill(const __nv_bfloat16* x, int tm, int max_tiles, const IntExperts& e,
+void dispatch_int_prefill(const std::uint16_t* up_a, int tm, int max_tiles, const IntExperts& e,
                           const MoePrefillWorkspace& ws, std::int32_t tp, cudaStream_t stream) {
     IntGemmArgs up_args;
     up_args.lo4    = e.w13_lo4;
     up_args.hi1    = e.w13_hi1;
     up_args.scales = e.w13_scale;
     up_args.zps    = e.w13_zp;
-    up_args.a      = reinterpret_cast<const std::uint16_t*>(x);
+    up_args.a      = up_a;
     up_args.w      = ws;
     up_args.out    = reinterpret_cast<std::uint16_t*>(ws.act);
 
@@ -483,10 +479,10 @@ void dispatch_int_prefill(const __nv_bfloat16* x, int tm, int max_tiles, const I
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const ExpertWeights& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
-                 std::int32_t tp, float* y_partial_out) {
+                 std::int32_t tp, float* y_partial_out, __nv_bfloat16* y_partial_bf16) {
     if (experts.quant == ExpertQuant::Nvfp4) {
         moe_prefill(x, router_logits, router_ld, T, experts.nvfp4, y_shared, inj, X, ws, stream, tp,
-                    y_partial_out);
+                    y_partial_out, y_partial_bf16);
         return;
     }
     if (T <= 0) return;
@@ -494,20 +490,22 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     int tm = 32;
     const int max_tiles =
         detail::moe_prefill_route_stage(router_logits, router_ld, T, ws, stream, &tm);
+    const std::uint16_t* up_a = detail::moe_prefill_prepare_a(x, T, ws, stream);
     switch (experts.quant) {
     case ExpertQuant::Int4G64:
-        dispatch_int_prefill<4, 64>(x, tm, max_tiles, experts.intq, ws, tp, stream);
+        dispatch_int_prefill<4, 64>(up_a, tm, max_tiles, experts.intq, ws, tp, stream);
         break;
     case ExpertQuant::Int4G128:
-        dispatch_int_prefill<4, 128>(x, tm, max_tiles, experts.intq, ws, tp, stream);
+        dispatch_int_prefill<4, 128>(up_a, tm, max_tiles, experts.intq, ws, tp, stream);
         break;
     case ExpertQuant::Int5G128:
-        dispatch_int_prefill<5, 128>(x, tm, max_tiles, experts.intq, ws, tp, stream);
+        dispatch_int_prefill<5, 128>(up_a, tm, max_tiles, experts.intq, ws, tp, stream);
         break;
     default:
         throw std::invalid_argument("moe_prefill: unsupported ExpertQuant");
     }
-    detail::moe_prefill_combine_stage(T, y_shared, inj, X, ws, y_partial_out, stream);
+    detail::moe_prefill_combine_stage(T, y_shared, inj, X, ws, y_partial_out, stream,
+                                      y_partial_bf16);
 }
 
 }  // namespace qwengine::kernels

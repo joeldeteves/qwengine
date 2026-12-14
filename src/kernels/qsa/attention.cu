@@ -180,7 +180,7 @@ __device__ __forceinline__ KeyList make_key_list_tree(std::int32_t p0, int token
 // scale in kscale[] (applied to the FP32 scores). K8V4 V: E2M1 code * E4M3 group scale in FP16
 // (exact). K8V8 V: E4M3 codes in FP16 (exact) with the per-key scale in vscale[] (folded into
 // the probabilities). Ends with the data visible to the CTA.
-template <QsaKvFormat Format, int TP>
+template <QsaKvFormat Format, int TP, int Threads = kThreads>
 __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, const int* pos,
                                            const std::int32_t* pt_row,
                                            typename Elem<Format>::type* sk,
@@ -191,9 +191,10 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         const auto* k = static_cast<const __nv_bfloat16*>(cache.k);
         const auto* v = static_cast<const __nv_bfloat16*>(cache.v);
         constexpr int kParts = kD / 8;  // 16-byte parts per row
+        static_assert((kChunkKeys * kParts) % Threads == 0);
 #pragma unroll
-        for (int j = 0; j < kChunkKeys * kParts / kThreads; ++j) {
-            const int idx  = thread + j * kThreads;
+        for (int j = 0; j < kChunkKeys * kParts / Threads; ++j) {
+            const int idx  = thread + j * Threads;
             const int key  = idx / kParts;
             const int part = idx % kParts;
             const int p    = pos[key];
@@ -208,15 +209,14 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         cp_commit();
         cp_wait<0>();
     } else if constexpr (Format == QsaKvFormat::K8V8) {
-        constexpr int kParts = kD / 16;                         // 16 codes per part
-        constexpr int kLoads = kChunkKeys * kParts / kThreads;  // 4 per operand
+        constexpr int kParts = kD / 16;  // 16 codes per part
+        static_assert((kChunkKeys * kParts) % Threads == 0);
+        constexpr int kLoads = kChunkKeys * kParts / Threads;
         const std::uint8_t* planes_codes[2] = {static_cast<const std::uint8_t*>(cache.k),
                                         static_cast<const std::uint8_t*>(cache.v)};
         const __half* planes_scales[2] = {static_cast<const __half*>(cache.k_scale),
                                         static_cast<const __half*>(cache.v_scale)};
         int4 codes[2][kLoads];
-        // One warp loads the 32 per-key K and V row scales (eliminates 16x redundant scale loads
-        // and 8 scale registers per thread).
         if (thread < kChunkKeys) {
             const int p = pos[thread];
             if (p >= 0) {
@@ -234,7 +234,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         for (int operand = 0; operand < 2; ++operand) {
 #pragma unroll
             for (int j = 0; j < kLoads; ++j) {
-                const int idx  = thread + j * kThreads;
+                const int idx  = thread + j * Threads;
                 const int key  = idx / kParts;
                 const int part = idx % kParts;
                 const int p    = pos[key];
@@ -252,7 +252,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         for (int operand = 0; operand < 2; ++operand) {
 #pragma unroll
             for (int j = 0; j < kLoads; ++j) {
-                const int idx  = thread + j * kThreads;
+                const int idx  = thread + j * Threads;
                 const int key  = idx / kParts;
                 const int part = idx % kParts;
                 const auto* c2 = reinterpret_cast<const std::uint16_t*>(&codes[operand][j]);
@@ -274,8 +274,10 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         const auto* v_scales = static_cast<const std::uint8_t*>(cache.v_scale);
         constexpr int kKParts = kD / 16;  // 16 codes per part
         constexpr int kVParts = kD / 32;  // 32 codes (two groups) per part
-        constexpr int kKLoads = kChunkKeys * kKParts / kThreads;  // 8
-        constexpr int kVLoads = kChunkKeys * kVParts / kThreads;  // 4
+        static_assert((kChunkKeys * kKParts) % Threads == 0);
+        static_assert((kChunkKeys * kVParts) % Threads == 0);
+        constexpr int kKLoads = kChunkKeys * kKParts / Threads;
+        constexpr int kVLoads = kChunkKeys * kVParts / Threads;
         int4 kc[kKLoads];
         int4 vc[kVLoads];
         std::uint16_t vs[kVLoads];
@@ -291,7 +293,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         }
 #pragma unroll
         for (int j = 0; j < kKLoads; ++j) {
-            const int idx  = thread + j * kThreads;
+            const int idx  = thread + j * Threads;
             const int key  = idx / kKParts;
             const int part = idx % kKParts;
             const int p    = pos[key];
@@ -306,7 +308,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         }
 #pragma unroll
         for (int j = 0; j < kVLoads; ++j) {
-            const int idx  = thread + j * kThreads;
+            const int idx  = thread + j * Threads;
             const int key  = idx / kVParts;
             const int part = idx % kVParts;
             const int p    = pos[key];
@@ -324,7 +326,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         }
 #pragma unroll
         for (int j = 0; j < kKLoads; ++j) {
-            const int idx  = thread + j * kThreads;
+            const int idx  = thread + j * Threads;
             const int key  = idx / kKParts;
             const int part = idx % kKParts;
             const auto* codes = reinterpret_cast<const std::uint16_t*>(&kc[j]);
@@ -340,7 +342,7 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         }
 #pragma unroll
         for (int j = 0; j < kVLoads; ++j) {
-            const int idx  = thread + j * kThreads;
+            const int idx  = thread + j * Threads;
             const int key  = idx / kVParts;
             const int part = idx % kVParts;
             const auto* bytes = reinterpret_cast<const std::uint8_t*>(&vc[j]);
@@ -787,6 +789,490 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Multi-query (BQ=16) FlashAttention-2 prefill kernel (dense + windowed union-bitmask sparse).
+// Processes 4 query heads per CTA (2 CTAs per KV head) with 8 warps (2 warps/head) so sQ + sK
+// + sV + sP + 16 KB union per-query bitmask (~92 KB total) fits inside sm_86/sm_120's 100 KB
+// dynamic shared memory limit. Supports arbitrary context lengths via 32K-token windows.
+// ---------------------------------------------------------------------------------------------
+constexpr int kPQ           = 16;
+constexpr int kPHeads       = 4;
+constexpr int kPHeadGroups  = qsa::kGroup / kPHeads;  // 2
+constexpr int kPWarps       = 8;
+constexpr int kPThreads     = kPWarps * 32;           // 256
+constexpr int kWindowBlocks = 8192;                   // 32,768 tokens per sparse union window
+constexpr int kBlkBufCap    = kPThreads + 8;          // 264 (<=7 leftover + <=256 newly scanned)
+static_assert(qsa::kGroup % kPHeads == 0);
+static_assert(kWindowBlocks % 2 == 0);
+
+struct PrefillSmemLayout {
+    static constexpr int q           = 0;
+    static constexpr int k           = q + kPHeads * kPQ * kStride * 2;          // 33,792
+    static constexpr int v           = k + kChunkKeys * kStride * 2;             // 50,688
+    static constexpr int p           = v + kChunkKeys * kStride * 2;             // 67,584
+    static constexpr int m_half      = p + kPHeads * kPQ * kPStride * 2;         // 72,704
+    static constexpr int l_half      = m_half + kPHeads * 2 * kPQ * 4;           // 73,216
+    static constexpr int pos         = l_half + kPHeads * 2 * kPQ * 4;           // 73,728
+    static constexpr int qpos        = pos + kChunkKeys * 4;                     // 73,856
+    static constexpr int kscale      = qpos + kPQ * 4;                           // 73,920
+    static constexpr int vscale      = kscale + kChunkKeys * 4;                  // 74,048
+    static constexpr int chunk_qmask = vscale + kChunkKeys * 4;                  // 74,176
+    static constexpr int qmask       = chunk_qmask + 16;                         // 74,192
+    static constexpr int blk_buf     = qmask + kWindowBlocks * 2;                // 90,576
+    static constexpr int blk_qmask   = blk_buf + kBlkBufCap * 4;                 // 91,632
+    static constexpr int warp_cnt    = blk_qmask + kBlkBufCap * 2;               // 92,160
+    static constexpr int warp_off    = warp_cnt + kPWarps * 4;                   // 92,192
+    static constexpr int found       = warp_off + kPWarps * 4;                   // 92,224
+    static constexpr int bytes       = found + 16;                               // 92,240
+};
+static_assert(kPHeads * kPQ * kOStride * 4 <= PrefillSmemLayout::p,
+              "prefill epilogue output staging aliases sQ+sK+sV");
+static_assert(PrefillSmemLayout::bytes <= 98304, "prefill smem must fit 100 KB sm_86/sm_120 limit");
+static_assert(PrefillSmemLayout::q % 16 == 0 && PrefillSmemLayout::k % 16 == 0 &&
+              PrefillSmemLayout::v % 16 == 0 && PrefillSmemLayout::p % 16 == 0);
+
+template <QsaKvFormat Format, bool Sparse>
+__device__ __forceinline__ void prefill_step_chunk(
+    const typename Elem<Format>::type* __restrict__ sq,
+    const typename Elem<Format>::type* __restrict__ sk,
+    const typename Elem<Format>::type* __restrict__ sv,
+    typename Elem<Format>::type* __restrict__ sp, float* __restrict__ s_m_half,
+    float* __restrict__ s_l_half, const int* __restrict__ s_pos, const int* __restrict__ s_qpos,
+    const float* __restrict__ skscale, const float* __restrict__ svscale,
+    const std::uint16_t* __restrict__ s_chunk_qmask, float (&o_acc)[16][4], float& m_run0,
+    float& m_run1, float& l_run0, float& l_run1, float& u_run, int warp, int lane) {
+    using E = Elem<Format>;
+    using T = typename E::type;
+    const int qh = warp >> 1;
+    const int wp = warp & 1;
+    const int g  = lane >> 2;
+    const int c  = lane & 3;
+
+    // 1. S = Q[qh] @ K^T for this warp's 16 keys (two m16n8 tiles).
+    float s_acc[2][4] = {};
+    const T* sq_head  = sq + qh * (kPQ * kStride);
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+        unsigned qa[4];
+        const int q_row = lane & 15;
+        const int q_col = ks * 16 + (lane >> 4) * 8;
+        ldmatrix_x4(qa[0], qa[1], qa[2], qa[3], smem_addr(sq_head + q_row * kStride + q_col));
+
+        unsigned b0, b1, b2, b3;
+        const int k_row = wp * 16 + (lane >> 4) * 8 + (lane & 7);
+        const int k_col = ks * 16 + ((lane >> 3) & 1) * 8;
+        ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + k_row * kStride + k_col));
+
+        E::mma(s_acc[0], qa, b0, b1);
+        E::mma(s_acc[1], qa, b2, b3);
+    }
+
+    // 2. Causal (+ sparse per-query block mask) + scale, then half-row max across 4 lanes.
+    const int pq0 = s_qpos[g];
+    const int pq1 = s_qpos[g + 8];
+    float s0[4], s1[4];
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int col0 = wp * 16 + nt * 8 + 2 * c;
+        const int col1 = col0 + 1;
+        const int pk0  = s_pos[col0];
+        const int pk1  = s_pos[col1];
+        float sc0      = kScaleLog2;
+        float sc1      = kScaleLog2;
+        if constexpr (kRotated<Format>) {
+            sc0 *= skscale[col0];
+            sc1 *= skscale[col1];
+        }
+        bool m0 = true;
+        bool m1 = true;
+        if constexpr (Sparse) {
+            const unsigned qm = static_cast<unsigned>(s_chunk_qmask[col0 >> 2]);
+            m0                = ((qm >> g) & 1u) != 0u;
+            m1                = ((qm >> (g + 8)) & 1u) != 0u;
+        }
+        const bool v00 = (pk0 >= 0) && (pk0 <= pq0) && m0;
+        const bool v01 = (pk1 >= 0) && (pk1 <= pq0) && m0;
+        const bool v10 = (pk0 >= 0) && (pk0 <= pq1) && m1;
+        const bool v11 = (pk1 >= 0) && (pk1 <= pq1) && m1;
+        s0[2 * nt + 0] = v00 ? (s_acc[nt][0] * sc0) : -INFINITY;
+        s0[2 * nt + 1] = v01 ? (s_acc[nt][1] * sc1) : -INFINITY;
+        s1[2 * nt + 0] = v10 ? (s_acc[nt][2] * sc0) : -INFINITY;
+        s1[2 * nt + 1] = v11 ? (s_acc[nt][3] * sc1) : -INFINITY;
+    }
+
+    float mh0 = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s0[2], s0[3]));
+    float mh1 = fmaxf(fmaxf(s1[0], s1[1]), fmaxf(s1[2], s1[3]));
+    mh0       = fmaxf(mh0, __shfl_xor_sync(kFullWarpMask, mh0, 1));
+    mh0       = fmaxf(mh0, __shfl_xor_sync(kFullWarpMask, mh0, 2));
+    mh1       = fmaxf(mh1, __shfl_xor_sync(kFullWarpMask, mh1, 1));
+    mh1       = fmaxf(mh1, __shfl_xor_sync(kFullWarpMask, mh1, 2));
+    if (c == 0) {
+        s_m_half[(qh * 2 + wp) * kPQ + g]     = mh0;
+        s_m_half[(qh * 2 + wp) * kPQ + g + 8] = mh1;
+    }
+    __syncthreads();
+
+    // 3. Full-row online softmax update, optional K8V8 V-scale folding, and P pack to smem.
+    const float mc0 =
+        fmaxf(s_m_half[(qh * 2 + 0) * kPQ + g], s_m_half[(qh * 2 + 1) * kPQ + g]);
+    const float mc1 =
+        fmaxf(s_m_half[(qh * 2 + 0) * kPQ + g + 8], s_m_half[(qh * 2 + 1) * kPQ + g + 8]);
+    const bool has0    = (mc0 > -INFINITY);
+    const bool has1    = (mc1 > -INFINITY);
+    const float m_new0 = has0 ? fmaxf(m_run0, mc0) : m_run0;
+    const float m_new1 = has1 ? fmaxf(m_run1, mc1) : m_run1;
+    const float alpha0 = has0 ? ((m_run0 > -INFINITY) ? exp2f(m_run0 - m_new0) : 0.0f) : 1.0f;
+    const float alpha1 = has1 ? ((m_run1 > -INFINITY) ? exp2f(m_run1 - m_new1) : 0.0f) : 1.0f;
+
+    float p0[4], p1[4];
+    float sum0 = 0.0f, sum1 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        p0[i] = has0 ? exp2f(s0[i] - m_new0) : 0.0f;
+        p1[i] = has1 ? exp2f(s1[i] - m_new1) : 0.0f;
+        sum0 += p0[i];
+        sum1 += p1[i];
+    }
+    sum0 += __shfl_xor_sync(kFullWarpMask, sum0, 1);
+    sum0 += __shfl_xor_sync(kFullWarpMask, sum0, 2);
+    sum1 += __shfl_xor_sync(kFullWarpMask, sum1, 1);
+    sum1 += __shfl_xor_sync(kFullWarpMask, sum1, 2);
+    if (c == 0) {
+        s_l_half[(qh * 2 + wp) * kPQ + g]     = sum0;
+        s_l_half[(qh * 2 + wp) * kPQ + g + 8] = sum1;
+    }
+    m_run0 = m_new0;
+    m_run1 = m_new1;
+
+    float alpha_out0 = alpha0;
+    float alpha_out1 = alpha1;
+    if constexpr (Format == QsaKvFormat::K8V8) {
+        float u = warp_max(svscale[lane]);
+        if (u == 0.0f) u = u_run;
+        const float inv_u = 1.0f / u;
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int col0  = wp * 16 + nt * 8 + 2 * c;
+            const float vs0 = svscale[col0] * inv_u;
+            const float vs1 = svscale[col0 + 1] * inv_u;
+            p0[2 * nt + 0] *= vs0;
+            p0[2 * nt + 1] *= vs1;
+            p1[2 * nt + 0] *= vs0;
+            p1[2 * nt + 1] *= vs1;
+        }
+        const float ratio = u_run * inv_u;
+        alpha_out0        = alpha0 * ratio;
+        alpha_out1        = alpha1 * ratio;
+        u_run             = u;
+    }
+
+    T* sp_head = sp + qh * (kPQ * kPStride);
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int col = wp * 16 + nt * 8 + 2 * c;
+        store_vec(sp_head + g * kPStride + col, E::pack(p0[2 * nt + 0], p0[2 * nt + 1]));
+        store_vec(sp_head + (g + 8) * kPStride + col, E::pack(p1[2 * nt + 0], p1[2 * nt + 1]));
+    }
+    __syncthreads();
+
+    const float l_chunk0 =
+        s_l_half[(qh * 2 + 0) * kPQ + g] + s_l_half[(qh * 2 + 1) * kPQ + g];
+    const float l_chunk1 =
+        s_l_half[(qh * 2 + 0) * kPQ + g + 8] + s_l_half[(qh * 2 + 1) * kPQ + g + 8];
+    l_run0 = l_run0 * alpha0 + l_chunk0;
+    l_run1 = l_run1 * alpha1 + l_chunk1;
+
+    // 4. O = alpha_out * O + P @ V for this warp's 128 output dims.
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        o_acc[nt][0] *= alpha_out0;
+        o_acc[nt][1] *= alpha_out0;
+        o_acc[nt][2] *= alpha_out1;
+        o_acc[nt][3] *= alpha_out1;
+    }
+#pragma unroll
+    for (int kk = 0; kk < kChunkKeys / 16; ++kk) {
+        unsigned pa[4];
+        const int p_row = lane & 15;
+        const int p_col = kk * 16 + (lane >> 4) * 8;
+        ldmatrix_x4(pa[0], pa[1], pa[2], pa[3], smem_addr(sp_head + p_row * kPStride + p_col));
+#pragma unroll
+        for (int np = 0; np < 8; ++np) {
+            const int key = kk * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
+            const int dim = wp * 128 + np * 16 + ((lane >> 4) << 3);
+            unsigned b0, b1, b2, b3;
+            ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + key * kStride + dim));
+            E::mma(o_acc[2 * np], pa, b0, b1);
+            E::mma(o_acc[2 * np + 1], pa, b2, b3);
+        }
+    }
+}
+
+template <QsaKvFormat Format, int TP>
+__global__ __launch_bounds__(kPThreads, 1) void qsa_prefill_bq16_kernel(
+    KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
+    const std::int32_t* __restrict__ counts, std::int32_t tokens, __nv_bfloat16* __restrict__ out,
+    PageTableView pt) {
+    using G = qsa::KvGeometry<TP>;
+    using E = Elem<Format>;
+    using T = typename E::type;
+    extern __shared__ __align__(16) std::uint8_t smem[];
+    T* sq                      = reinterpret_cast<T*>(smem + PrefillSmemLayout::q);
+    T* sk                      = reinterpret_cast<T*>(smem + PrefillSmemLayout::k);
+    T* sv                      = reinterpret_cast<T*>(smem + PrefillSmemLayout::v);
+    T* sp                      = reinterpret_cast<T*>(smem + PrefillSmemLayout::p);
+    float* s_m_half            = reinterpret_cast<float*>(smem + PrefillSmemLayout::m_half);
+    float* s_l_half            = reinterpret_cast<float*>(smem + PrefillSmemLayout::l_half);
+    int* s_pos                 = reinterpret_cast<int*>(smem + PrefillSmemLayout::pos);
+    int* s_qpos                = reinterpret_cast<int*>(smem + PrefillSmemLayout::qpos);
+    float* skscale             = reinterpret_cast<float*>(smem + PrefillSmemLayout::kscale);
+    float* svscale             = reinterpret_cast<float*>(smem + PrefillSmemLayout::vscale);
+    std::uint16_t* s_chk_qmask = reinterpret_cast<std::uint16_t*>(smem + PrefillSmemLayout::chunk_qmask);
+    std::uint32_t* s_qmask32   = reinterpret_cast<std::uint32_t*>(smem + PrefillSmemLayout::qmask);
+    int* s_blk_buf             = reinterpret_cast<int*>(smem + PrefillSmemLayout::blk_buf);
+    std::uint16_t* s_blk_qmask = reinterpret_cast<std::uint16_t*>(smem + PrefillSmemLayout::blk_qmask);
+    int* s_warp_cnt            = reinterpret_cast<int*>(smem + PrefillSmemLayout::warp_cnt);
+    int* s_warp_off            = reinterpret_cast<int*>(smem + PrefillSmemLayout::warp_off);
+    int* s_found               = reinterpret_cast<int*>(smem + PrefillSmemLayout::found);
+
+    pdl_trigger();
+    pdl_wait();
+    q        = pdl_coherent(q);
+    qkv      = pdl_coherent(qkv);
+    selected = pdl_coherent(selected);
+    counts   = pdl_coherent(counts);
+
+    const int thread  = static_cast<int>(threadIdx.x);
+    const int warp    = thread >> 5;
+    const int lane    = thread & 31;
+    const int q_tile  = static_cast<int>(blockIdx.x);
+    const int hg      = static_cast<int>(blockIdx.y);
+    const int kv_head = static_cast<int>(blockIdx.z);
+    const int t0      = q_tile * kPQ;
+    const int nq      = min(kPQ, tokens - t0);
+    const int h_base  = kv_head * qsa::kGroup + hg * kPHeads;
+
+    const std::int32_t* pt_row = paged_kv_slot_row(pt, 0);
+
+    if (thread < kPQ) {
+        s_qpos[thread] = (thread < nq) ? positions[t0 + thread] : -1;
+    }
+
+    // Load 4 query heads x 16 query tokens into sQ (with Hadamard rotation for K8V8).
+    for (int row = warp; row < kPHeads * kPQ; row += kPWarps) {
+        const int qh = row / kPQ;
+        const int qt = row % kPQ;
+        float values[8];
+        if (qt < nq) {
+            const __nv_bfloat16* src =
+                q + (static_cast<std::int64_t>(t0 + qt) * G::Heads + h_base + qh) * kD;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = __bfloat162float(src[lane + 32 * r]);
+            if constexpr (kRotated<Format>) normalized_hadamard_d256_inplace(values, lane);
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = 0.0f;
+        }
+        T* dst = sq + row * kStride;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) dst[lane + 32 * r] = E::from_float(values[r]);
+    }
+    __syncthreads();
+
+    int p_max = s_qpos[0];
+#pragma unroll
+    for (int i = 1; i < kPQ; ++i) {
+        if (s_qpos[i] > p_max) p_max = s_qpos[i];
+    }
+
+    float o_acc[16][4] = {};
+    float m_run0 = -INFINITY, m_run1 = -INFINITY;
+    float l_run0 = 0.0f, l_run1 = 0.0f;
+    float u_run  = 1.0f;
+
+    const bool cta_dense = ((p_max + 1) / qsa::kBlock) <= qsa::kTopBlocks;
+    if (cta_dense) {
+        const int total_keys = p_max + 1;
+        const int num_chunks = (total_keys + kChunkKeys - 1) / kChunkKeys;
+        for (int chunk = 0; chunk < num_chunks; ++chunk) {
+            const int key_base = chunk * kChunkKeys;
+            __syncthreads();
+            if (thread < kChunkKeys) {
+                const int p   = key_base + thread;
+                s_pos[thread] = (p <= p_max) ? p : -1;
+            }
+            __syncthreads();
+            load_chunk<Format, TP, kPThreads>(cache, kv_head, s_pos, pt_row, sk, sv, skscale,
+                                              svscale, thread);
+            prefill_step_chunk<Format, false>(sq, sk, sv, sp, s_m_half, s_l_half, s_pos, s_qpos,
+                                              skscale, svscale, s_chk_qmask, o_acc, m_run0, m_run1,
+                                              l_run0, l_run1, u_run, warp, lane);
+        }
+    } else {
+        const int max_block = p_max / qsa::kBlock;
+        for (int win_start = 0; win_start <= max_block; win_start += kWindowBlocks) {
+            const int win_len = min(kWindowBlocks, max_block + 1 - win_start);
+            const int win_end = win_start + win_len;
+            const int words   = (win_len + 1) >> 1;
+
+            __syncthreads();
+            for (int i = thread; i < words; i += kPThreads) s_qmask32[i] = 0u;
+            __syncthreads();
+
+            // Build per-block 16-bit query mask (16 threads per query -> coalesced selection reads).
+            const int mq  = thread >> 4;
+            const int sub = thread & 15;
+            if (mq < nq) {
+                const int pq       = s_qpos[mq];
+                const int nb       = (pq + 1) / qsa::kBlock;
+                const unsigned bit = 1u << mq;
+                if (nb <= qsa::kTopBlocks) {
+                    // Dense query inside a boundary CTA straddling p=2050.
+                    const int b_lo = max(0, win_start);
+                    const int b_hi = min(nb, win_end);
+                    for (int b = b_lo + sub; b < b_hi; b += 16) {
+                        const int rel = b - win_start;
+                        atomicOr(&s_qmask32[rel >> 1], bit << ((rel & 1) * 16));
+                    }
+                } else {
+                    const int cnt = counts[t0 + mq];
+                    const std::int32_t* sel_row =
+                        selected + static_cast<std::int64_t>(t0 + mq) * qsa::kTopBlocks;
+                    for (int i = sub; i < cnt; i += 16) {
+                        const int b = sel_row[i];
+                        if (b >= win_start && b < win_end) {
+                            const int rel = b - win_start;
+                            atomicOr(&s_qmask32[rel >> 1], bit << ((rel & 1) * 16));
+                        }
+                    }
+                }
+                if (sub == 0 && (pq & 3) != 3 && nb >= win_start && nb < win_end) {
+                    const int rel = nb - win_start;
+                    atomicOr(&s_qmask32[rel >> 1], bit << ((rel & 1) * 16));
+                }
+            }
+            __syncthreads();
+
+            int buf_count = 0;
+            for (int scan = 0; scan < win_len; scan += kPThreads) {
+                const int rel          = scan + thread;
+                const std::uint16_t qm =
+                    (rel < win_len)
+                        ? static_cast<std::uint16_t>((s_qmask32[rel >> 1] >> ((rel & 1) * 16)) & 0xffffu)
+                        : static_cast<std::uint16_t>(0);
+                const bool active      = (qm != 0);
+                const unsigned ballot  = __ballot_sync(kFullWarpMask, active);
+                const int wcnt         = __popc(ballot);
+                const int woff         = __popc(ballot & ((1u << lane) - 1u));
+                if (lane == 0) s_warp_cnt[warp] = wcnt;
+                __syncthreads();
+                if (warp == 0) {
+                    const int v = (lane < kPWarps) ? s_warp_cnt[lane] : 0;
+                    int inc     = v;
+                    int t1      = __shfl_up_sync(kFullWarpMask, inc, 1);
+                    if (lane >= 1) inc += t1;
+                    int t2      = __shfl_up_sync(kFullWarpMask, inc, 2);
+                    if (lane >= 2) inc += t2;
+                    int t4      = __shfl_up_sync(kFullWarpMask, inc, 4);
+                    if (lane >= 4) inc += t4;
+                    if (lane < kPWarps) s_warp_off[lane] = inc - v;
+                    if (lane == kPWarps - 1) *s_found = inc;
+                }
+                __syncthreads();
+                if (active) {
+                    const int dst    = buf_count + s_warp_off[warp] + woff;
+                    s_blk_buf[dst]   = win_start + rel;
+                    s_blk_qmask[dst] = qm;
+                }
+                buf_count += *s_found;
+                __syncthreads();
+
+                int consumed = 0;
+                while (buf_count - consumed >= 8) {
+                    __syncthreads();
+                    if (thread < kChunkKeys) {
+                        const int b   = s_blk_buf[consumed + (thread >> 2)];
+                        const int p   = b * qsa::kBlock + (thread & 3);
+                        s_pos[thread] = (p <= p_max) ? p : -1;
+                    }
+                    if (thread < 8) {
+                        s_chk_qmask[thread] = s_blk_qmask[consumed + thread];
+                    }
+                    __syncthreads();
+                    load_chunk<Format, TP, kPThreads>(cache, kv_head, s_pos, pt_row, sk, sv,
+                                                      skscale, svscale, thread);
+                    prefill_step_chunk<Format, true>(sq, sk, sv, sp, s_m_half, s_l_half, s_pos,
+                                                     s_qpos, skscale, svscale, s_chk_qmask, o_acc,
+                                                     m_run0, m_run1, l_run0, l_run1, u_run, warp,
+                                                     lane);
+                    consumed += 8;
+                }
+                const int rem = buf_count - consumed;
+                if (consumed > 0 && rem > 0) {
+                    __syncthreads();
+                    if (thread < rem) {
+                        s_blk_buf[thread]   = s_blk_buf[consumed + thread];
+                        s_blk_qmask[thread] = s_blk_qmask[consumed + thread];
+                    }
+                    __syncthreads();
+                }
+                buf_count = rem;
+            }
+            if (buf_count > 0) {
+                __syncthreads();
+                if (thread < kChunkKeys) {
+                    const int bi = thread >> 2;
+                    if (bi < buf_count) {
+                        const int p   = s_blk_buf[bi] * qsa::kBlock + (thread & 3);
+                        s_pos[thread] = (p <= p_max) ? p : -1;
+                    } else {
+                        s_pos[thread] = -1;
+                    }
+                }
+                if (thread < 8) {
+                    s_chk_qmask[thread] = (thread < buf_count) ? s_blk_qmask[thread] : 0;
+                }
+                __syncthreads();
+                load_chunk<Format, TP, kPThreads>(cache, kv_head, s_pos, pt_row, sk, sv, skscale,
+                                                  svscale, thread);
+                prefill_step_chunk<Format, true>(sq, sk, sv, sp, s_m_half, s_l_half, s_pos, s_qpos,
+                                                 skscale, svscale, s_chk_qmask, o_acc, m_run0,
+                                                 m_run1, l_run0, l_run1, u_run, warp, lane);
+            }
+        }
+    }
+
+    // Epilogue: normalize O into smem (aliasing sQ+sK+sV), inverse Hadamard (K8V8), gate, BF16 store.
+    __syncthreads();
+    float* so        = reinterpret_cast<float*>(smem);
+    const int qh     = warp >> 1;
+    const int wp     = warp & 1;
+    const int g      = lane >> 2;
+    const int c      = lane & 3;
+    const float u_sc = (Format == QsaKvFormat::K8V8) ? u_run : 1.0f;
+    const float inv0 = (l_run0 > 0.0f) ? (u_sc / l_run0) : 0.0f;
+    const float inv1 = (l_run1 > 0.0f) ? (u_sc / l_run1) : 0.0f;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const int dim = wp * 128 + nt * 8 + 2 * c;
+        store_vec(so + (qh * kPQ + g) * kOStride + dim,
+                  make_float2(o_acc[nt][0] * inv0, o_acc[nt][1] * inv0));
+        store_vec(so + (qh * kPQ + g + 8) * kOStride + dim,
+                  make_float2(o_acc[nt][2] * inv1, o_acc[nt][3] * inv1));
+    }
+    __syncthreads();
+    const int total_out_rows = kPHeads * nq;
+    for (int r_idx = warp; r_idx < total_out_rows; r_idx += kPWarps) {
+        const int oh = r_idx / nq;
+        const int qt = r_idx % nq;
+        float values[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) values[r] = so[(oh * kPQ + qt) * kOStride + lane + 32 * r];
+        store_output_row<Format, TP>(values, t0 + qt, h_base + oh, qkv, out, lane);
+    }
+}
+
 std::atomic<bool> g_attention_attributes_set[16]{};
 
 void ensure_attention_attributes() {
@@ -813,6 +1299,16 @@ void ensure_attention_attributes() {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         SharedLayout::bytes));
     }
+    const void* prefill_kernels[] = {
+        reinterpret_cast<const void*>(qsa_prefill_bq16_kernel<QsaKvFormat::BF16, 1>),
+        reinterpret_cast<const void*>(qsa_prefill_bq16_kernel<QsaKvFormat::K8V8, 1>),
+        reinterpret_cast<const void*>(qsa_prefill_bq16_kernel<QsaKvFormat::BF16, 2>),
+        reinterpret_cast<const void*>(qsa_prefill_bq16_kernel<QsaKvFormat::K8V8, 2>),
+    };
+    for (const void* kernel : prefill_kernels) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        PrefillSmemLayout::bytes));
+    }
     if (dev >= 0 && dev < 16) {
         g_attention_attributes_set[dev].store(true, std::memory_order_release);
     }
@@ -825,6 +1321,18 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
             cudaStream_t stream, PageTableView pt, const TreeSpecDev* tree) {
     using G = qsa::KvGeometry<TP>;
     const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
+    if constexpr (Format == QsaKvFormat::BF16 || Format == QsaKvFormat::K8V8) {
+        if (splits == 1 && tokens > kSplitTokenLimit && tree == nullptr && pt.slot_ids == nullptr) {
+            const unsigned q_tiles = static_cast<unsigned>((tokens + kPQ - 1) / kPQ);
+            const dim3 grid(q_tiles, static_cast<unsigned>(kPHeadGroups),
+                            static_cast<unsigned>(G::KVHeads));
+            CUDA_CHECK(pdl_launch(qsa_prefill_bq16_kernel<Format, TP>, grid, dim3(kPThreads),
+                                  PrefillSmemLayout::bytes, stream, planes, q, qkv, positions,
+                                  selected, counts, tokens, out, pt));
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     const dim3 grid(static_cast<unsigned>(splits), G::KVHeads, static_cast<unsigned>(tokens));
     if (splits > 1) {
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, true, TP>, grid, dim3(kThreads),
