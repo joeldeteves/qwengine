@@ -6,6 +6,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
+#include "kernels/hccascade/hccascade.h"
 #include "kernels/loop4hc/loop4hc.h"
 #include "kernels/mtp/mtp.h"
 #include "kernels/ple/ple.h"
@@ -435,6 +436,11 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         target_X = ws.X_mtp;
     }
     dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
+    if (!mtp && io.hccascade_active && ctx_.hccascade && ctx_.hccascade->has_router_refiner(l)) {
+        const auto& rr = ctx_.hccascade->router_refiner(l);
+        k::hccascade_router_refine(ws.Xn, rr.down_proj, rr.up_proj, T, rr.rank, rr.max_logit_delta,
+                                   ws.router, dims::kRouterRows, s);
+    }
     if (io.pass == Pass::Prefill) {
         dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
         dense(ws.shared_h, T, w.shared_down,
@@ -490,6 +496,51 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
             ctx_.ablation->w_mlp + l, T, s,
             ctx_.ablation->dir2_mlp ? ctx_.ablation->dir2_mlp + std::size_t(l) * dims::kHidden : nullptr,
             ctx_.ablation->w2_mlp ? ctx_.ablation->w2_mlp + l : nullptr);
+    }
+    if (!mtp && io.hccascade_active && ctx_.hccascade_hop2_enabled && ctx_.hccascade &&
+        ctx_.hccascade->has_hop2(l)) {
+        const auto& h2 = ctx_.hccascade->hop2(l);
+        k::hccascade_hop2_prep(X, h2.u_gate_w, h2.u_gate_b, h2.query_down, h2.query_up_t, T,
+                               h2.query_rank, ctx_.hccascade_u_thresh, ws.hc_u, ws.hc_active_count,
+                               ws.hc_unit, ws.hc_q_base, ws.hc_mid, ws.hc_q, s);
+        if (io.pass == Pass::Prefill) {
+            dense(ws.hc_q, T, w.router, k::linear_store_f32(ws.router), s);
+            k::hccascade_hop2_router_delta_add(ws.hc_q, h2.delta_down, h2.delta_up, T,
+                                               h2.delta_rank, h2.max_logit_delta, ws.router,
+                                               dims::kRouterRows, s);
+            float* partial =
+                (tp == 2) ? ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/1) : ws.hc_y;
+            k::moe_prefill(ws.hc_q, ws.router, dims::kRouterRows, T, exp, /*y_shared=*/nullptr,
+                           /*inj=*/nullptr, /*X=*/nullptr, ws.moe_prefill, s, tp, partial);
+            if (tp == 2) {
+                ctx_.comm->allreduce_sum_f32(ctx_.tp_rank, /*slot=*/1, T, ws.hc_y, s);
+            }
+            k::hccascade_hop2_inject(ws.hc_y, ws.hc_u, /*active_count=*/nullptr, h2.out_down,
+                                     h2.out_up_t, h2.g_hop2_eff, h2.lane0, h2.lane1, T, h2.out_rank,
+                                     ctx_.hccascade_u_thresh, X, s);
+        } else {
+            k::hccascade_hop2_route_decode(ws.hc_q, w.router.data, h2.delta_down, h2.delta_up,
+                                           ws.hc_u, ws.hc_active_count, T, h2.delta_rank,
+                                           h2.max_logit_delta, ctx_.hccascade_u_thresh,
+                                           ws.moe_decode.idx, ws.moe_decode.wts, s);
+            k::moe_up_decode(ws.hc_q, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/false,
+                             s, tp, ws.hc_active_count);
+            if (tp == 2) {
+                float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/1);
+                k::moe_down_partial_decode_f32(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                               ws.moe_decode.wts, exp, /*y_shared=*/nullptr,
+                                               partial, /*pdl=*/false, s, tp, ws.hc_active_count);
+                ctx_.comm->allreduce_sum_f32(ctx_.tp_rank, /*slot=*/1, T, ws.hc_y, s,
+                                             ws.hc_active_count);
+            } else {
+                k::moe_down_partial_decode_f32(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                               ws.moe_decode.wts, exp, /*y_shared=*/nullptr,
+                                               ws.hc_y, /*pdl=*/false, s, 1, ws.hc_active_count);
+            }
+            k::hccascade_hop2_inject(ws.hc_y, ws.hc_u, ws.hc_active_count, h2.out_down, h2.out_up_t,
+                                     h2.g_hop2_eff, h2.lane0, h2.lane1, T, h2.out_rank,
+                                     ctx_.hccascade_u_thresh, X, s);
+        }
     }
 }
 

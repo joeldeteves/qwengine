@@ -13,6 +13,7 @@
 #include "model/config.h"
 #include "model/dflash_weights.h"
 #include "model/forward.h"
+#include "model/hccascade_weights.h"
 #include "model/loop4hc_weights.h"
 #include "model/state.h"
 #include "model/vision_encoder.h"
@@ -64,6 +65,13 @@ struct RuntimeOptions {
     bool loop4hc_thinking_only       = false;
     bool loop4hc_dflash_tap_pass0    = false;
     float loop4hc_cd_omega           = 0.0f;
+    // Adaptive HC-Cascade v4.0 single-pass sidecar (empty sidecar => disabled).
+    std::string hccascade_sidecar;
+    float hccascade_coda_scale       = 1.0f;
+    float hccascade_hop2_scale       = 1.0f;
+    float hccascade_u_thresh         = 0.0f;
+    bool hccascade_no_hop2           = false;
+    bool hccascade_all_tokens        = false;
     bool tp2_ar_bf16                 = false;
 };
 
@@ -118,6 +126,10 @@ public:
     }
     [[nodiscard]] const Loop4HCWeights& loop4hc_weights(int rank = 0) const noexcept {
         return loop4hc_weights_[std::size_t(rank)];
+    }
+    [[nodiscard]] bool has_hccascade() const noexcept { return hccascade_weights_[0].loaded(); }
+    [[nodiscard]] const HCCascadeWeights& hccascade_weights(int rank = 0) const noexcept {
+        return hccascade_weights_[std::size_t(rank)];
     }
     [[nodiscard]] bool has_vision() const noexcept { return vision_encoder_ != nullptr; }
     [[nodiscard]] VisionEncoder* vision_encoder() const noexcept { return vision_encoder_.get(); }
@@ -240,6 +252,7 @@ private:
     std::array<DFlashWeights, 2> dflash_weights_{};
     std::array<Loop4HCWeights, 2> loop4hc_weights_{};
     std::array<cublasHandle_t, 2> loop4hc_cublas_{nullptr, nullptr};
+    std::array<HCCascadeWeights, 2> hccascade_weights_{};
     VisionWeights vision_weights_;
     std::unique_ptr<VisionEncoder> vision_encoder_;
     int vision_rank_   = 0;

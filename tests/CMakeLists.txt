@@ -96,6 +96,15 @@ target_link_libraries(test_loop4hc PRIVATE
   CUDA::cublas)
 add_test(NAME loop4hc COMMAND test_loop4hc)
 
+add_executable(test_hccascade test_hccascade.cu)
+qwengine_internal_includes(test_hccascade)
+target_link_libraries(test_hccascade PRIVATE
+  qwengine_model
+  qwengine_kernels_hccascade
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME hccascade COMMAND test_hccascade)
+
 add_executable(test_tree_mtp test_tree_mtp.cu)
 qwengine_internal_includes(test_tree_mtp)
 target_link_libraries(test_tree_mtp PRIVATE

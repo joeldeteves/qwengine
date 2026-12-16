@@ -59,8 +59,11 @@ public:
 
     // Fused one-shot P2P AllReduce writing into a contiguous FP32 [T][kHidden] output buffer
     // (used when ablation or custom epilogue needs the reduced delta before adding into X).
+    // When `active_count` is non-null and `*active_count == 0` (must be bit-identical on both
+    // ranks), the kernel early-exits before touching P2P flags or sequence counters.
     void allreduce_sum_f32(int rank, int slot, std::int32_t T, float* out,
-                           cudaStream_t stream) const;
+                           cudaStream_t stream,
+                           const std::int32_t* active_count = nullptr) const;
     void allreduce_sum_bf16(int rank, int slot, std::int32_t T, __nv_bfloat16* out,
                             cudaStream_t stream) const;
 

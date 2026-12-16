@@ -141,6 +141,21 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         if (tap == "final") options.loop4hc_dflash_tap_pass0 = false;
         else if (tap == "pass0") options.loop4hc_dflash_tap_pass0 = true;
         else throw std::invalid_argument("--loop4hc-dflash-tap expects 'final' or 'pass0'");
+    } else if (arg == "--hccascade-sidecar") {
+        options.hccascade_sidecar = value("--hccascade-sidecar");
+    } else if (arg == "--hccascade-coda-scale") {
+        options.hccascade_coda_scale =
+            parse_float_in(value("--hccascade-coda-scale"), "hccascade-coda-scale", 0.0F, 4.0F);
+    } else if (arg == "--hccascade-hop2-scale") {
+        options.hccascade_hop2_scale =
+            parse_float_in(value("--hccascade-hop2-scale"), "hccascade-hop2-scale", 0.0F, 4.0F);
+    } else if (arg == "--hccascade-u-thresh") {
+        options.hccascade_u_thresh =
+            parse_float_in(value("--hccascade-u-thresh"), "hccascade-u-thresh", 0.0F, 1.0F);
+    } else if (arg == "--hccascade-no-hop2") {
+        options.hccascade_no_hop2 = true;
+    } else if (arg == "--hccascade-all-tokens") {
+        options.hccascade_all_tokens = true;
     } else if (arg == "--tp2-ar") {
         const std::string_view ar(value("--tp2-ar"));
         if (ar == "fp32") options.tp2_ar_bf16 = false;
@@ -294,6 +309,12 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.loop4hc_cd_omega < -1.0F || options.loop4hc_cd_omega > 1.0F) {
         throw std::invalid_argument("--loop4hc-cd-omega must be in [-1.0,1.0]");
     }
+    if (!options.hccascade_sidecar.empty() && !options.loop4hc_sidecar.empty()) {
+        throw std::invalid_argument("--hccascade-sidecar and --loop4hc-sidecar are mutually exclusive");
+    }
+    if (options.hccascade_u_thresh < 0.0F || options.hccascade_u_thresh > 1.0F) {
+        throw std::invalid_argument("--hccascade-u-thresh must be in [0.0,1.0]");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -312,6 +333,12 @@ std::string engine_flags_usage() {
        "  --loop4hc-thinking-only   run N passes inside <think>...</think> and 1 pass after </think>\n"
            "  --loop4hc-cd-omega F      LoopCD-Hidden extrapolation omega in [-1.0, 1.0] (default 0.0)\n"
            "  --loop4hc-dflash-tap M    DFlash2 core tap source: final|pass0 (default final)\n"
+           "  --hccascade-sidecar PATH  HC-Cascade v4.0 single-pass sidecar (file, dir, or 'auto')\n"
+           "  --hccascade-coda-scale F  scale Coda router refiners (L28..39), default 1.0\n"
+           "  --hccascade-hop2-scale F  scale Hop-2 injection gain, default 1.0\n"
+           "  --hccascade-u-thresh F    skip Hop-2 MoE on tokens with u_t < F, 0.0..1.0 (default 0.0)\n"
+           "  --hccascade-no-hop2       disable Hop-2 MoE (keep 28-layer router refiner only)\n"
+           "  --hccascade-all-tokens    run HC-Cascade on prefill & answer tokens too (default: <think> only)\n"
            "  --tp2-ar fp32|bf16        TP=2 decode/verify AllReduce wire precision (default fp32)\n"
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --parallel N              concurrent sequence slots, 1..8 (default 1)\n"

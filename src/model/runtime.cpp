@@ -220,6 +220,28 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             }
         }
 
+        bool has_hccascade = false;
+        if (!options_.hccascade_sidecar.empty()) {
+            if (has_loop4hc) {
+                throw StartupError(
+                    "HC-Cascade v4.0 (--hccascade-sidecar) and Loop4-HC (--loop4hc-sidecar) are "
+                    "mutually exclusive");
+            }
+            const auto hc_path = HCCascadeWeights::resolve_sidecar_path(options_.hccascade_sidecar,
+                                                                        options_.model_dir);
+            if (!hc_path.empty()) {
+                for (int r = 0; r < tp_size_; ++r) {
+                    const int dev = devices_[std::size_t(r)];
+                    CUDA_CHECK(cudaSetDevice(dev));
+                    hccascade_weights_[std::size_t(r)] = HCCascadeWeights::load(
+                        hc_path, options_.hccascade_coda_scale, options_.hccascade_hop2_scale, dev,
+                        stream_[std::size_t(r)]);
+                }
+                CUDA_CHECK(cudaSetDevice(devices_[0]));
+                has_hccascade = true;
+            }
+        }
+
         const int32_t eos =
             config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
         ple_store_ = std::make_unique<io::PleStore>(sf, eos);
@@ -256,6 +278,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 const auto& l4cfg       = loop4hc_weights_[0].config();
                 wsopt.loop4hc_max_rank  = std::max(l4cfg.entry_rank, l4cfg.mixer_rank);
                 wsopt.loop4hc_query_dim = l4cfg.query_dim;
+            }
+            if (has_hccascade) {
+                wsopt.has_hccascade        = true;
+                wsopt.hccascade_all_tokens = options_.hccascade_all_tokens;
+                wsopt.hccascade_query_rank = hccascade_weights_[0].config().hop2_query_rank;
             }
             workspace_[std::size_t(r)] = std::make_unique<WorkspaceBuffer>(wsopt);
 
@@ -297,6 +324,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ctx.loop4hc_prompt_split     = has_loop4hc() && options_.loop4hc_prompt_split;
         ctx.loop4hc_dflash_tap_pass0 = has_loop4hc() && options_.loop4hc_dflash_tap_pass0;
         ctx.loop4hc_cd_omega         = has_loop4hc() ? options_.loop4hc_cd_omega : 0.0f;
+        ctx.hccascade                = has_hccascade() ? &hccascade_weights_[std::size_t(r)] : nullptr;
+        ctx.hccascade_u_thresh       = has_hccascade() ? options_.hccascade_u_thresh : 0.0f;
+        ctx.hccascade_hop2_enabled   = has_hccascade() && !options_.hccascade_no_hop2;
         ctx.tp2_ar_bf16              = options_.tp2_ar_bf16;
         ctx.loop4hc_cublas       = loop4hc_cublas_[std::size_t(r)];
         ctx.comm                 = comm_.get();
@@ -620,6 +650,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
                 io[std::size_t(r)].vis_embeds = w.vis_embeds;
             }
         }
+        io[std::size_t(r)].hccascade_active = has_hccascade() && options_.hccascade_all_tokens;
         forward_[std::size_t(r)]->embed(io[std::size_t(r)], stream_[std::size_t(r)]);
     }
     if (hooks && hooks->after_layer) {
@@ -829,6 +860,21 @@ std::string ModelRuntime::summary() const {
         o << " " << double(loop4hc_weights_[0].vram_bytes()) / double(1ull << 20) << " MiB"
           << " (gdn=" << state_[0]->num_gdn_layers()
           << ", qsa=" << state_[0]->num_main_qsa_caches() << ")";
+    }
+    if (has_hccascade()) {
+        o << ", hccascade-v4.0"
+          << (options_.hccascade_no_hop2 ? " (router-only)" : " (router+hop2)")
+          << (options_.hccascade_all_tokens ? " (all-tokens)" : " (thinking-only)");
+        if (options_.hccascade_coda_scale != 1.0f) {
+            o << " coda=" << options_.hccascade_coda_scale;
+        }
+        if (options_.hccascade_hop2_scale != 1.0f) {
+            o << " hop2=" << options_.hccascade_hop2_scale;
+        }
+        if (options_.hccascade_u_thresh > 0.0f) {
+            o << " u_thresh=" << options_.hccascade_u_thresh;
+        }
+        o << " " << double(hccascade_weights_[0].vram_bytes()) / double(1ull << 20) << " MiB";
     }
     if (vision_weights_.loaded()) {
         o << ", vision " << double(vision_weights_.vram_bytes()) / kGiB << " GiB (gpu "

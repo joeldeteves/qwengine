@@ -436,7 +436,8 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
     io.page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr, &in_dev_[0]->slot,
                           st.num_pages()};
     io.rope.rope_delta = &in_dev_[0]->rope_delta;
-    io.loop_passes     = loop4hc_active ? 0 : 1;
+    io.loop_passes      = loop4hc_active ? 0 : 1;
+    io.hccascade_active = rt_.has_hccascade() && loop4hc_active;
     io.tree            = (mtp_tree_ && T > 1) ? &in_dev_[0]->tree : nullptr;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
@@ -602,7 +603,8 @@ void StepRunner::enqueue_step_rank1(int32_t T, cudaStream_t s, bool draft, bool 
     io.page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr, &in_dev_[1]->slot,
                           st.num_pages()};
     io.rope.rope_delta = &in_dev_[1]->rope_delta;
-    io.loop_passes     = loop4hc_active ? 0 : 1;
+    io.loop_passes      = loop4hc_active ? 0 : 1;
+    io.hccascade_active = rt_.has_hccascade() && loop4hc_active;
     io.tree            = (mtp_tree_ && T > 1) ? &in_dev_[1]->tree : nullptr;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
@@ -703,7 +705,8 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy,
         io[std::size_t(r)].page_table      = {rt_.paged_mode() ? st.page_table_base() : nullptr, nullptr,
                                               &in_dev_[std::size_t(r)]->slot, st.num_pages()};
         io[std::size_t(r)].rope.rope_delta = &in_dev_[std::size_t(r)]->rope_delta;
-        io[std::size_t(r)].loop_passes     = loop4hc_active ? 0 : 1;
+        io[std::size_t(r)].loop_passes      = loop4hc_active ? 0 : 1;
+        io[std::size_t(r)].hccascade_active = rt_.has_hccascade() && loop4hc_active;
         io[std::size_t(r)].tree            = (mtp_tree_ && T > 1) ? &in_dev_[std::size_t(r)]->tree : nullptr;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
@@ -929,6 +932,7 @@ void StepRunner::enqueue_batched_rank0(int32_t B, cudaStream_t s, bool loop4hc_a
                            batched_in_dev_[0]->slot_ids, nullptr, st.num_pages()};
     io.rope.rope_deltas = batched_in_dev_[0]->rope_deltas;
     io.loop_passes      = loop4hc_active ? 0 : 1;
+    io.hccascade_active = rt_.has_hccascade() && loop4hc_active;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(0).mixer(), ws.X, B, ws.mix, s);
@@ -975,6 +979,7 @@ void StepRunner::enqueue_batched_rank1(int32_t B, cudaStream_t s, bool loop4hc_a
                            batched_in_dev_[1]->slot_ids, nullptr, st.num_pages()};
     io.rope.rope_deltas = batched_in_dev_[1]->rope_deltas;
     io.loop_passes      = loop4hc_active ? 0 : 1;
+    io.hccascade_active = rt_.has_hccascade() && loop4hc_active;
     fwd.embed(io, s);
     fwd.run_all_layers(io, s);
     fwd.final_mixer(rt_.weights(1).mixer(), ws.X, B, ws.mix, s);
@@ -1012,6 +1017,7 @@ void StepRunner::enqueue_batched_tp2_eager(int32_t B, bool loop4hc_active) {
                                                st.num_pages()};
         io[std::size_t(r)].rope.rope_deltas = batched_in_dev_[std::size_t(r)]->rope_deltas;
         io[std::size_t(r)].loop_passes      = loop4hc_active ? 0 : 1;
+        io[std::size_t(r)].hccascade_active = rt_.has_hccascade() && loop4hc_active;
         rt_.forward(r).embed(io[std::size_t(r)], s);
     }
     run_all_layers_tp2(rt_.forward(0), rt_.forward(1), io[0], io[1], s0, s1, rt_.device(0),
@@ -1282,7 +1288,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     if (T > rt_.options().max_context - p0) {
         throw std::length_error("step exceeds the context capacity");
     }
-    const bool effective_loop = rt_.has_loop4hc() && loop4hc_active;
+    const bool effective_loop = (rt_.has_loop4hc() || rt_.has_hccascade()) && loop4hc_active;
     if (effective_loop && rt_.loop4hc_needs_sync(slot)) {
         rt_.sync_loop4hc_extra_passes(slot);
     }
@@ -1407,7 +1413,7 @@ BatchedStepResult StepRunner::step_batched(std::span<const BatchedSlotInput> bat
     if (B < 1 || B > max_parallel_) {
         throw std::invalid_argument("step_batched: batch size out of range");
     }
-    const bool effective_loop = rt_.has_loop4hc() && loop4hc_active;
+    const bool effective_loop = (rt_.has_loop4hc() || rt_.has_hccascade()) && loop4hc_active;
     const int l_idx           = effective_loop ? 1 : 0;
     std::memset(batched_in_host_, 0, sizeof(BatchedStepInDev));
     for (int32_t b = 0; b < B; ++b) {

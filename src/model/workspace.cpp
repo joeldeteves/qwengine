@@ -236,6 +236,18 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     }
   }
 
+  if (o.has_hccascade) {
+    const int32_t hc_rows  = o.hccascade_all_tokens ? o.max_tokens : dims::kMaxStepTokens;
+    const int32_t hc_chunk = std::min<int32_t>(hc_rows, 64);
+    w.hc_u            = c.take<float>(std::size_t(hc_rows));
+    w.hc_active_count = c.take<int32_t>(1);
+    w.hc_unit         = c.take<float>(std::size_t(hc_chunk) * dims::kStreamHidden);
+    w.hc_q_base       = c.take<float>(std::size_t(hc_chunk) * dims::kHidden);
+    w.hc_mid          = c.take<float>(std::size_t(hc_chunk) * std::size_t(o.hccascade_query_rank));
+    w.hc_q            = c.take<__nv_bfloat16>(std::size_t(hc_rows) * dims::kHidden);
+    w.hc_y            = c.take<float>(std::size_t(hc_rows) * dims::kHidden);
+  }
+
   *total = c.off;
   return w;
 }

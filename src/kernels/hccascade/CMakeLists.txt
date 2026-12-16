@@ -1,0 +1,6 @@
+add_library(qwengine_kernels_hccascade STATIC
+  hccascade.cu
+)
+qwengine_cuda_target(qwengine_kernels_hccascade)
+qwengine_internal_includes(qwengine_kernels_hccascade)
+target_link_libraries(qwengine_kernels_hccascade PUBLIC qwengine_core)

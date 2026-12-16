@@ -10,6 +10,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
 #include "model/dflash_weights.h"
+#include "model/hccascade_weights.h"
 #include "model/loop4hc_weights.h"
 #include "model/state.h"
 #include "model/weights.h"
@@ -63,6 +64,8 @@ struct StepIo {
     const __nv_bfloat16* vis_embeds = nullptr; // device BF16 [vis_count][2048]
     // Optional Loop4-HC per-step override: 0 = use ForwardContext default, 1 = single-pass fast path.
     int32_t loop_passes            = 0;
+    // Per-step HC-Cascade v4.0 activation (false = baseline fast path, true = active).
+    bool hccascade_active          = false;
     // Optional device-resident tree spec (Tree-MTP target verify or batched MTP beam step).
     const TreeSpecDev* tree        = nullptr;
 };
@@ -89,6 +92,10 @@ struct ForwardContext {
     bool loop4hc_prompt_split            = false;
     bool loop4hc_dflash_tap_pass0        = false;
     float loop4hc_cd_omega               = 0.0f;
+    // Adaptive HC-Cascade v4.0 single-pass sidecar (hccascade == nullptr => disabled).
+    const HCCascadeWeights* hccascade    = nullptr;
+    float hccascade_u_thresh             = 0.0f;
+    bool hccascade_hop2_enabled          = true;
     bool tp2_ar_bf16                     = false;
     cublasHandle_t loop4hc_cublas        = nullptr;
     // TP2 communicator & rank metadata (tp_size == 1 leaves comm == nullptr).

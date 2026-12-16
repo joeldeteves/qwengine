@@ -349,7 +349,8 @@ moe_int_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restr
                          const std::uint32_t* __restrict__ w_hi1,
                          const __nv_bfloat16* __restrict__ w_scale,
                          const std::uint8_t* __restrict__ w_zp, int M,
-                         __nv_bfloat16* __restrict__ out) {
+                         __nv_bfloat16* __restrict__ out,
+                         const std::int32_t* __restrict__ active_count) {
     constexpr int K        = H;
     constexpr int R        = 2 * I;
     constexpr int CB       = K / 2;
@@ -368,9 +369,11 @@ moe_int_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restr
 
     pdl_wait();
     pdl_trigger();
+    if (active_count != nullptr && pdl_load_settled(active_count) == 0) return;
     const int lo = lane < nslots ? ld_dep(idx + lane) : -1;
     const int hi = lane + 32 < nslots ? ld_dep(idx + lane + 32) : -1;
     const int e  = ld_dep(idx + slot);
+    if (e < 0) return;
     const std::uint64_t mask = slot_mask(e, lo, hi);
     if (__ffsll(static_cast<long long>(mask)) - 1 != slot) return;
 
@@ -463,7 +466,8 @@ moe_int_up_decode_kernel_16(const __nv_bfloat16* __restrict__ x, const int* __re
                             const std::uint32_t* __restrict__ w_hi1,
                             const __nv_bfloat16* __restrict__ w_scale,
                             const std::uint8_t* __restrict__ w_zp, int M,
-                            __nv_bfloat16* __restrict__ out) {
+                            __nv_bfloat16* __restrict__ out,
+                            const std::int32_t* __restrict__ active_count) {
     constexpr int K        = H;
     constexpr int R        = 2 * I;
     constexpr int CB       = K / 2;
@@ -482,11 +486,13 @@ moe_int_up_decode_kernel_16(const __nv_bfloat16* __restrict__ x, const int* __re
 
     pdl_wait();
     pdl_trigger();
+    if (active_count != nullptr && pdl_load_settled(active_count) == 0) return;
     const int i0 = lane < nslots ? ld_dep(idx + lane) : -1;
     const int i1 = lane + 32 < nslots ? ld_dep(idx + lane + 32) : -1;
     const int i2 = lane + 64 < nslots ? ld_dep(idx + lane + 64) : -1;
     const int i3 = lane + 96 < nslots ? ld_dep(idx + lane + 96) : -1;
     const int e  = ld_dep(idx + slot);
+    if (e < 0) return;
     const std::uint64_t mask_lo = slot_mask(e, i0, i1);
     const std::uint64_t mask_hi = slot_mask(e, i2, i3);
     const int first_slot = mask_lo ? (__ffsll(static_cast<long long>(mask_lo)) - 1)
@@ -607,7 +613,13 @@ moe_int_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act,
                                    const std::uint8_t* __restrict__ w_zp, int M,
                                    const float* __restrict__ y_shared,
                                    const float* __restrict__ inj, float* __restrict__ X,
-                                   TPartial* __restrict__ y_partial) {
+                                   TPartial* __restrict__ y_partial,
+                                   const std::int32_t* __restrict__ active_count) {
+    if (active_count != nullptr && pdl_load_settled(active_count) == 0) {
+        pdl_wait();
+        pdl_trigger();
+        return;
+    }
     constexpr int K           = I;
     constexpr int R           = H;
     constexpr int DOWN_GROUPS = I / 128;          // 4 (TP1) or 2 (TP2)
@@ -636,12 +648,14 @@ moe_int_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act,
         const int hi = (MaxM > 4 && lane + 32 < nslots) ? pdl_load_settled(idx + lane + 32) : -1;
         std::uint64_t remaining = nslots == 64 ? ~0ull : ((1ull << nslots) - 1);
         int u = 0;
-        for (; remaining; ++u) {
+        for (; remaining; ) {
             const int s = __ffsll(static_cast<long long>(remaining)) - 1;
             const int e = __shfl_sync(0xffffffffu, s < 32 ? lo : hi, s & 31);
             const std::uint64_t mask = slot_mask(e, lo, hi);
             remaining &= ~mask;
+            if (e < 0) continue;
             if (lane == 0) uexp[u] = e, umask[u] = mask;
+            ++u;
         }
         if (lane == 0) nuniq = u;
     }
@@ -773,7 +787,8 @@ moe_int_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act,
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
             const int sl = n * TOPK + k;
-            acc = fmaf(ld_dep(wts + sl), ybuf[n][k][r], acc);
+            const float wk = ld_dep(wts + sl);
+            if (wk != 0.f) acc = fmaf(wk, ybuf[n][k][r], acc);
         }
         if (y_shared != nullptr) acc += pre_ys;
         if constexpr (kPartialOut) {
@@ -802,7 +817,13 @@ moe_int_down_combine_decode_kernel_16(const __nv_bfloat16* __restrict__ act,
                                       const std::uint8_t* __restrict__ w_zp, int M,
                                       const float* __restrict__ y_shared,
                                       const float* __restrict__ inj, float* __restrict__ X,
-                                      TPartial* __restrict__ y_partial) {
+                                      TPartial* __restrict__ y_partial,
+                                      const std::int32_t* __restrict__ active_count) {
+    if (active_count != nullptr && pdl_load_settled(active_count) == 0) {
+        pdl_wait();
+        pdl_trigger();
+        return;
+    }
     constexpr int K           = I;
     constexpr int R           = H;
     constexpr int DOWN_GROUPS = I / 128;
@@ -835,7 +856,7 @@ moe_int_down_combine_decode_kernel_16(const __nv_bfloat16* __restrict__ act,
         std::uint64_t rem_lo = ~0ull;
         std::uint64_t rem_hi = (nslots == 128) ? ~0ull : ((1ull << (nslots - 64)) - 1);
         int u = 0;
-        for (; rem_lo || rem_hi; ++u) {
+        for (; rem_lo || rem_hi; ) {
             int s, e;
             if (rem_lo) {
                 s = __ffsll(static_cast<long long>(rem_lo)) - 1;
@@ -848,7 +869,9 @@ moe_int_down_combine_decode_kernel_16(const __nv_bfloat16* __restrict__ act,
             const std::uint64_t mhi = slot_mask(e, i2, i3);
             rem_lo &= ~mlo;
             rem_hi &= ~mhi;
+            if (e < 0) continue;
             if (lane == 0) uexp[u] = e, umask_lo[u] = mlo, umask_hi[u] = mhi;
+            ++u;
         }
         if (lane == 0) nuniq = u;
     }
@@ -1012,7 +1035,8 @@ moe_int_down_combine_decode_kernel_16(const __nv_bfloat16* __restrict__ act,
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
             const int sl = n * TOPK + k;
-            acc = fmaf(ld_dep(wts + sl), ybuf[n][k][r], acc);
+            const float wk = ld_dep(wts + sl);
+            if (wk != 0.f) acc = fmaf(wk, ybuf[n][k][r], acc);
         }
         if (y_shared != nullptr) acc += pre_ys;
         if constexpr (kPartialOut) {
@@ -1059,25 +1083,29 @@ void launch_pdl(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cud
 template <int Bits, int GroupSize>
 void dispatch_int_up(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
                      const IntExperts& e, __nv_bfloat16* act, bool pdl, cudaStream_t stream,
-                     std::int32_t tp) {
+                     std::int32_t tp, const std::int32_t* active_count) {
     const int li = I_FULL / tp;
     const dim3 grid((2 * li) / TILE, M * TOPK);
     if (tp == 1) {
         if (M <= 8) {
             launch_pdl(moe_int_up_decode_kernel<I_FULL, Bits, GroupSize>, grid, UP_WARPS * 32, pdl,
-                       stream, x, idx, e.w13_lo4, e.w13_hi1, e.w13_scale, e.w13_zp, M, act);
+                       stream, x, idx, e.w13_lo4, e.w13_hi1, e.w13_scale, e.w13_zp, M, act,
+                       active_count);
         } else {
             launch_pdl(moe_int_up_decode_kernel_16<I_FULL, Bits, GroupSize>, grid, UP_WARPS * 32,
-                       pdl, stream, x, idx, e.w13_lo4, e.w13_hi1, e.w13_scale, e.w13_zp, M, act);
+                       pdl, stream, x, idx, e.w13_lo4, e.w13_hi1, e.w13_scale, e.w13_zp, M, act,
+                       active_count);
         }
     } else {
         constexpr int I_TP2 = I_FULL / 2;
         if (M <= 8) {
             launch_pdl(moe_int_up_decode_kernel<I_TP2, Bits, GroupSize>, grid, UP_WARPS * 32, pdl,
-                       stream, x, idx, e.w13_lo4, e.w13_hi1, e.w13_scale, e.w13_zp, M, act);
+                       stream, x, idx, e.w13_lo4, e.w13_hi1, e.w13_scale, e.w13_zp, M, act,
+                       active_count);
         } else {
             launch_pdl(moe_int_up_decode_kernel_16<I_TP2, Bits, GroupSize>, grid, UP_WARPS * 32,
-                       pdl, stream, x, idx, e.w13_lo4, e.w13_hi1, e.w13_scale, e.w13_zp, M, act);
+                       pdl, stream, x, idx, e.w13_lo4, e.w13_hi1, e.w13_scale, e.w13_zp, M, act,
+                       active_count);
         }
     }
 }
@@ -1086,7 +1114,7 @@ template <bool kPartialOut, typename TPartial, int Bits, int GroupSize>
 void dispatch_int_down(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                        const float* wts, const IntExperts& e, const float* y_shared,
                        const float* inj, float* X, TPartial* y_partial, bool pdl,
-                       cudaStream_t stream, std::int32_t tp) {
+                       cudaStream_t stream, std::int32_t tp, const std::int32_t* active_count) {
     const dim3 grid(H / TILE);
     const int threads = ((I_FULL / tp) / 128) * DOWN_PAR * 32;
     if (tp == 1) {
@@ -1094,17 +1122,17 @@ void dispatch_int_down(const __nv_bfloat16* act, std::int32_t M, const std::int3
             launch_pdl(moe_int_down_combine_decode_kernel<I_FULL, 4, kPartialOut, TPartial, Bits,
                                                           GroupSize>,
                        grid, threads, pdl, stream, act, idx, wts, e.w2_lo4, e.w2_hi1, e.w2_scale,
-                       e.w2_zp, M, y_shared, inj, X, y_partial);
+                       e.w2_zp, M, y_shared, inj, X, y_partial, active_count);
         } else if (M <= 8) {
             launch_pdl(moe_int_down_combine_decode_kernel<I_FULL, 8, kPartialOut, TPartial, Bits,
                                                           GroupSize>,
                        grid, threads, pdl, stream, act, idx, wts, e.w2_lo4, e.w2_hi1, e.w2_scale,
-                       e.w2_zp, M, y_shared, inj, X, y_partial);
+                       e.w2_zp, M, y_shared, inj, X, y_partial, active_count);
         } else {
             launch_pdl(moe_int_down_combine_decode_kernel_16<I_FULL, kPartialOut, TPartial, Bits,
                                                              GroupSize>,
                        grid, threads, pdl, stream, act, idx, wts, e.w2_lo4, e.w2_hi1, e.w2_scale,
-                       e.w2_zp, M, y_shared, inj, X, y_partial);
+                       e.w2_zp, M, y_shared, inj, X, y_partial, active_count);
         }
     } else {
         constexpr int I_TP2 = I_FULL / 2;
@@ -1112,17 +1140,17 @@ void dispatch_int_down(const __nv_bfloat16* act, std::int32_t M, const std::int3
             launch_pdl(moe_int_down_combine_decode_kernel<I_TP2, 4, kPartialOut, TPartial, Bits,
                                                           GroupSize>,
                        grid, threads, pdl, stream, act, idx, wts, e.w2_lo4, e.w2_hi1, e.w2_scale,
-                       e.w2_zp, M, y_shared, inj, X, y_partial);
+                       e.w2_zp, M, y_shared, inj, X, y_partial, active_count);
         } else if (M <= 8) {
             launch_pdl(moe_int_down_combine_decode_kernel<I_TP2, 8, kPartialOut, TPartial, Bits,
                                                           GroupSize>,
                        grid, threads, pdl, stream, act, idx, wts, e.w2_lo4, e.w2_hi1, e.w2_scale,
-                       e.w2_zp, M, y_shared, inj, X, y_partial);
+                       e.w2_zp, M, y_shared, inj, X, y_partial, active_count);
         } else {
             launch_pdl(moe_int_down_combine_decode_kernel_16<I_TP2, kPartialOut, TPartial, Bits,
                                                              GroupSize>,
                        grid, threads, pdl, stream, act, idx, wts, e.w2_lo4, e.w2_hi1, e.w2_scale,
-                       e.w2_zp, M, y_shared, inj, X, y_partial);
+                       e.w2_zp, M, y_shared, inj, X, y_partial, active_count);
         }
     }
 }
@@ -1131,22 +1159,22 @@ void dispatch_int_down(const __nv_bfloat16* act, std::int32_t M, const std::int3
 
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
                    const ExpertWeights& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream,
-                   std::int32_t tp) {
+                   std::int32_t tp, const std::int32_t* active_count) {
     if (experts.quant == ExpertQuant::Nvfp4) {
-        moe_up_decode(x, M, idx, experts.nvfp4, act, pdl, stream, tp);
+        moe_up_decode(x, M, idx, experts.nvfp4, act, pdl, stream, tp, active_count);
         return;
     }
     require(M >= 1 && M <= MAXM, "M out of range 1..16");
     require(tp == 1 || tp == 2, "tp must be 1 or 2");
     switch (experts.quant) {
     case ExpertQuant::Int4G64:
-        dispatch_int_up<4, 64>(x, M, idx, experts.intq, act, pdl, stream, tp);
+        dispatch_int_up<4, 64>(x, M, idx, experts.intq, act, pdl, stream, tp, active_count);
         break;
     case ExpertQuant::Int4G128:
-        dispatch_int_up<4, 128>(x, M, idx, experts.intq, act, pdl, stream, tp);
+        dispatch_int_up<4, 128>(x, M, idx, experts.intq, act, pdl, stream, tp, active_count);
         break;
     case ExpertQuant::Int5G128:
-        dispatch_int_up<5, 128>(x, M, idx, experts.intq, act, pdl, stream, tp);
+        dispatch_int_up<5, 128>(x, M, idx, experts.intq, act, pdl, stream, tp, active_count);
         break;
     default:
         require(false, "unsupported ExpertQuant");
@@ -1166,15 +1194,15 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
     switch (experts.quant) {
     case ExpertQuant::Int4G64:
         dispatch_int_down<false, float, 4, 64>(act, M, idx, wts, experts.intq, y_shared, inj, X,
-                                               nullptr, pdl, stream, tp);
+                                               nullptr, pdl, stream, tp, nullptr);
         break;
     case ExpertQuant::Int4G128:
         dispatch_int_down<false, float, 4, 128>(act, M, idx, wts, experts.intq, y_shared, inj, X,
-                                                nullptr, pdl, stream, tp);
+                                                nullptr, pdl, stream, tp, nullptr);
         break;
     case ExpertQuant::Int5G128:
         dispatch_int_down<false, float, 5, 128>(act, M, idx, wts, experts.intq, y_shared, inj, X,
-                                                nullptr, pdl, stream, tp);
+                                                nullptr, pdl, stream, tp, nullptr);
         break;
     default:
         require(false, "unsupported ExpertQuant");
@@ -1184,10 +1212,11 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
 void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                                   const float* wts, const ExpertWeights& experts,
                                   const float* y_shared, __nv_bfloat16* y_out, bool pdl,
-                                  cudaStream_t stream, std::int32_t tp) {
+                                  cudaStream_t stream, std::int32_t tp,
+                                  const std::int32_t* active_count) {
     if (experts.quant == ExpertQuant::Nvfp4) {
         moe_down_partial_decode_bf16(act, M, idx, wts, experts.nvfp4, y_shared, y_out, pdl, stream,
-                                     tp);
+                                     tp, active_count);
         return;
     }
     require(M >= 1 && M <= MAXM, "M out of range 1..16");
@@ -1195,15 +1224,18 @@ void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M, cons
     switch (experts.quant) {
     case ExpertQuant::Int4G64:
         dispatch_int_down<true, __nv_bfloat16, 4, 64>(act, M, idx, wts, experts.intq, y_shared,
-                                                      nullptr, nullptr, y_out, pdl, stream, tp);
+                                                      nullptr, nullptr, y_out, pdl, stream, tp,
+                                                      active_count);
         break;
     case ExpertQuant::Int4G128:
         dispatch_int_down<true, __nv_bfloat16, 4, 128>(act, M, idx, wts, experts.intq, y_shared,
-                                                       nullptr, nullptr, y_out, pdl, stream, tp);
+                                                       nullptr, nullptr, y_out, pdl, stream, tp,
+                                                       active_count);
         break;
     case ExpertQuant::Int5G128:
         dispatch_int_down<true, __nv_bfloat16, 5, 128>(act, M, idx, wts, experts.intq, y_shared,
-                                                       nullptr, nullptr, y_out, pdl, stream, tp);
+                                                       nullptr, nullptr, y_out, pdl, stream, tp,
+                                                       active_count);
         break;
     default:
         require(false, "unsupported ExpertQuant");
@@ -1213,10 +1245,11 @@ void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M, cons
 void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                                  const float* wts, const ExpertWeights& experts,
                                  const float* y_shared, float* y_out, bool pdl,
-                                 cudaStream_t stream, std::int32_t tp) {
+                                 cudaStream_t stream, std::int32_t tp,
+                                 const std::int32_t* active_count) {
     if (experts.quant == ExpertQuant::Nvfp4) {
         moe_down_partial_decode_f32(act, M, idx, wts, experts.nvfp4, y_shared, y_out, pdl, stream,
-                                    tp);
+                                    tp, active_count);
         return;
     }
     require(M >= 1 && M <= MAXM, "M out of range 1..16");
@@ -1224,15 +1257,15 @@ void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M, const
     switch (experts.quant) {
     case ExpertQuant::Int4G64:
         dispatch_int_down<true, float, 4, 64>(act, M, idx, wts, experts.intq, y_shared, nullptr,
-                                              nullptr, y_out, pdl, stream, tp);
+                                              nullptr, y_out, pdl, stream, tp, active_count);
         break;
     case ExpertQuant::Int4G128:
         dispatch_int_down<true, float, 4, 128>(act, M, idx, wts, experts.intq, y_shared, nullptr,
-                                               nullptr, y_out, pdl, stream, tp);
+                                               nullptr, y_out, pdl, stream, tp, active_count);
         break;
     case ExpertQuant::Int5G128:
         dispatch_int_down<true, float, 5, 128>(act, M, idx, wts, experts.intq, y_shared, nullptr,
-                                               nullptr, y_out, pdl, stream, tp);
+                                               nullptr, y_out, pdl, stream, tp, active_count);
         break;
     default:
         require(false, "unsupported ExpertQuant");

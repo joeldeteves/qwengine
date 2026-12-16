@@ -10,6 +10,7 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 - **Blackwell + Ampere support (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`)**: Preserves native Blackwell PTX (`cvt.rn.bf16x2.e2m1x2`, `cvt.rn.f16x2.e4m3x2`, SM_90+ PDL, and Thread Block Clusters) on `sm_120a` while providing exact branchless FP16-product NVFP4/FP8 codecs and automatic SM_90+ fallbacks for Ampere (`sm_80`/`sm_86`) GPUs.
 - **Native DFlash2 block-diffusion speculative decoding (`--dflash-dir`)**: 5-layer parallel 7-token drafter (`block_size = 8`) with 10 MiB sliding-window KV ring (`window = 2048`), dynamic 2-tap grouped convolutions, B=8 shared-KV split-K attention, Tensor Core SwiGLU MLP, lazy rank-256 candidate selector, and an L2-resident 32K draft head + per-sequence 512-token supplement (default on; opt out with `--dflash-full-head`). Replaces MTP when enabled, using **0.44 GiB less VRAM** at 256K context (`23.85 GiB` total).
 - **Loop4-HC v3.0 zero-LoRA looped-transformer sidecar (`--loop4hc-sidecar`)**: Supports [0xBakeer's Loop4-HC v3.0](https://huggingface.co/collections/0xBakeer/loop4-hc-v30-qwen4-35b-a3b) sidecar, running `1..4` recurrent core passes across layers `12..28` (`64.82 MiB` FP32 sidecar) with coalesced multi-token FP32/TF32 bridge kernels, `--loop4hc-prompt-split` (`T_prompt=1 -> T_gen=N`), and `--loop4hc-thinking-only` (full `T=3` looped reasoning inside `<think>...</think>`, fast single-pass `T=1` output after `</think>` with lazy multi-turn core-state fork sync). Reaches **518.8 tok/s** on `coding-turn1`, **672–674 tok/s** on math reasoning, and **1,014–1,052 tok/s** on verbatim code edits on dual RTX A6000 TP=2.
+- **Adaptive HC-Cascade v4.0 single-pass sidecar (`--hccascade-sidecar`)**: Native support for [0xBakeer's HC-Cascade v4.0](https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B) (`69.44 MiB` FP32 sidecar, strict `1.00×` KV & GDN state), combining 28-layer four-stream router refinement (`L12..39`) with a 16-layer stateless two-hop MoE cascade (`L12..27`), phase-gated dual-mode CUDA graphs (thinking-only by default, zero prefill/answer overhead), load-time Coda scaling (`--hccascade-coda-scale`), and GPU-side `u_t` sparse token early-exit (`--hccascade-u-thresh`) inside static CUDA graphs. Reaches **265.2 / 255.8 tok/s** (adaptive `u_thresh=0.35`, **+24%** over full `u_thresh=0.0`) and **319.0 / 304.1 tok/s** (router-only) on dual RTX A6000 TP=2 (`QAT-HAWQ`, `dense=bf16`, `kv=bf16`, linear MTP 4 drafts).
 - **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell PTX on `sm_120a` or branchless FP16-product unpack on Ampere (`sm_80`/`sm_86`), with single-read expert deduplication across `T = 1..16` (paired 8-token MMA tiles for `T = 9..16`).
 - **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
 - **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
@@ -108,6 +109,21 @@ Measured on dual PCIe RTX A6000 (`--tp 2 --devices 0,1`, `dense=fp8`, DFlash2 `-
 
 - Full `T=3` Loop4-HC CUDA-graph verify latency (`qwengine-profile --tp 2`, DFlash2 `hops=1`): **9,536 us** (`T=1`), **13,623–13,769 us** (`T=8`, down from `15,041 us`, `-9.4%`), **17,703 us** (`T=12`), **19,550 us** (`T=16`).
 - `--loop4hc-thinking-only` runs full `T=3` looped reasoning inside `<think>...</think>` and switches to `T=1` single-pass output after `</think>` with dual-mode CUDA graphs and lazy multi-turn core-state fork sync (`loop4hc_synced_pos_`).
+
+#### Adaptive HC-Cascade v4.0 + Linear MTP (Dual RTX A6000 TP=2)
+
+Measured on dual PCIe RTX A6000 (`--tp 2 --devices 0,1`, `cyankiwi/Qwen4-35B-A3B-QAT-HAWQ`, `--spec mtp --mtp-drafts 4 --dense bf16 --kv bf16 --ctx 65536 --coding-chat -n 512`):
+
+| Mode | Turn 1 / Turn 2 Prefill | Turn 1 / Turn 2 Decode | vs Baseline (Decode) | MTP a/r (T1 / T2) |
+|---|---:|---:|---:|---:|
+| **Baseline** (no sidecar) | 1,279 / 5,885 tok/s | **331.4 / 356.0 tok/s** | 1.00× | 2.35 / 2.66 |
+| **Router-only** (`--hccascade-no-hop2`) | 1,278 / 5,832 tok/s | **319.0 / 304.1 tok/s** | 0.96× / 0.85× | 2.50 / 2.37 |
+| **Adaptive** (`--hccascade-u-thresh 0.35 --hccascade-coda-scale 1.25`) | 1,289 / 5,775 tok/s | **265.2 / 255.8 tok/s** | **0.80× / 0.72×** | 2.26 / 2.18 |
+| **Default full** (`u_thresh=0.0`, thinking-only) | 1,282 / 5,827 tok/s | **214.1 / 206.0 tok/s** | 0.65× / 0.58× | 2.14 / 2.05 |
+| **All-tokens** (`--hccascade-all-tokens`, `u_thresh=0.0`) | 1,050 / 4,149 tok/s | **224.4 / 224.9 tok/s** | 0.68× / 0.63× | 2.30 / 2.35 |
+
+- Strict `1.00×` KV & GDN state (`13.98 GiB/GPU` reported in all thinking-only modes, identical to baseline; `69.44 MiB/GPU` FP32 sidecar).
+- Thinking-only phase gating keeps prefill at `1.00×` (`~5,800 tok/s`), while GPU-side `u_t` sparse early-exit (`u_thresh=0.35`) recovers **+24% decode throughput** over full `u_thresh=0.0` inside static CUDA graphs.
 
 ## Requirements
 
@@ -310,6 +326,12 @@ Additional Loop4-HC / speculation / TP=2 flags:
 - `--loop4hc-thinking-only`: Run `N` passes inside `<think>...</think>` and `1` pass after `</think>`.
 - `--loop4hc-cd-omega F`: Optional LoopCD-Hidden extrapolation weight in `[-1.0, 1.0]` (default `0.0`).
 - `--loop4hc-dflash-tap final|pass0`: DFlash2 core tap source (default `final`).
+- `--hccascade-sidecar PATH`: Load an [HC-Cascade v4.0](https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B) single-pass sidecar (`69.44 MiB/GPU` FP32; file, dir, or `auto`; mutually exclusive with `--loop4hc-sidecar`). Phase-gated to `<think>...</think>` by default with strict `1.00×` KV/GDN state.
+- `--hccascade-u-thresh F`: GPU-side sparse Hop-2 early-exit threshold in `[0.0, 1.0]` (default `0.0`; `0.35` recommended for adaptive Pareto throughput).
+- `--hccascade-coda-scale F`: Load-time scaling factor for Coda router refiners (`L28..39`, default `1.0`; e.g. `1.25`).
+- `--hccascade-hop2-scale F`: Load-time scaling factor for Hop-2 injection gain (default `1.0`).
+- `--hccascade-no-hop2`: Disable Hop-2 MoE cascade and keep only the 28-layer router refiner (`L12..39`).
+- `--hccascade-all-tokens`: Run HC-Cascade on prefill and post-`</think>` tokens as well (default: `<think>` only).
 - `--experts-dir PATH`: Optional override directory (full checkpoint or partial expert-only `.safetensors` shards) supplying the 40×256 NVFP4 routed experts while keeping dense BF16 weights, PLE, vision, and MTP from `--model-dir` (experimental; native `Integral-Inference` experts are recommended over grafted Cholesky-GPTQ experts).
 - `--tp2-ar fp32|bf16`: TP=2 decode/verify AllReduce wire precision (default `fp32`).
 - `--dflash-hops 1|2`: DFlash2 chained draft hops (`1` = 7 drafts default; `2` = 14 drafts).
@@ -402,7 +424,7 @@ Ampere lacks native FP8 (`e4m3fn`) and NVFP4 (`e2m1`) conversion instructions, S
 
 - **Upstream Engine**: [satellitedown/qwengine](https://github.com/satellitedown/qwengine) for the original Blackwell `Qwen4-35B-A3B` inference engine.
 - **NVFP4 Quantizations**: [Integral Inference](https://huggingface.co/Integral-Inference) for [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) (base of [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated)), [RadixArk](https://huggingface.co/RadixArk) for [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and [`Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), and [Enntity](https://huggingface.co/Enntity) for the FP64-Cholesky GPTQ routed experts in [`Enntity/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Enntity/Qwen4-35B-A3B-NVFP4).
-- **Loop4-HC v3.0 Looped-Transformer Architecture & Sidecars**: [0xBakeer](https://huggingface.co/0xBakeer) for the [`Loop4-HC v3.0 Qwen4-35B-A3B`](https://huggingface.co/collections/0xBakeer/loop4-hc-v30-qwen4-35b-a3b) zero-LoRA looped-transformer architecture and weights.
+- **Loop4-HC v3.0 & HC-Cascade v4.0 Sidecars**: [0xBakeer](https://huggingface.co/0xBakeer) for the [`Loop4-HC v3.0`](https://huggingface.co/collections/0xBakeer/loop4-hc-v30-qwen4-35b-a3b) and [`HC-Cascade v4.0`](https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B) architectures and weights.
 - **Base Model**: [Qwen](https://huggingface.co/Qwen) for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
 
 ## License

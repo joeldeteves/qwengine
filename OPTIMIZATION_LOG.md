@@ -538,3 +538,38 @@ Implemented four phases of Ampere prefill and agentic serving upgrades plus four
 - **Boundary Prefix-Cache Checkpointing:** Turn A (`1,661` tok, `cached=0`) `TTFT = 351.6 ms` -> Turn B (divergent user prompt sharing system+tools prefix, `1,658` tok, `cached=1,600`) `TTFT = 44.6 ms` (**7.9× faster**).
 - **Adaptive Prefill Chunking:** Concurrent `7,595`-tok cold prefill alongside active decode held decoder inter-token gap to `p95 = 223.2 ms`, `max = 225.2 ms`.
 - **CTest:** **11/11 passed** (`nvfp4_moe`, `int_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `paged_parallel`, `vision`, `loop4hc`, `tree_mtp`, `ampere_prefill`).
+
+---
+
+## Adaptive HC-Cascade v4.0 Sidecar (Single-Pass Router Refinement + Stateless Two-Hop MoE Cascade, `sm_86`, TP=2)
+
+Implemented native support for [`0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B`](https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B) (`69.44 MiB/GPU` FP32 sidecar, 200 tensors, strict `1.00×` KV & GDN state) across both NVFP4 and QAT-HAWQ (INT4/INT5) MoE paths, TP=1 & TP=2, `--dense bf16/fp8`, and linear MTP / DFlash2:
+
+- **Fused CUDA Kernels (`src/kernels/hccascade/`):**
+  - `hccascade_router_refine` (`L12..39`): 1-CTA-per-token fused SiLU-bottleneck (`8192 -> 16 -> 256`) + bounded `2.0 * tanh(...)` logit delta added in-place to cols `0..255` of `ws.router` (preserving col `256` `shared_gate`).
+  - `hccascade_hop2_prep` (`L12..27`): per-stream unweighted RMSNorm (`eps = 1e-6`), `u_t = sigmoid(u_gate_w · h_unit + u_gate_b)`, GPU-side `*hc_active_count`, and sparse `q_hop2` projection chunked at `64` tokens to cap scratch VRAM.
+  - `hccascade_hop2_route_decode` / `hccascade_hop2_router_delta_add`: fused base router + bounded Hop-2 router delta + deterministic softmax/top-8/renormalize with `u_t < u_thresh` masking (`idx = -1, wts = 0.0f`).
+  - `hccascade_hop2_inject`: unweighted RMSNorm(`hc_y`) + SiLU bottleneck (`2048 -> 32 -> 4096`) + `u_t * g_hop2_eff` injection into target lanes `{2, 3}` with `alignas(16)` shared memory and `*active_count == 0` early-exit.
+- **GPU-Side `u_t` Sparse Token Early-Exit Inside Static CUDA Graphs:**
+  - `moe_decode.cu` & `moe_int_decode.cu`: optional `const std::int32_t* active_count` on `moe_up_decode` and `moe_down_partial_decode_{bf16,f32}` early-exits when `*active_count == 0` (preserving PDL wait/trigger on SM_90+), skips `e < 0` slots in expert deduplication, and guards `wk != 0.f` in epilogues.
+  - `p2p_comm.cu`: optional `active_count` on `P2pComm::allreduce_sum_f32` skips P2P flags/sequence counters entirely when `*active_count == 0`.
+- **Load-Time Pre-Folding & Phase-Gated Dual-Mode CUDA Graphs (`hccascade_weights.{h,cpp}`, `step_graph.cpp`, `engine.cpp`):**
+  - Pre-multiplies Coda router refiners (`L28..39`) by `--hccascade-coda-scale`, transposes `query_up` and `out_up` for coalesced decode reads, and pre-folds `g_hop2_eff = hop2_scale * tanh(g_hop2)`.
+  - Reuses `StepRunner`'s 2-state graph toggle (`loop_mode = 0/1`) so `<think>...</think>` runs with HC-Cascade active while prefill and post-`</think>` output run on the zero-overhead baseline graph (opt-in full coverage via `--hccascade-all-tokens`).
+
+### Verification & Measured Throughput (`2 × RTX A6000`, TP=2, `QAT-HAWQ`, `--dense bf16 --kv bf16 --spec mtp --mtp-drafts 4`, `--ctx 65536 --coding-chat -n 512`)
+- **GPU Unit Tests:** `ctest -R "^(hccascade|int_moe)$"` — **2/2 passed** (`hccascade` `0.18s`: `router_refine` parity + col-256 preservation, Hop-2 prep/route/inject parity + lanes `0..1` bit-exact, `u_t` partial `2/4` & full `0/4` early-exit, CUDA Graph capture/replay bit-exact; `int_moe` `6.93s`: INT4/INT5 TP=1 & TP=2 `T=1..65`).
+
+| Mode | Turn 1 Prefill | Turn 2 Prefill | Turn 1 Decode | Turn 2 Decode | vs Baseline (Decode) | MTP a/r (T1 / T2) | VRAM/GPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline** (no sidecar) | 1,279.1 tok/s | 5,884.9 tok/s | **331.36 tok/s** | **356.00 tok/s** | 1.00× | 2.35 / 2.66 | 13.98 GiB |
+| **Router-only** (`--hccascade-no-hop2`) | 1,278.0 tok/s | 5,831.7 tok/s | **318.96 tok/s** | **304.09 tok/s** | 0.96× / 0.85× | 2.50 / 2.37 | 13.98 GiB |
+| **Adaptive** (`u_thresh=0.35, coda=1.25`) | 1,289.2 tok/s | 5,774.6 tok/s | **265.24 tok/s** | **255.81 tok/s** | **0.80× / 0.72×** | 2.26 / 2.18 | 13.98 GiB |
+| **Default full** (`u_thresh=0.0`, thinking-only) | 1,282.2 tok/s | 5,827.3 tok/s | **214.07 tok/s** | **206.01 tok/s** | 0.65× / 0.58× | 2.14 / 2.05 | 13.98 GiB |
+| **All-tokens** (`u_thresh=0.0`, prefill+answer) | 1,050.0 tok/s | 4,148.7 tok/s | **224.44 tok/s** | **224.90 tok/s** | 0.68× / 0.63× | 2.30 / 2.35 | 14.03 GiB |
+
+### Key Findings
+1. **Zero prefill overhead with default thinking-only gating:** Turn-2 prefill stays at `~5,800 tok/s` across all thinking-only modes vs `4,149 tok/s` (`-29.5%`) under `--hccascade-all-tokens`.
+2. **GPU-side `u_t` sparse early-exit (`u_thresh=0.35`) adds +24% decode speed** over full `u_thresh=0.0` (`265.2 vs 214.1 tok/s` on Turn 1; `255.8 vs 206.0 tok/s` on Turn 2) inside static CUDA graphs while halving the MTP acceptance drop (`2.26` vs `2.14`).
+3. **Router-only (`--hccascade-no-hop2`) retains 96% of baseline Turn-1 speed** (`319.0 tok/s`) with higher Turn-1 MTP acceptance (`2.50` vs `2.35`).
+4. **Strict `1.00×` KV & GDN state:** Per-GPU VRAM matches baseline (`13.98 GiB` at 64K ctx, `+30..38 MiB` delta at 512K ctx / `parallel=8`).

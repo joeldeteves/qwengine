@@ -4,6 +4,7 @@ set(QWENGINE_MODEL_SOURCES
   config.cpp
   dflash_weights.cpp
   forward.cpp
+  hccascade_weights.cpp
   loop4hc_weights.cpp
   runtime.cpp
   state.cpp

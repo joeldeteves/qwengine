@@ -113,6 +113,13 @@ struct EngineOptions {
     bool loop4hc_thinking_only     = false;
     bool loop4hc_dflash_tap_pass0  = false;
     float loop4hc_cd_omega         = 0.0f;
+    // Optional Adaptive HC-Cascade v4.0 single-pass sidecar (file, dir, or "auto"; mutually exclusive with loop4hc_sidecar).
+    std::string hccascade_sidecar;
+    float hccascade_coda_scale     = 1.0f;
+    float hccascade_hop2_scale     = 1.0f;
+    float hccascade_u_thresh       = 0.0f;
+    bool hccascade_no_hop2         = false;
+    bool hccascade_all_tokens      = false;
     bool tp2_ar_bf16               = false;
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;

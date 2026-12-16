@@ -28,6 +28,9 @@ struct WorkspaceOptions {
   bool loop4hc_prompt_split = false; // Prompt-Split only needs decode/verify tap rows (16)
   int32_t loop4hc_max_rank = 128;    // max(entry_rank, mixer_rank)
   int32_t loop4hc_query_dim = 64;    // Depth-AttnRes query_dim
+  bool has_hccascade = false;        // allocate HC-Cascade v4.0 Hop-2 scratch
+  bool hccascade_all_tokens = false; // size Hop-2 buffers for max_tokens (prefill) instead of 16
+  int32_t hccascade_query_rank = 64; // Hop-2 query bottleneck rank
   int32_t num_main_qsa_caches = dims::kQsaLayers;  // exact main QSA cache count from ModelState
 };
 
@@ -138,6 +141,15 @@ struct Workspace {
   float* l4_taps[kernels::kLoop4HCMaxMixers][kernels::kLoop4HCMaxPasses] = {};
   kernels::Loop4HCScratch l4_scratch{};
   std::size_t l4_scratch_bytes = 0;
+
+  // Adaptive HC-Cascade v4.0 Hop-2 scratch (allocated only when options.has_hccascade is true).
+  float* hc_u               = nullptr;  // [hc_max_rows]
+  int32_t* hc_active_count  = nullptr;  // [1]
+  float* hc_unit            = nullptr;  // [min(hc_max_rows, 64)][8192]
+  float* hc_q_base          = nullptr;  // [min(hc_max_rows, 64)][2048]
+  float* hc_mid             = nullptr;  // [min(hc_max_rows, 64)][query_rank]
+  __nv_bfloat16* hc_q       = nullptr;  // [hc_max_rows][2048]
+  float* hc_y               = nullptr;  // [hc_max_rows][2048]
 };
 
 class WorkspaceBuffer {

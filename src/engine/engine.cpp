@@ -469,6 +469,12 @@ void Engine::Impl::start_runtime() {
     ro.loop4hc_thinking_only    = options.loop4hc_thinking_only;
     ro.loop4hc_dflash_tap_pass0 = options.loop4hc_dflash_tap_pass0;
     ro.loop4hc_cd_omega         = options.loop4hc_cd_omega;
+    ro.hccascade_sidecar        = options.hccascade_sidecar;
+    ro.hccascade_coda_scale     = options.hccascade_coda_scale;
+    ro.hccascade_hop2_scale     = options.hccascade_hop2_scale;
+    ro.hccascade_u_thresh       = options.hccascade_u_thresh;
+    ro.hccascade_no_hop2        = options.hccascade_no_hop2;
+    ro.hccascade_all_tokens     = options.hccascade_all_tokens;
     ro.tp2_ar_bf16              = options.tp2_ar_bf16;
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
@@ -1241,7 +1247,9 @@ void Engine::Impl::apply_slot_control(ActiveSlot& s) {
                 return;
             }
             const bool loop4hc_active =
-                !rt_->options().loop4hc_thinking_only || s.session.in_reasoning();
+                rt_->has_hccascade()
+                    ? (rt_->options().hccascade_all_tokens || s.session.in_reasoning())
+                    : (!rt_->options().loop4hc_thinking_only || s.session.in_reasoning());
             const model::StepResult r =
                 runner_->step(token, {}, false, s.slot_id, loop4hc_active);
             ++local_.decode_steps;
@@ -1304,7 +1312,8 @@ void Engine::Impl::step_decode_batched(std::vector<ActiveSlot*>& ready) {
     }
 
     const std::size_t B = batch_slots.size();
-    bool loop4hc_active = !rt_->options().loop4hc_thinking_only;
+    bool loop4hc_active = rt_->has_hccascade() ? rt_->options().hccascade_all_tokens
+                                               : !rt_->options().loop4hc_thinking_only;
     if (!loop4hc_active) {
         for (const ActiveSlot* sp : batch_slots) {
             if (sp->session.in_reasoning()) {
@@ -1423,7 +1432,9 @@ void Engine::Impl::step_decode_single(ActiveSlot& s) {
 
         const int used_k = static_cast<int>(drafts.size());
         const bool loop4hc_active =
-            !rt_->options().loop4hc_thinking_only || s.session.in_reasoning();
+            rt_->has_hccascade()
+                ? (rt_->options().hccascade_all_tokens || s.session.in_reasoning())
+                : (!rt_->options().loop4hc_thinking_only || s.session.in_reasoning());
         TreeSpecDev sub_tree{};
         const TreeSpecDev* step_tree = nullptr;
         if (mtp_tree_enabled_ && used_k > 0 && choice.source == engine::SpecSource::Mtp &&
@@ -1873,7 +1884,9 @@ void Engine::Impl::process(RequestState& rq) {
                 for (const TokenId token : forced) {
                     if (rt_->position() + 1 > capacity) break;
                     const bool loop4hc_active =
-                        !rt_->options().loop4hc_thinking_only || session.in_reasoning();
+                        rt_->has_hccascade()
+                            ? (rt_->options().hccascade_all_tokens || session.in_reasoning())
+                            : (!rt_->options().loop4hc_thinking_only || session.in_reasoning());
                     const model::StepResult r =
                         runner_->step(token, {}, false, 0, loop4hc_active);
                     ++local_.decode_steps;
@@ -1926,7 +1939,9 @@ void Engine::Impl::process(RequestState& rq) {
             }
 
             const bool loop4hc_active =
-                !rt_->options().loop4hc_thinking_only || session.in_reasoning();
+                rt_->has_hccascade()
+                    ? (rt_->options().hccascade_all_tokens || session.in_reasoning())
+                    : (!rt_->options().loop4hc_thinking_only || session.in_reasoning());
             TreeSpecDev sub_tree{};
             const TreeSpecDev* step_tree = nullptr;
             if (mtp_tree_enabled_ && choice.k > 0 && choice.source == engine::SpecSource::Mtp &&

@@ -291,7 +291,9 @@ __global__ void p2p_ar_sum_push_f32_kernel(const float* __restrict__ local_parti
                                            std::uint32_t* __restrict__ seq_scalar,
                                            std::uint32_t* __restrict__ arrive_counter,
                                            std::int32_t T,
-                                           int rank) {
+                                           int rank,
+                                           const std::int32_t* __restrict__ active_count) {
+    if (active_count != nullptr && *active_count == 0) return;
     __shared__ std::uint32_t s_seq;
     if (threadIdx.x == 0) {
         s_seq = *seq_scalar + 1u;
@@ -391,7 +393,9 @@ __global__ void p2p_ar_sum_pull_large_f32_kernel(const float* __restrict__ p0,
                                                  std::uint32_t* __restrict__ peer_flag,
                                                  std::uint32_t* __restrict__ seq_scalar,
                                                  std::uint32_t* __restrict__ arrive_counter,
-                                                 std::int32_t T) {
+                                                 std::int32_t T,
+                                                 const std::int32_t* __restrict__ active_count) {
+    if (active_count != nullptr && *active_count == 0) return;
     __shared__ std::uint32_t s_seq;
     if (threadIdx.x == 0) {
         s_seq = *seq_scalar + 1u;
@@ -903,7 +907,8 @@ void P2pComm::allreduce_gr_write_f32(int rank, int slot, std::int32_t T, const f
 }
 
 void P2pComm::allreduce_sum_f32(int rank, int slot, std::int32_t T, float* out,
-                                cudaStream_t stream) const {
+                                cudaStream_t stream,
+                                const std::int32_t* active_count) const {
     const int peer = 1 - rank;
     if (T <= kPushMaxT) {
         const int ctas = choose_push_ctas(T);
@@ -911,11 +916,12 @@ void P2pComm::allreduce_sum_f32(int rank, int slot, std::int32_t T, float* out,
             partial_f32(rank, slot),
             recv_[peer][0], recv_[peer][1],
             recv_[rank][0], recv_[rank][1],
-            out, ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T, rank);
+            out, ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T, rank,
+            active_count);
     } else {
         p2p_ar_sum_pull_large_f32_kernel<<<kMaxCtas, kArLargeThreads, 0, stream>>>(
             partial_f32(0, slot), partial_f32(1, slot), out,
-            ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T);
+            ar_flags_[rank], ar_flags_[peer], ar_seq_[rank], ar_arrive_[rank], T, active_count);
     }
     CUDA_CHECK(cudaGetLastError());
 }
