@@ -573,3 +573,36 @@ Implemented native support for [`0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B`](https:
 2. **GPU-side `u_t` sparse early-exit (`u_thresh=0.35`) adds +24% decode speed** over full `u_thresh=0.0` (`265.2 vs 214.1 tok/s` on Turn 1; `255.8 vs 206.0 tok/s` on Turn 2) inside static CUDA graphs while halving the MTP acceptance drop (`2.26` vs `2.14`).
 3. **Router-only (`--hccascade-no-hop2`) retains 96% of baseline Turn-1 speed** (`319.0 tok/s`) with higher Turn-1 MTP acceptance (`2.50` vs `2.35`).
 4. **Strict `1.00×` KV & GDN state:** Per-GPU VRAM matches baseline (`13.98 GiB` at 64K ctx, `+30..38 MiB` delta at 512K ctx / `parallel=8`).
+
+---
+
+## Parallel Scheduler Fairness, Prefix Checkpoint Retention, and Cold-Prefix Leader Deferral (`--parallel 2..8`)
+
+Production telemetry on `llamatron` (`2 × NVIDIA RTX A6000`, TP=2, `QAT-HAWQ`, `--dense bf16 --kv bf16 --spec mtp --mtp-drafts 4 --parallel 8 --ctx 524288`, HC-Cascade v4.0) exposed severe parallel-request stalling driven by four scheduler and prefix-cache bottlenecks:
+
+1. **1:1 prefill-chunk to decode-step ratio (~94% prefill / ~6% decode):** Each `run_parallel()` iteration ran one `1024`-token prefill chunk (~165 ms) followed by 1 decode step (~10 ms), collapsing active decoding streams to `6.4–19 tok/s` for 10–27 s whenever another slot prefilled a large prompt.
+2. **6-slot checkpoint LRU thrashing:** `kSnapshotInterval = 4096` wrote 19–30 checkpoints per 78K–130K prefill plus mid-reasoning decode checkpoints into a 6-slot table, while `PagePool::match_prefix()` never updated `last_use` on a hit — evicting `sys_ckpt` and `align_end` boundaries and triggering repeated 50K–130K `reused=0` cold re-prefills.
+3. **Auto `batch_min = 2` dropping MTP-4 at `B = 2`:** Plain batched decode capped `B = 2` at `204.8 tok/s` aggregate (`102.4 tok/s` per stream) despite interleaved `B = 1` MTP-4 outperforming it.
+4. **Multi-prefill round-robin, cold shared-prefix stampede, HoL queue blocking, and silent prefill stats:** Concurrent cold requests sharing a system+tools prompt all missed the prefix cache and prefilled redundantly, `rr_prefill` doubled shorter-prompt TTFT, and `step_prefill_slot()` never called `publish_stats()`.
+
+### Changes Implemented
+- **Priority-Aware Checkpoint Eviction & LRU Touch (`src/engine/page_pool.{h,cpp}`, `include/qwengine/types.h`):**
+  - Added `CheckpointKind` (`Periodic < PromptEnd < SystemPrefix`) and `PagePool::touch_checkpoint()` called on prefix restore.
+  - `Periodic` snapshots can only evict other `Periodic` snapshots and never evict `PromptEnd` or `SystemPrefix` boundaries; updating an existing boundary promotes its kind.
+  - Raised default `EngineOptions::snapshots` from `6` to `12` (lazily allocated pinned host buffers) and configured `--snapshots 32` on `llamatron`.
+- **Balanced 50/50 Prefill/Decode Interleaving (`src/engine/engine.cpp`):**
+  - Lowered `kConcurrentDecodeChunkCap` from `1024` to `512` tokens when another slot is decoding and added a time-budgeted decode burst loop in `run_parallel()` matching the prefill chunk duration (clamped to `[15 ms, 250 ms]`).
+  - Defaulted auto `eff_batch_min` to `3` when MTP or DFlash2 is active (`2` otherwise; explicit `--batch-min` still overrides).
+  - Raised parallel periodic snapshot stride to `32768`, skipped periodic decode checkpoints while `in_reasoning()`, and called `publish_stats()` after intermediate prefill chunks.
+- **Admission & Multi-Prefill Scheduling (`src/engine/engine.cpp`):**
+  - Added cold shared-prefix leader deferral in `admit_waiting_slots()` so simultaneous cold requests sharing a `sys_ckpt` wait for the leader to save `SystemPrefix` and then hit the prefix cache.
+  - Replaced `rr_prefill` with leader-first + shortest-remaining-prefill-first (SRPF) selection and added HoL queue skip with a 5 s anti-starvation guard.
+
+### Verification & Live Benchmarks (`llamatron`, `2 × RTX A6000`, TP=2, `--parallel 8 --snapshots 32 --spec mtp --mtp-drafts 4`, HC-Cascade v4.0)
+- **GPU Unit Tests (`tests/test_paged_parallel`):** All tests **PASS**, including new `PagePool` tests for `CheckpointKind` eviction protection, `touch_checkpoint()` LRU refresh, and `Periodic -> PromptEnd` promotion.
+
+| Scenario | Before | After | Notes |
+|---|---:|---:|---|
+| Active decode during ~23.6K cold prefill | `6.4–19.4 tok/s` (`>175 ms` gaps) | **`155.0 tok/s`** (`97.8 ms` max gap) | **8×–24×** faster streaming; 23,647-tok prefill TTFT `4.67 s` |
+| 3× simultaneous cold `10,287`-tok shared-prefix | 3× `reused=0` (`30,861` prefill tok) | Leader `reused=0` (`1.31 s`), 2× **`reused=10,240`** | Followers hit **99.5%** prefix cache (`0.041 s` / `0.106 s` prefill) |
+| `B = 2` concurrent decode (thinking + HC-Cascade) | `102.4 tok/s` per stream (`204.8` agg) | **`107.8–111.4 tok/s`** per stream (`25.4 ms` p95 gap) | Interleaved `B = 1` MTP-4 via auto `batch_min = 3` |

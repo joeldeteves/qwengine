@@ -39,11 +39,18 @@ inline constexpr std::int32_t kPageTokens = kernels::kQsaKvPageTokens;  // 64
 
 class PagePool {
 public:
+    enum class CheckpointKind : std::uint8_t {
+        Periodic     = 0,
+        PromptEnd    = 1,
+        SystemPrefix = 2,
+    };
+
     struct Checkpoint {
         std::uint64_t page_hash      = 0;
         std::int32_t position        = 0;   // multiple of kPageTokens (> 0)
         std::int32_t next_token      = -1;  // token at `position` (validated only in MTP mode)
         std::int32_t mrope_pos_delta = 0;   // multimodal M-RoPE position delta at checkpoint
+        CheckpointKind kind          = CheckpointKind::Periodic;
         io::NgramHistory history{};
         std::vector<std::int32_t> pages;    // physical pages [0 .. position/64)
         std::uint64_t last_use = 0;
@@ -107,13 +114,17 @@ public:
                                         std::int32_t phys_page, std::uint64_t* out_hash,
                                         std::uint64_t salt = 0);
 
+    // Refreshes LRU recency of a checkpoint returned by match_prefix() when it is actually restored.
+    void touch_checkpoint(const Checkpoint* ck) noexcept;
+
     // Stores or refreshes a pinned-RAM recurrent checkpoint at `position` (= prefix_pages.size()*64).
     // `copy_fn(host_ptr)` copies the device snapshot regions into `host_ptr`.
     bool store_checkpoint(std::uint64_t page_hash, std::int32_t position, std::int32_t next_token,
                           const io::NgramHistory& history,
                           std::span<const std::int32_t> prefix_pages,
                           const std::function<void(void*)>& copy_fn, std::size_t bytes,
-                          std::int32_t mrope_pos_delta = 0);
+                          std::int32_t mrope_pos_delta = 0,
+                          CheckpointKind kind          = CheckpointKind::Periodic);
 
     void note_prefix_hit(std::int32_t tokens) noexcept {
         if (tokens > 0) {

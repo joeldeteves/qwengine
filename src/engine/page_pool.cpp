@@ -206,20 +206,32 @@ std::int32_t PagePool::register_complete_page(std::uint64_t parent_hash,
     return phys_page;
 }
 
+void PagePool::touch_checkpoint(const Checkpoint* ck) noexcept {
+    if (!ck) return;
+    for (Checkpoint& entry : checkpoints_) {
+        if (&entry == ck) {
+            entry.last_use = ++ckpt_clock_;
+            return;
+        }
+    }
+}
+
 bool PagePool::store_checkpoint(std::uint64_t page_hash, std::int32_t position,
                                 std::int32_t next_token, const io::NgramHistory& history,
                                 std::span<const std::int32_t> prefix_pages,
                                 const std::function<void(void*)>& copy_fn, std::size_t bytes,
-                                std::int32_t mrope_pos_delta) {
+                                std::int32_t mrope_pos_delta, CheckpointKind kind) {
     if (checkpoint_slots_ == 0 || position <= 0 || (position % kPageTokens) != 0) return false;
     if (prefix_pages.size() != static_cast<std::size_t>(position / kPageTokens)) return false;
 
     Checkpoint* target = nullptr;
+    bool updating      = false;
     for (Checkpoint& ck : checkpoints_) {
         if (ck.page_hash == page_hash && ck.position == position &&
             ck.pages.size() == prefix_pages.size() &&
             std::equal(ck.pages.begin(), ck.pages.end(), prefix_pages.begin())) {
-            target = &ck;
+            target   = &ck;
+            updating = true;
             break;
         }
     }
@@ -241,9 +253,24 @@ bool PagePool::store_checkpoint(std::uint64_t page_hash, std::int32_t position,
             checkpoints_.push_back(Checkpoint{.buffer = std::move(buf)});
             target = &checkpoints_.back();
         } else {
-            target = &*std::min_element(
-                checkpoints_.begin(), checkpoints_.end(),
-                [](const Checkpoint& a, const Checkpoint& b) { return a.last_use < b.last_use; });
+            auto pick_victim = [&](CheckpointKind max_kind) -> Checkpoint* {
+                Checkpoint* best = nullptr;
+                for (Checkpoint& ck : checkpoints_) {
+                    if (ck.kind <= max_kind && (!best || ck.last_use < best->last_use)) {
+                        best = &ck;
+                    }
+                }
+                return best;
+            };
+            if (kind == CheckpointKind::Periodic) {
+                target = pick_victim(CheckpointKind::Periodic);
+                if (!target) return false;
+            } else {
+                target = pick_victim(CheckpointKind::Periodic);
+                if (!target) target = pick_victim(CheckpointKind::PromptEnd);
+                if (!target) target = pick_victim(CheckpointKind::SystemPrefix);
+            }
+            if (!target) return false;
             if (target->buffer->size() != bytes) {
                 try {
                     target->buffer = std::make_unique<PinnedHostBuffer>(bytes);
@@ -260,6 +287,7 @@ bool PagePool::store_checkpoint(std::uint64_t page_hash, std::int32_t position,
     target->position        = position;
     target->next_token      = next_token;
     target->mrope_pos_delta = mrope_pos_delta;
+    target->kind            = updating ? std::max(target->kind, kind) : kind;
     target->history         = history;
     target->pages.assign(prefix_pages.begin(), prefix_pages.end());
     target->last_use        = ++ckpt_clock_;

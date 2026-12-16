@@ -159,6 +159,85 @@ void test_page_pool() {
     CHECK_TRUE(pool.checkpoints_occupied() == 0, "evicting pages invalidated checkpoints");
     pool.release_pages(all6);
     CHECK_TRUE(pool.free_pages() == 6, "all 6 pages freed");
+
+    // Priority-aware checkpoint eviction & touch_checkpoint() LRU refresh.
+    {
+        engine::PagePool p2(/*num_pages=*/16, /*checkpoint_slots=*/2);
+        std::vector<int32_t> s0(64 * 4 + 8);
+        for (std::size_t i = 0; i < s0.size(); ++i) s0[i] = int32_t(5000 + i);
+        std::array<int32_t, 4> pg{};
+        std::array<uint64_t, 4> hh{};
+        uint64_t par = 0;
+        for (int i = 0; i < 4; ++i) {
+            int32_t raw = p2.alloc_page();
+            CHECK_TRUE(raw >= 0, "p2 alloc");
+            pg[std::size_t(i)] = p2.register_complete_page(
+                par, std::span<const int32_t>(s0).subspan(std::size_t(i) * 64, 64), raw,
+                &hh[std::size_t(i)]);
+            par = hh[std::size_t(i)];
+        }
+        io::NgramHistory h{};
+        // Fill the 2 checkpoint slots with SystemPrefix (pos 64) and PromptEnd (pos 128).
+        CHECK_TRUE(p2.store_checkpoint(hh[0], 64, s0[64], h,
+                                       std::span<const int32_t>(pg.data(), 1),
+                                       [](void* ptr) { std::memset(ptr, 0xA1, 128); }, 128, 0,
+                                       engine::PagePool::CheckpointKind::SystemPrefix),
+                   "store SystemPrefix");
+        CHECK_TRUE(p2.store_checkpoint(hh[1], 128, s0[128], h,
+                                       std::span<const int32_t>(pg.data(), 2),
+                                       [](void* ptr) { std::memset(ptr, 0xB2, 128); }, 128, 0,
+                                       engine::PagePool::CheckpointKind::PromptEnd),
+                   "store PromptEnd");
+        // Periodic checkpoint must NOT evict SystemPrefix or PromptEnd.
+        CHECK_TRUE(!p2.store_checkpoint(hh[2], 192, s0[192], h,
+                                        std::span<const int32_t>(pg.data(), 3),
+                                        [](void* ptr) { std::memset(ptr, 0xC3, 128); }, 128, 0,
+                                        engine::PagePool::CheckpointKind::Periodic),
+                   "Periodic cannot evict boundary checkpoints");
+        auto m1 = p2.match_prefix(std::span<const int32_t>(s0).subspan(0, 130), false);
+        CHECK_TRUE(m1.position == 128 && m1.checkpoint != nullptr, "PromptEnd preserved");
+
+        // Touch SystemPrefix (pos 64), then store a new PromptEnd (pos 192) -> must evict old
+        // PromptEnd (pos 128), NOT SystemPrefix (pos 64).
+        auto m_sys = p2.match_prefix(std::span<const int32_t>(s0).subspan(0, 70), false);
+        CHECK_TRUE(m_sys.position == 64 && m_sys.checkpoint != nullptr, "SystemPrefix hit");
+        p2.touch_checkpoint(m_sys.checkpoint);
+        CHECK_TRUE(p2.store_checkpoint(hh[2], 192, s0[192], h,
+                                       std::span<const int32_t>(pg.data(), 3),
+                                       [](void* ptr) { std::memset(ptr, 0xD4, 128); }, 128, 0,
+                                       engine::PagePool::CheckpointKind::PromptEnd),
+                   "new PromptEnd evicts older PromptEnd");
+        auto m_sys2 = p2.match_prefix(std::span<const int32_t>(s0).subspan(0, 70), false);
+        CHECK_TRUE(m_sys2.position == 64, "SystemPrefix still alive after PromptEnd insert");
+        auto m_evicted = p2.match_prefix(std::span<const int32_t>(s0).subspan(0, 130), false);
+        CHECK_TRUE(m_evicted.position == 64, "old PromptEnd 128 was evicted");
+        auto m_new = p2.match_prefix(std::span<const int32_t>(s0).subspan(0, 200), false);
+        CHECK_TRUE(m_new.position == 192, "new PromptEnd 192 present");
+
+        // Updating an existing Periodic checkpoint with PromptEnd promotes its kind.
+        engine::PagePool p3(/*num_pages=*/8, /*checkpoint_slots=*/1);
+        int32_t r0 = p3.alloc_page();
+        int32_t r1 = p3.alloc_page();
+        uint64_t u0 = 0, u1 = 0;
+        r0 = p3.register_complete_page(0, std::span<const int32_t>(s0).subspan(0, 64), r0, &u0);
+        r1 = p3.register_complete_page(u0, std::span<const int32_t>(s0).subspan(64, 64), r1, &u1);
+        std::array<int32_t, 2> rp{r0, r1};
+        CHECK_TRUE(p3.store_checkpoint(u0, 64, s0[64], h, std::span<const int32_t>(rp.data(), 1),
+                                       [](void* ptr) { std::memset(ptr, 0x11, 128); }, 128, 0,
+                                       engine::PagePool::CheckpointKind::Periodic),
+                   "store initial Periodic");
+        CHECK_TRUE(p3.store_checkpoint(u0, 64, s0[64], h, std::span<const int32_t>(rp.data(), 1),
+                                       [](void* ptr) { std::memset(ptr, 0x12, 128); }, 128, 0,
+                                       engine::PagePool::CheckpointKind::PromptEnd),
+                   "promote Periodic to PromptEnd");
+        CHECK_TRUE(!p3.store_checkpoint(u1, 128, s0[128], h, std::span<const int32_t>(rp.data(), 2),
+                                        [](void* ptr) { std::memset(ptr, 0x22, 128); }, 128, 0,
+                                        engine::PagePool::CheckpointKind::Periodic),
+                   "promoted PromptEnd protected from Periodic eviction");
+
+        p2.release_pages(pg);
+        p3.release_pages(rp);
+    }
     std::printf("  PASS\n");
 }
 

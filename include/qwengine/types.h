@@ -139,7 +139,7 @@ struct EngineOptions {
     int read_threads         = 8;  // parallel safetensors loader threads
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
-    std::uint32_t snapshots  = 6;
+    std::uint32_t snapshots  = 12;
     VisionOptions vision;
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).

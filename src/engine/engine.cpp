@@ -272,6 +272,7 @@ private:
         std::int32_t prompt_len       = 0;
         std::int32_t reused           = 0;
         std::int32_t prefill_pos      = 0;
+        bool prefix_leader            = false;
         std::int32_t registered_pages = 0;
         std::uint64_t last_page_hash  = 0;
         std::vector<std::int32_t> pages;
@@ -299,6 +300,7 @@ private:
             prompt_len       = 0;
             reused           = 0;
             prefill_pos      = 0;
+            prefix_leader    = false;
             registered_pages = 0;
             last_page_hash   = 0;
             pages.clear();
@@ -318,7 +320,9 @@ private:
     void release_slot(ActiveSlot& s);
     bool ensure_slot_pages(ActiveSlot& s, std::int32_t needed_pages);
     void register_completed_pages(ActiveSlot& s, std::int32_t committed_pos);
-    void maybe_save_checkpoint(ActiveSlot& s, std::int32_t pos, std::int32_t next_token);
+    void maybe_save_checkpoint(
+        ActiveSlot& s, std::int32_t pos, std::int32_t next_token,
+        engine::PagePool::CheckpointKind kind = engine::PagePool::CheckpointKind::Periodic);
     void push_slot_progress(ActiveSlot& s, std::int32_t position);
     void publish_slot_output(ActiveSlot& s, text::PublishedOutput output);
     void push_slot_timing(ActiveSlot& s);
@@ -787,7 +791,19 @@ void Engine::Impl::register_completed_pages(ActiveSlot& s, std::int32_t committe
     if (pt_dirty) rt_->set_slot_page_table(s.slot_id, s.pages);
 }
 
-void Engine::Impl::maybe_save_checkpoint(ActiveSlot& s, std::int32_t pos, std::int32_t next_token) {
+constexpr std::int32_t kParallelPeriodicSnapshotInterval = 32768;
+constexpr std::int32_t kMinSysCheckpointTokens           = 256;
+
+std::int32_t aligned_sys_checkpoint(const RequestState& rq) noexcept {
+    const auto n = static_cast<std::int32_t>(rq.prompt.token_ids.size());
+    const std::int32_t sys_ckpt =
+        (static_cast<std::int32_t>(rq.prompt.system_prefix_tokens) / engine::kPageTokens) *
+        engine::kPageTokens;
+    return (sys_ckpt >= kMinSysCheckpointTokens && sys_ckpt < n) ? sys_ckpt : 0;
+}
+
+void Engine::Impl::maybe_save_checkpoint(ActiveSlot& s, std::int32_t pos, std::int32_t next_token,
+                                         engine::PagePool::CheckpointKind kind) {
     if (!pool_ || pos <= 0 || (pos % engine::kPageTokens) != 0) return;
     const std::int32_t num_p = pos / engine::kPageTokens;
     if (s.registered_pages < num_p || static_cast<std::int32_t>(s.pages.size()) < num_p) return;
@@ -796,7 +812,7 @@ void Engine::Impl::maybe_save_checkpoint(ActiveSlot& s, std::int32_t pos, std::i
         s.last_page_hash, pos, next_token, rt_->ngram_history(s.slot_id),
         std::span<const std::int32_t>(s.pages).subspan(0, std::size_t(num_p)),
         [this, slot = s.slot_id](void* dst) { rt_->snapshot_to(dst, slot); }, snap_bytes,
-        s.vis.active ? s.vis.mrope_pos_delta : 0);
+        s.vis.active ? s.vis.mrope_pos_delta : 0, kind);
 }
 
 void Engine::Impl::push_slot_progress(ActiveSlot& s, std::int32_t position) {
@@ -873,6 +889,14 @@ void Engine::Impl::finalize_slot(ActiveSlot& s) {
 
 void Engine::Impl::admit_waiting_slots() {
     const std::int32_t capacity = rt_->options().max_context;
+    for (auto& sl : slots_) sl.prefix_leader = false;
+
+    std::size_t scan_idx        = 0;
+    bool front_page_blocked     = false;
+    bool front_waited_long      = false;
+    constexpr double kHolStarveSeconds          = 5.0;
+    constexpr std::int32_t kHolBypassMaxPages   = 64;
+
     for (;;) {
         // Find a free slot.
         ActiveSlot* free_slot = nullptr;
@@ -886,12 +910,12 @@ void Engine::Impl::admit_waiting_slots() {
         }
         if (!free_slot) break;
 
-        // Peek front of queue under lock.
+        // Peek candidate at scan_idx under lock.
         std::shared_ptr<RequestState> front;
         {
             std::lock_guard lock(mu);
-            if (stopping || queue.empty()) break;
-            front = queue.front();
+            if (stopping || scan_idx >= queue.size()) break;
+            front = queue[scan_idx];
         }
 
         const auto t_begin = Clock::now();
@@ -899,7 +923,9 @@ void Engine::Impl::admit_waiting_slots() {
         if (front->cancelled.load()) {
             {
                 std::lock_guard lock(mu);
-                if (!queue.empty() && queue.front() == front) queue.pop_front();
+                if (scan_idx < queue.size() && queue[scan_idx] == front) {
+                    queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(scan_idx));
+                }
             }
             GenerationResult res;
             res.prompt                     = front->summary;
@@ -913,7 +939,9 @@ void Engine::Impl::admit_waiting_slots() {
         if (t_begin > front->deadline) {
             {
                 std::lock_guard lock(mu);
-                if (!queue.empty() && queue.front() == front) queue.pop_front();
+                if (scan_idx < queue.size() && queue[scan_idx] == front) {
+                    queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(scan_idx));
+                }
             }
             front->fail(std::make_exception_ptr(
                 RequestError(RequestErrorKind::QueueTimeout,
@@ -923,26 +951,83 @@ void Engine::Impl::admit_waiting_slots() {
 
         const auto& prompt = front->prompt.token_ids;
         const auto n       = static_cast<std::int32_t>(prompt.size());
+        const bool reuse_ok = n > 0 && n < capacity && front->prompt.allow_prefix_reuse &&
+                              front->options.execution.allow_prefix_reuse;
         // Check prefix cache match before deciding whether page budget permits admission.
         engine::PagePool::PrefixMatch match;
-        if (n > 0 && n < capacity && front->prompt.allow_prefix_reuse &&
-            front->options.execution.allow_prefix_reuse) {
+        if (reuse_ok) {
             match = pool_->match_prefix(prompt, mtp_enabled_, front->vision.page_salts);
         }
+
+        // Cold shared-prefix leader deferral: if an active Prefilling slot is currently warming
+        // the exact same system+tools prefix and hasn't reached sys_ckpt yet, defer this follower
+        // until the leader saves the SystemPrefix checkpoint so we don't prefill it redundantly.
+        const std::int32_t sys_ckpt = reuse_ok ? aligned_sys_checkpoint(*front) : 0;
+        if (sys_ckpt > 0 && match.position < sys_ckpt &&
+            t_begin + std::chrono::seconds(2) < front->deadline) {
+            bool deferred = false;
+            const std::size_t sys_pages = static_cast<std::size_t>(sys_ckpt / engine::kPageTokens);
+            for (auto& sl : slots_) {
+                if (sl.phase != ActiveSlot::Phase::Prefilling || !sl.rq) continue;
+                if (sl.prefill_pos >= sys_ckpt) continue;
+                if (!sl.rq->prompt.allow_prefix_reuse ||
+                    !sl.rq->options.execution.allow_prefix_reuse) {
+                    continue;
+                }
+                if (aligned_sys_checkpoint(*sl.rq) != sys_ckpt) continue;
+                if (sl.rq->prompt.token_ids.size() < static_cast<std::size_t>(sys_ckpt)) continue;
+                if (!std::equal(prompt.begin(), prompt.begin() + sys_ckpt,
+                                sl.rq->prompt.token_ids.begin())) {
+                    continue;
+                }
+                if (front->vision.active || sl.rq->vision.active) {
+                    bool salts_match = true;
+                    for (std::size_t pg = 0; pg < sys_pages; ++pg) {
+                        const std::uint64_t sa =
+                            pg < front->vision.page_salts.size() ? front->vision.page_salts[pg] : 0ULL;
+                        const std::uint64_t sb =
+                            pg < sl.rq->vision.page_salts.size() ? sl.rq->vision.page_salts[pg] : 0ULL;
+                        if (sa != sb) {
+                            salts_match = false;
+                            break;
+                        }
+                    }
+                    if (!salts_match) continue;
+                }
+                sl.prefix_leader = true;
+                deferred         = true;
+                break;
+            }
+            if (deferred) {
+                ++scan_idx;
+                continue;
+            }
+        }
+
         const std::int32_t total_prompt_pages =
             (n + engine::kPageTokens - 1) / engine::kPageTokens;
         const std::int32_t uncached_pages =
             std::max<std::int32_t>(0, total_prompt_pages - match.matched_pages);
         if (busy > 0 && pool_->available_pages() < uncached_pages + kDecodeReservePages) {
-            // Wait until an active request finishes and frees pages.
-            break;
+            if (scan_idx == 0) {
+                front_page_blocked = true;
+                front_waited_long =
+                    seconds_between(front->submitted, t_begin) >= kHolStarveSeconds;
+            }
+            ++scan_idx;
+            continue;
+        }
+        if (scan_idx > 0 && front_page_blocked && front_waited_long &&
+            uncached_pages > kHolBypassMaxPages) {
+            ++scan_idx;
+            continue;
         }
 
-        // Pop from queue and register as active.
+        // Remove from queue and register as active.
         {
             std::lock_guard lock(mu);
-            if (stopping || queue.empty() || queue.front() != front) break;
-            queue.pop_front();
+            if (stopping || scan_idx >= queue.size() || queue[scan_idx] != front) break;
+            queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(scan_idx));
             active_requests_vec.push_back(front);
             active_count = static_cast<std::uint32_t>(active_requests_vec.size());
             active       = true;
@@ -994,6 +1079,7 @@ void Engine::Impl::admit_waiting_slots() {
             runner_->set_sampling(sampling, s.slot_id);
 
             if (match.matched_pages > 0 && match.checkpoint != nullptr) {
+                pool_->touch_checkpoint(match.checkpoint);
                 pool_->pin_pages(match.pages);
                 s.pages            = match.pages;
                 s.registered_pages = match.matched_pages;
@@ -1069,7 +1155,7 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
             }
         }
         // Cap prefill chunk when another slot is actively streaming decode to bound TPOT stalls.
-        constexpr std::int32_t kConcurrentDecodeChunkCap = 1024;
+        constexpr std::int32_t kConcurrentDecodeChunkCap = 512;
         std::int32_t eff_chunk = max_ch;
         if (any_decoding) {
             const std::int32_t capped = std::min(max_ch, kConcurrentDecodeChunkCap);
@@ -1077,12 +1163,8 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
                 (capped / engine::kPageTokens) * engine::kPageTokens;
             eff_chunk = aligned_cap > 0 ? aligned_cap : capped;
         }
-        constexpr std::int32_t kMinSysCheckpointTokens = 256;
-        const std::int32_t sys_ckpt =
-            (static_cast<std::int32_t>(s.rq->prompt.system_prefix_tokens) / engine::kPageTokens) *
-            engine::kPageTokens;
-        const bool want_sys_ckpt =
-            (sys_ckpt >= kMinSysCheckpointTokens) && (sys_ckpt < n) && (s.prefill_pos < sys_ckpt);
+        const std::int32_t sys_ckpt = aligned_sys_checkpoint(*s.rq);
+        const bool want_sys_ckpt    = (sys_ckpt > 0) && (s.prefill_pos < sys_ckpt);
         const std::int32_t rem = n - s.prefill_pos;
         const auto run_chunk = [&](std::int32_t p0, std::int32_t p1) -> bool {
             const std::int32_t needed_pages =
@@ -1134,8 +1216,13 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
             if (aligned > s.prefill_pos) p1 = aligned;
             if (want_sys_ckpt && sys_ckpt < p1) p1 = sys_ckpt;
             run_chunk(s.prefill_pos, p1);
-            if ((want_sys_ckpt && p1 == sys_ckpt) || (p1 % engine::kSnapshotInterval == 0)) {
-                maybe_save_checkpoint(s, p1, prompt[std::size_t(p1)]);
+            publish_stats();
+            if (want_sys_ckpt && p1 == sys_ckpt) {
+                maybe_save_checkpoint(s, p1, prompt[std::size_t(p1)],
+                                      engine::PagePool::CheckpointKind::SystemPrefix);
+            } else if (p1 % kParallelPeriodicSnapshotInterval == 0) {
+                maybe_save_checkpoint(s, p1, prompt[std::size_t(p1)],
+                                      engine::PagePool::CheckpointKind::Periodic);
             }
             return;
         }
@@ -1144,7 +1231,8 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
         // immediately hit the prefix cache on the shared system+tools block.
         if (want_sys_ckpt) {
             run_chunk(s.prefill_pos, sys_ckpt);
-            maybe_save_checkpoint(s, sys_ckpt, prompt[std::size_t(sys_ckpt)]);
+            maybe_save_checkpoint(s, sys_ckpt, prompt[std::size_t(sys_ckpt)],
+                                  engine::PagePool::CheckpointKind::SystemPrefix);
             if (s.rq->cancelled.load()) {
                 s.result.finish_reason           = FinishReason::Cancelled;
                 s.result.timings.prefill_seconds = seconds_between(s.t_prefill, Clock::now());
@@ -1165,7 +1253,8 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
         const std::int32_t align_end = ((n - 1) / engine::kPageTokens) * engine::kPageTokens;
         if (align_end > s.prefill_pos) {
             run_chunk(s.prefill_pos, align_end);
-            maybe_save_checkpoint(s, align_end, prompt[std::size_t(align_end)]);
+            maybe_save_checkpoint(s, align_end, prompt[std::size_t(align_end)],
+                                  engine::PagePool::CheckpointKind::PromptEnd);
             if (s.rq->cancelled.load()) {
                 s.result.finish_reason           = FinishReason::Cancelled;
                 s.result.timings.prefill_seconds = seconds_between(s.t_prefill, Clock::now());
@@ -1183,7 +1272,7 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
         run_chunk(s.prefill_pos, n);
         if (n % engine::kPageTokens == 0 && !mtp_enabled_) {
             // Save exact end-of-prompt checkpoint for longer follow-up turns.
-            maybe_save_checkpoint(s, n, -1);
+            maybe_save_checkpoint(s, n, -1, engine::PagePool::CheckpointKind::PromptEnd);
         }
 
         s.vis.release_embeds();
@@ -1351,8 +1440,10 @@ void Engine::Impl::step_decode_batched(std::vector<ActiveSlot*>& ready) {
             s.mtp_available = 0;
             const std::int32_t new_pos = rt_->position(s.slot_id);
             register_completed_pages(s, new_pos);
-            if (new_pos > 0 && (new_pos % engine::kSnapshotInterval) == 0) {
-                maybe_save_checkpoint(s, new_pos, sampled);
+            if (new_pos > 0 && (new_pos % kParallelPeriodicSnapshotInterval) == 0 &&
+                !s.session.in_reasoning()) {
+                maybe_save_checkpoint(s, new_pos, sampled,
+                                      engine::PagePool::CheckpointKind::Periodic);
             }
             s.decision = feed_slot(s, std::span<const TokenId>(&sampled, 1));
             if (s.decision.finished()) finalize_slot(s);
@@ -1494,8 +1585,10 @@ void Engine::Impl::step_decode_single(ActiveSlot& s) {
 
         const std::int32_t new_pos = rt_->position(s.slot_id);
         register_completed_pages(s, new_pos);
-        if (new_pos > 0 && (new_pos % engine::kSnapshotInterval) == 0) {
-            maybe_save_checkpoint(s, new_pos, s.anchor);
+        if (new_pos > 0 && (new_pos % kParallelPeriodicSnapshotInterval) == 0 &&
+            !s.session.in_reasoning()) {
+            maybe_save_checkpoint(s, new_pos, s.anchor,
+                                  engine::PagePool::CheckpointKind::Periodic);
         }
 
         s.decision = feed_slot(s, licensed);
@@ -1509,9 +1602,12 @@ void Engine::Impl::step_decode_single(ActiveSlot& s) {
 }
 
 void Engine::Impl::run_parallel() {
-    const int eff_batch_min = options.batch_min > 0 ? static_cast<int>(options.batch_min) : 2;
+    // With MTP or DFlash2 active, interleaved B=1 speculative decode outperforms plain B=2
+    // batched decode on both aggregate and per-stream throughput; enter batched decode at B>=3.
+    const int auto_batch_min = (mtp_enabled_ || dflash_enabled_) ? 3 : 2;
+    const int eff_batch_min =
+        options.batch_min > 0 ? static_cast<int>(options.batch_min) : auto_batch_min;
     std::size_t rr_decode = 0;
-    std::size_t rr_prefill = 0;
 
     for (;;) {
         admit_waiting_slots();
@@ -1545,51 +1641,93 @@ void Engine::Impl::run_parallel() {
             }
         }
 
-        // 2. Sarathi-style chunked prefill: advance one Prefilling slot by one chunk.
+        // 2. Chunked prefill: prioritize any cold shared-prefix leader, otherwise pick the
+        //    Prefilling slot with the fewest remaining tokens (SRPF) to minimize TTFT.
         const std::size_t n_slots = slots_.size();
-        for (std::size_t i = 0; i < n_slots; ++i) {
-            const std::size_t idx = (rr_prefill + i) % n_slots;
-            if (slots_[idx].phase == ActiveSlot::Phase::Prefilling) {
-                rr_prefill = (idx + 1) % n_slots;
-                step_prefill_slot(slots_[idx]);
-                break;
+        ActiveSlot* prefill_slot  = nullptr;
+        for (auto& sl : slots_) {
+            if (sl.phase != ActiveSlot::Phase::Prefilling) continue;
+            if (!prefill_slot) {
+                prefill_slot = &sl;
+                continue;
+            }
+            if (sl.prefix_leader != prefill_slot->prefix_leader) {
+                if (sl.prefix_leader) prefill_slot = &sl;
+                continue;
+            }
+            const std::int32_t rem_cand = sl.prompt_len - sl.prefill_pos;
+            const std::int32_t rem_best = prefill_slot->prompt_len - prefill_slot->prefill_pos;
+            if (rem_cand < rem_best || (rem_cand == rem_best && sl.t_begin < prefill_slot->t_begin)) {
+                prefill_slot = &sl;
             }
         }
 
-        // 3. Gather all ready Decoding slots and execute either true batched decode or B=1 spec.
+        bool did_prefill    = false;
+        double prefill_secs = 0.0;
+        if (prefill_slot) {
+            const auto t_p0 = Clock::now();
+            step_prefill_slot(*prefill_slot);
+            prefill_secs = seconds_between(t_p0, Clock::now());
+            did_prefill  = true;
+        }
+
+        // 3. Balanced 50/50 decode phase: when a prefill chunk ran, grant decoding slots an equal
+        //    time slice (clamped to [15ms, 250ms]) so concurrent prefills cannot stall streaming.
+        const double decode_budget =
+            did_prefill ? std::clamp(prefill_secs, 0.015, 0.250) : 0.0;
+        const auto t_dec0 = Clock::now();
         std::vector<ActiveSlot*> decoding;
         decoding.reserve(n_slots);
-        for (auto& sl : slots_) {
-            if (sl.phase == ActiveSlot::Phase::Decoding) {
-                if (sl.rq->cancelled.load()) {
-                    sl.decision = sl.session.preview_terminal(FinishReason::Cancelled);
-                    publish_slot_output(sl, sl.session.commit_preview());
-                    finalize_slot(sl);
-                    continue;
-                }
-                if (sl.decision.continuation == text::ContinuationAction::ApplyTargetControl) {
-                    apply_slot_control(sl);
-                    continue;
-                }
-                decoding.push_back(&sl);
-            }
-        }
 
-        if (decoding.empty()) continue;
-        if (static_cast<int>(decoding.size()) >= eff_batch_min) {
-            step_decode_batched(decoding);
-        } else {
-            // Interleaved B=1 DFlash2/MTP speculative decode (round-robin across decoding slots).
-            ActiveSlot* chosen = nullptr;
-            for (std::size_t i = 0; i < n_slots; ++i) {
-                const std::size_t idx = (rr_decode + i) % n_slots;
-                if (slots_[idx].phase == ActiveSlot::Phase::Decoding) {
-                    chosen    = &slots_[idx];
-                    rr_decode = (idx + 1) % n_slots;
-                    break;
+        for (;;) {
+            if (stopping) break;
+            decoding.clear();
+            for (auto& sl : slots_) {
+                if (sl.phase == ActiveSlot::Phase::Decoding) {
+                    if (sl.rq->cancelled.load()) {
+                        sl.decision = sl.session.preview_terminal(FinishReason::Cancelled);
+                        publish_slot_output(sl, sl.session.commit_preview());
+                        finalize_slot(sl);
+                        continue;
+                    }
+                    if (sl.decision.continuation == text::ContinuationAction::ApplyTargetControl) {
+                        apply_slot_control(sl);
+                        continue;
+                    }
+                    decoding.push_back(&sl);
                 }
             }
-            if (chosen) step_decode_single(*chosen);
+
+            if (decoding.empty()) break;
+            const std::size_t active_before = decoding.size();
+            if (static_cast<int>(decoding.size()) >= eff_batch_min) {
+                step_decode_batched(decoding);
+            } else {
+                // Interleaved B=1 DFlash2/MTP speculative decode (round-robin across decoding slots).
+                ActiveSlot* chosen = nullptr;
+                for (std::size_t i = 0; i < n_slots; ++i) {
+                    const std::size_t idx = (rr_decode + i) % n_slots;
+                    if (slots_[idx].phase == ActiveSlot::Phase::Decoding) {
+                        chosen    = &slots_[idx];
+                        rr_decode = (idx + 1) % n_slots;
+                        break;
+                    }
+                }
+                if (chosen) step_decode_single(*chosen);
+            }
+
+            if (!did_prefill) break;
+
+            // If a decoding slot just completed and requests are waiting, return to admission.
+            std::size_t active_after = 0;
+            for (const auto& sl : slots_) {
+                if (sl.phase == ActiveSlot::Phase::Decoding) ++active_after;
+            }
+            if (active_after < active_before) {
+                std::lock_guard lock(mu);
+                if (!queue.empty()) break;
+            }
+            if (seconds_between(t_dec0, Clock::now()) >= decode_budget) break;
         }
     }
 
