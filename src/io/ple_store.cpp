@@ -8,8 +8,28 @@
 #include <unordered_map>
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace qwengine::io {
+
+namespace {
+
+// Starts the disk reads for every row at once, so rows missing from the page cache are read in
+// parallel instead of one page fault at a time. A hint only: the bytes copied are the same.
+void announce_rows(const std::vector<const std::uint8_t*>& shard_base, std::uint64_t shard_rows,
+                   const std::uint64_t* ids, std::size_t n) {
+    static const std::uintptr_t page = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t shard = ids[i] / shard_rows;
+        const std::uint64_t local = ids[i] - shard * shard_rows;
+        const auto a = reinterpret_cast<std::uintptr_t>(
+            shard_base[static_cast<std::size_t>(shard)] + local * kNgramRowBytes);
+        const std::uintptr_t b = a & ~(page - 1);
+        ::madvise(reinterpret_cast<void*>(b), a + kNgramRowBytes - b, MADV_WILLNEED);
+    }
+}
+
+}  // namespace
 
 NgramHistory NgramHistory::advanced(const std::int32_t* tokens, int n, std::int32_t eos) const {
     if (n <= 0) return *this;
@@ -190,6 +210,7 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
     }
     ngram_row_ids(params_, tokens, T, history, ids);
     const std::uint64_t sr = params_.shard_rows;
+    announce_rows(shard_base_, sr, ids, n);
     if (T <= kStackMaxT) {
         for (std::size_t i = 0; i < n; ++i) {
             const std::uint64_t row = ids[i];
@@ -270,6 +291,7 @@ void PleStore::gather_tree_tokens(const std::int32_t* tokens, const std::int8_t*
     }
     ngram_row_ids_tree(params_, tokens, parent, T, history, ids);
     const std::uint64_t sr = params_.shard_rows;
+    announce_rows(shard_base_, sr, ids, n);
     if (T <= kStackMaxT) {
         for (std::size_t i = 0; i < n; ++i) {
             const std::uint64_t row   = ids[i];
